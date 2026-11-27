@@ -1,0 +1,38 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "连接到 xiaoai-mb",
+        "description": "填写 xiaoai-mb 的服务地址与访问密码，下一步会列出所有音箱供多选。\n如果服务端还没设置密码，请先在它的 WebUI 里设置。",
+        "data": {
+          "url": "服务地址",
+          "password": "访问密码"
+        }
+      },
+      "reconfigure": {
+        "title": "重新配置 xiaoai-mb",
+        "description": "修改服务地址或访问密码。保存后会重新加载集成，不需要删除再添加。",
+        "data": {
+          "url": "服务地址",
+          "password": "访问密码"
+        }
+      },
+      "speakers": {
+        "title": "选择音箱",
+        "description": "发现 {count} 台音箱。勾选要加入 Home Assistant 的，每台会生成一个独立设备。",
+        "data": {
+          "speakers": "音箱"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "连接失败，请检查地址、网络和 xiaoai-mb 是否运行",
+      "invalid_auth": "访问密码不正确",
+      "password_required": "xiaoai-mb 还没有设置访问密码：请先在它的 WebUI 里设置，再回来配置",
+      "no_speakers": "没有可选的音箱"
+    },
+    "abort": {
+      "already_configured": "这个 xiaoai-mb 地址已经配置过了"
+    }
+  }
+}
