@@ -540,19 +540,25 @@ async function pickLine(line: number) {
       </div>
     </div>
 
-    <v-menu v-model="lineMenu" location="top" offset="8">
-      <v-list density="compact" nav>
-        <v-list-subheader>选择线路</v-list-subheader>
-        <v-list-item
-          v-for="i in live?.lines || 1"
-          :key="i"
-          :prepend-icon="i - 1 === (live?.line || 0) ? '$ok' : undefined"
-          :title="`线路 ${i}`"
-          :active="i - 1 === (live?.line || 0)"
-          @click="pickLine(i - 1)"
-        />
-      </v-list>
-    </v-menu>
+    <!-- 线路选择：居中对话框（v-menu 没有 activator 时会贴在页面左上角） -->
+    <v-dialog v-model="lineMenu" max-width="360">
+      <v-card title="选择线路" variant="flat" color="surface" rounded="lg">
+        <v-list density="compact" nav>
+          <v-list-item
+            v-for="i in live?.lines || 1"
+            :key="i"
+            :prepend-icon="i - 1 === (live?.line || 0) ? '$ok' : undefined"
+            :title="`线路 ${i}`"
+            :active="i - 1 === (live?.line || 0)"
+            @click="pickLine(i - 1)"
+          />
+        </v-list>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn variant="text" @click="lineMenu = false">取消</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </div>
 </template>
 
