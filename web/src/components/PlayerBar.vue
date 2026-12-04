@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import LiveChannelPane from './LiveChannelPane.vue'
 import QueuePane from './QueuePane.vue'
 import { useHashRoute } from '../composables/useHashRoute'
@@ -140,6 +140,42 @@ const modeTitle = computed(() => {
   return player.shuffle ? '随机播放（点击切换）' : '列表循环（点击切换）'
 })
 const volIcon = computed(() => (player.muted || player.volume === 0 ? '$volMute' : player.volume < 40 ? '$volLow' : '$volHigh'))
+
+// ---- 音量滑块 ----
+// 拖动过程中只改本地草稿，停手 180ms 后才落一次 POST。
+// 直接绑 player.volume 会在每个 mousemove 上发一次请求；ssh 播放器每次操作
+// 新建一条连接，并发握手会被设备 sshd 直接 reset（实测 12 并发挂 7 个）。
+const volDraft = ref(player.muted ? 0 : player.volume)
+let volTimer: number | null = null
+let volDragging = false
+watch(
+  () => [player.volume, player.muted] as const,
+  ([v, m]) => {
+    if (!volDragging) volDraft.value = m ? 0 : v
+  },
+)
+function flushVolume() {
+  if (volTimer !== null) {
+    clearTimeout(volTimer)
+    volTimer = null
+  }
+  volDragging = false
+  const v = volDraft.value
+  if (player.muted || v !== player.volume) void player.actions.setVolume(v)
+}
+function onVolumeInput(v: number) {
+  volDraft.value = Math.round(v)
+  volDragging = true
+  if (volTimer !== null) clearTimeout(volTimer)
+  volTimer = window.setTimeout(flushVolume, 180)
+}
+function onVolumeEnd(v: number) {
+  volDraft.value = Math.round(v)
+  flushVolume()
+}
+onUnmounted(() => {
+  if (volTimer !== null) clearTimeout(volTimer)
+})
 const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂停')
 </script>
 
@@ -354,7 +390,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           <span v-if="!player.online" class="mb-offline-dot" title="连接中断，轮询兜底中" />
         </div>
         <v-slider
-          :model-value="player.muted ? 0 : player.volume"
+          :model-value="volDraft"
           :max="100"
           :step="1"
           color="primary"
@@ -362,7 +398,8 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           hide-details
           thumb-size="11"
           style="width: 110px; flex: none"
-          @update:model-value="(v: number) => player.actions.setVolume(Math.round(v))"
+          @update:model-value="(v: number) => onVolumeInput(v)"
+          @end="(v: number) => onVolumeEnd(v)"
         />
         <v-btn
           v-if="isLive || player.hasQueue"

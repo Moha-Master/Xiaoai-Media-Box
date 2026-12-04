@@ -115,10 +115,15 @@ type Session struct {
 	startFault *startFault
 
 	// 音量
-	volMu    sync.Mutex
-	volume   int
-	muted    bool
-	mutePrev int
+	// volApplyMu 串行化「真正下发给设备」的音量操作：ssh 播放器每次操作新建
+	// 一条连接，并发拖动滑块会让设备 sshd 直接 reset（实测 12 并发挂 7 个）。
+	// 它只包住 player.Volume 调用，不参与状态读写，避免和 volMu 形成锁序问题。
+	// 获取顺序固定为 volApplyMu → volMu。
+	volApplyMu sync.Mutex
+	volMu      sync.Mutex
+	volume     int
+	muted      bool
+	mutePrev   int
 
 	// 电视直播（见 live.go）。liveMu 护住 live：写点在 HTTP handler 与调度器
 	// （liveSync），读点在状态快照/SSE。live != nil = 这台音箱当前归直播管，
@@ -681,6 +686,19 @@ func (s *Session) SetVolume(ctx context.Context, v int) error {
 	if v > 100 {
 		v = 100
 	}
+	// 串行化设备下发：并发请求逐个执行；拿到执行权后再判断一次目标值，
+	// 同一个值（或重复的静音）直接合并掉，不重复建 SSH 连接。
+	s.volApplyMu.Lock()
+	defer s.volApplyMu.Unlock()
+	s.volMu.Lock()
+	cur, muted := s.volume, s.muted
+	s.volMu.Unlock()
+	if v == 0 && muted {
+		return nil
+	}
+	if v > 0 && !muted && v == cur {
+		return nil
+	}
 	if err := s.player.Volume(ctx, v); err != nil {
 		return err
 	}
@@ -704,6 +722,9 @@ func (s *Session) SetVolume(ctx context.Context, v int) error {
 // 设备 ubus 没有独立的 mute 方法（只有 player_set_volume），米家的静音开关
 // 本质也是音量 0。HA 侧用 is_volume_muted 表达，音量条保持不变。
 func (s *Session) SetMute(ctx context.Context, on bool) error {
+	// 与 SetVolume 共用一把下发锁：拖音量与点静音并发时，同样不能开两条 SSH。
+	s.volApplyMu.Lock()
+	defer s.volApplyMu.Unlock()
 	s.volMu.Lock()
 	if on == s.muted {
 		s.volMu.Unlock()
