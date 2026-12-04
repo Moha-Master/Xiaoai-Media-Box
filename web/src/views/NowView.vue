@@ -254,8 +254,17 @@ function fmtClock(ms: number): string {
 // 音乐歌词与直播节目单共用同一套滚动跟随逻辑：
 // 手动滚动后进入「浏览模式」（停止自动跟随、字号回到正常），
 // 最后一次滚动后 10 秒自动回到跟随，点「回到当前…」可立即恢复。
-const active = computed(() => (isLive.value ? activeProgram.value : activeLyric.value))
 const hasList = computed(() => (isLive.value ? programs.value.length > 0 : lines.value.length > 0))
+
+/** 「回到当前节目/歌词」的目标行。直播遇到节目单空档（activeProgram=-1）时
+ *  退化为下一场、再没有就最后一场——否则按钮点了不动，看着像坏了。 */
+const focusIndex = computed(() => {
+  if (!isLive.value) return activeLyric.value
+  if (!programs.value.length) return -1
+  if (activeProgram.value >= 0) return activeProgram.value
+  const next = programs.value.findIndex((p) => p.start_ms > nowMs.value)
+  return next >= 0 ? next : programs.value.length - 1
+})
 
 const listEl = ref<HTMLElement | null>(null)
 const userHold = ref(false)
@@ -281,24 +290,39 @@ function onUserScroll(e?: Event) {
   holdTimer = window.setTimeout(() => {
     holdTimer = undefined
     userHold.value = false
-    scrollToActive()
+    void scrollToActive(true) // 与手动「回到当前…」同一条路径（要等布局切换完再量）
   }, 10000)
 }
 
-async function scrollToActive() {
+async function scrollToActive(settle = false) {
+  const el = listEl.value
+  if (!el) return
   await nextTick()
-  listEl.value?.querySelector('[data-on="1"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  const idx = focusIndex.value
+  if (idx < 0 || idx >= el.children.length) return
+  const row = el.children[idx] as HTMLElement
+  // 不能用 scrollIntoView：
+  //  ① 它会连同外层滚动容器一起滚，页面可能被整体顶走；
+  //  ② 浏览模式的字号/间距比跟随模式小，切回跟随时行高要 250ms 过渡完才稳定，
+  //     scrollIntoView 在过渡中途就算好目标位置，最后能偏出整整一屏。
+  // 所以「松手回正」时先临时关掉行过渡把最终布局定下来，再按容器本地坐标算居中。
+  if (settle) el.classList.add('now-list--instant')
+  const r = row.getBoundingClientRect()
+  const c = el.getBoundingClientRect()
+  if (settle) el.classList.remove('now-list--instant')
+  const top = el.scrollTop + (r.top - c.top) - (c.height - r.height) / 2
+  el.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
 }
 
 function resumeFollow() {
   clearHoldTimer()
   userHold.value = false
-  scrollToActive()
+  void scrollToActive(true)
 }
 
 // 高亮行变化、列表内容到达（节目单异步加载）都补一次定位；浏览模式下不打扰用户。
-watch([active, () => programs.value.length], () => {
-  if (!userHold.value && active.value >= 0) scrollToActive()
+watch([focusIndex, () => programs.value.length], () => {
+  if (!userHold.value && focusIndex.value >= 0) void scrollToActive()
 })
 
 // 换歌 / 换频道：重置浏览模式并回正
@@ -307,7 +331,7 @@ watch(
   () => {
     clearHoldTimer()
     userHold.value = false
-    scrollToActive()
+    void scrollToActive(true)
   },
 )
 onMounted(scrollToActive)
@@ -786,6 +810,12 @@ async function pickLine(line: number) {
   --list-time-w: 52px;
   --list-time-op: 0.85;
   --list-time-gap: 12px;
+}
+/* 定位测量那一帧临时关掉行过渡：浏览/跟随两种模式行高不同，过渡期间量出来的
+   位置会继续漂移（这就是以前「回到当前节目」停在错误位置的原因）。 */
+.now-list--instant .now-list-line,
+.now-list--instant .now-list-time {
+  transition: none !important;
 }
 .now-list-line {
   display: flex;
