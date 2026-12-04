@@ -276,3 +276,25 @@ func TestLiveSchedulerSkipsMusicAdvance(t *testing.T) {
 		t.Fatal("advanceByTimer 不该退出直播态")
 	}
 }
+
+// 直播换线/同频道重播必须先停旧管线再下发：设备侧旧管线占着 ALSA 时直接换
+// URL 会让新管线 open 失败（ENOMEM）并卡在 status=1 不出声（2026-12-04 实测）。
+func TestLiveSwitchStopsOldPipelineFirst(t *testing.T) {
+	s, lp := newLiveSession(t)
+	ch := sampleChannel(t)
+	if err := s.StartLive(context.Background(), ch, 0); err != nil {
+		t.Fatal(err)
+	}
+	if lp.stops != 0 {
+		t.Fatalf("首次起播不该 Stop，实际 %d", lp.stops)
+	}
+	if err := s.StartLive(context.Background(), ch, 1); err != nil {
+		t.Fatal(err)
+	}
+	if lp.stops != 1 {
+		t.Fatalf("同频道换线应先 Stop 旧管线一次，实际 %d", lp.stops)
+	}
+	if len(lp.plays) != 2 || lp.plays[1] != "https://x/cctv1-b.m3u8" {
+		t.Fatalf("第二条线路应正常下发：%v", lp.plays)
+	}
+}

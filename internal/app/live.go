@@ -96,6 +96,11 @@ const (
 // 探得太勤等于和限流互相加码。
 var liveBackoffSteps = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
 
+// liveSwitchSettle 是直播换线/重播前「停旧管线 → 再下发」之间的等待。
+// 设备侧换 URL 时旧管线若还占着 ALSA，新管线会 open 失败（ENOMEM）并卡死；
+// 0.4 秒足够 ubus 的停播指令落地并释放音频子流，对观感只是短暂静音。
+const liveSwitchSettle = 400 * time.Millisecond
+
 // resetProbeLocked 把健康机拨回「刚起播」状态。不清 lineSwitches/lastSwitchAt：
 // ResumeLive 复用同一个 ref，自动换线的记账要延续（StartLive 造新 ref，天然归零）。
 func (r *liveRef) resetProbeLocked() {
@@ -152,6 +157,28 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		}
 	}
 	s.q.Reset()
+
+	// 已经在放直播（换线 / 同频道重播）时，先停掉旧管线再下发新 URL。
+	// 设备侧实测（LX05，2026-12-04）：旧管线还占着 ALSA 时直接换 URL，新的
+	// ALSA open 会失败（alsa.c "ALSA device can not be opened, NOMEM"），
+	// 之后播放器卡在 status=1 但不出声，只能等下一次全新 Play 才恢复。
+	// 先 Stop 能把旧管线/音频子流释放掉；代价是换线时多约 0.4 秒静音。
+	if s.isLive() {
+		s.liveMu.Lock()
+		if s.live != nil {
+			// 换线期间别让探测插进来动旧 ref。
+			s.live.probeDue = time.Now().Add(2 * time.Second)
+		}
+		s.liveMu.Unlock()
+		if err := s.player.Stop(ctx); err != nil {
+			log.Printf("[%s] 换直播前停旧管线失败（继续尝试下发）：%v", s.speaker.Name, err)
+		}
+		select {
+		case <-time.After(liveSwitchSettle):
+		case <-ctx.Done():
+			return fmt.Errorf("等待旧播放管线释放被取消：%w", ctx.Err())
+		}
+	}
 
 	t := netease.Track{
 		ID:       ch.SynthID(),
@@ -439,13 +466,21 @@ func (s *Session) liveApplyProbe(key string, line int, ch *live.Channel, res liv
 	ref.lastProbeAt = now
 	ref.probeDue = now.Add(s.app.liveProbeInterval())
 
-	// 设备「先报过在播、现在又不播」= 用户主动停（面板键/语音/自己关掉电视）。
-	// 这时不论源好坏都要停手：好的话重放会吵醒用户，坏的话换线 + 重放同样会。
+	// 设备「先报过在播、现在又不播」有两种可能：用户主动停（面板键/语音/关电视），
+	// 或者断流把播放器打停了（订阅源重启、CDN 短暂 403 等）。
+	// **只有源探测健康时才敢归因成用户停手**；源也坏的时候继续走下面的判坏→换线→
+	// 重播逻辑，否则「源短暂故障 → 设备停 → 源恢复」会永久卡在 halted（2026-12-04
+	// 实测：IPTV 订阅源重启把设备打停，10 分钟后才发现，退避根本没机会跑）。
+	// 代价是极小概率「用户关电视时源正好也坏」会重播一次；这是为了自动恢复做的取舍。
 	// 注意必须用 sawPlaying：起播失败时 status 也是 0，那种情况正是要换线的时候。
 	if ref.sawPlaying && !ref.playing {
-		s.haltLiveLocked(fmt.Sprintf("设备曾报在播、现在已停（status!=1），判定用户主动停止（%s）", res.Reason))
-		s.liveMu.Unlock()
-		return
+		if res.Verdict == live.VerdictLive {
+			s.haltLiveLocked(fmt.Sprintf("设备曾报在播、现在已停（status!=1），判定用户主动停止（%s）", res.Reason))
+			s.liveMu.Unlock()
+			return
+		}
+		log.Printf("[%s] 📺 设备已停但源也判坏（%s），按断流处理，继续换线/重播",
+			s.speaker.Name, res.Reason)
 	}
 
 	if res.Verdict == live.VerdictLive {

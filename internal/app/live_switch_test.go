@@ -676,3 +676,43 @@ func TestStateSigIncludesLiveDisplay(t *testing.T) {
 		t.Fatal("display 变化必须改变签名")
 	}
 }
+
+// 设备停止 + 源也判坏：不能直接判定为用户停手，必须继续走换线/重播。
+// 2026-12-04 事故：订阅源重启把设备打停，源恢复后设备没自己重连，
+// 旧逻辑「设备一停就 halted」让退避/换线完全没机会跑。
+func TestLiveDeviceStoppedWithDeadSourceStillSwitches(t *testing.T) {
+	env := newLiveSwitchEnv(t)
+	env.setLines([]string{env.lineSrv.URL + "/a.m3u8", env.lineSrv.URL + "/b.m3u8"})
+	env.startsWith(t)
+	env.s.liveSync(player.DeviceStatus{Status: 1})
+	env.s.liveSync(player.DeviceStatus{Status: 3})
+	if env.ref().playing {
+		t.Fatal("status=3 应记为不在播")
+	}
+
+	dead, memo := probeRes(live.VerdictDead, "HTTP 502")
+	env.s.liveApplyProbe(env.ch.Key, 0, env.ch, dead, memo)
+	r := env.ref()
+	if r.probeState == liveProbeHalted || r.faultReason == "halted" {
+		t.Fatalf("源也坏时不能判 halted：%+v", r)
+	}
+	if r.badStreak != 1 {
+		t.Fatalf("第一次判坏应只记 streak=1，实际 %d", r.badStreak)
+	}
+
+	// 第二次判坏：正常换到线路 2 并重新下发（playing 乐观置真）
+	env.s.liveApplyProbe(env.ch.Key, 0, env.ch, dead, memo)
+	r = env.ref()
+	if r.probeState == liveProbeHalted {
+		t.Fatal("第二次判坏应换线而不是 halted")
+	}
+	if r.line != 1 {
+		t.Fatalf("应换到线路 2，实际 line=%d", r.line)
+	}
+	if !r.playing {
+		t.Fatal("换线后应重新下发（playing=true）")
+	}
+	if last := env.lp.plays[len(env.lp.plays)-1]; last != env.lineSrv.URL+"/b.m3u8" {
+		t.Fatalf("应下发线路 2，实际 %s", last)
+	}
+}
