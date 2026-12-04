@@ -125,6 +125,20 @@ type Session struct {
 	muted      bool
 	mutePrev   int
 
+	// 设备命令的顺序性：seek 的「下发 + 回读确认」必须整段串行（只锁单次
+	// player 调用无法防止两次 seek 的确认步骤互相看到对方的位置）；next/prev
+	// 也要串行，否则连点时队列移动会交错。锁序：transportMu → seekApplyMu → 播放器。
+	transportMu sync.Mutex
+	seekApplyMu sync.Mutex
+
+	// 设备命令网关（docs/COMMAND-GATEWAY.md）：play/next/prev/jump/直播起播
+	// 先在这里按 60ms 窗口合并，再由 worker 执行一次重路径。execMu 把批次与
+	// pause/resume/stop/seek 等轻命令串起来；intentApplied 是已执行批次的最大
+	// 意图序号，随状态下发供前端做乐观显示的对账。
+	execMu        sync.Mutex
+	intentApplied atomic.Uint64
+	intents       intentQueue
+
 	// 电视直播（见 live.go）。liveMu 护住 live：写点在 HTTP handler 与调度器
 	// （liveSync），读点在状态快照/SSE。live != nil = 这台音箱当前归直播管，
 	// 音乐调度（推进/心动/歌词/scrobble/设备对账）整体让位。
@@ -153,6 +167,7 @@ func newSession(a *App, sp config.SpeakerConfig) (*Session, error) {
 		q:       queue.NewQueue(loop),
 		volume:  30,
 	}
+	s.intents.s = s
 	s.q.SetShuffle(queue.WantsShuffle(a.cfg.Loop))
 	s.pushTim = pushTimingFromConfig(sp)
 	if sp.StatusMode == "push" {
@@ -235,6 +250,8 @@ func (s *Session) startCurrent(ctx context.Context) error {
 }
 
 func (s *Session) next(ctx context.Context) error {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
 	s.clearPendingEdit()
 	if s.windowMode {
 		if s.q.Shuffle() || s.q.Loop() != queue.LoopList {
@@ -261,6 +278,8 @@ func (s *Session) next(ctx context.Context) error {
 }
 
 func (s *Session) prev(ctx context.Context) error {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
 	s.clearPendingEdit()
 	if s.windowMode {
 		if s.q.Shuffle() || s.q.Loop() != queue.LoopList {
@@ -479,6 +498,10 @@ type pendingSeek struct {
 // 轴约定：入参 positionMs 是**原曲轴**；对设备下发时 −TrialStartMs 换算成片段轴，
 // 回读比对后再 +TrialStartMs 换算回原曲轴存队列。
 func (s *Session) seekVerified(ctx context.Context, positionMs, tries int) bool {
+	// 整段（下发 + 回读确认）串行：只锁单次 player 调用时，两次并发 seek 的
+	// 确认步骤会互相看到对方的位置，导致误判/无谓重试。
+	s.seekApplyMu.Lock()
+	defer s.seekApplyMu.Unlock()
 	start := 0
 	if t, _, ok := s.q.Current(); ok {
 		start = t.TrialStartMs
@@ -1187,4 +1210,34 @@ func (s *Session) deviceView() map[string]any {
 		}
 	}
 	return out
+}
+
+// moveBy 是 Intent Queue 的净位移执行器：一次移动 + 一次 startCurrent。
+// |delta|==1 复用 next/prev（窗口+列表循环时可以走设备侧 Next，不必重推）；
+// 更大位移在服务端一次移动到位，避免把一次连点展开成 N 遍重路径。
+func (s *Session) moveBy(ctx context.Context, delta int) error {
+	if delta == 0 {
+		return nil
+	}
+	if delta == 1 {
+		return s.next(ctx)
+	}
+	if delta == -1 {
+		return s.prev(ctx)
+	}
+	s.clearPendingEdit()
+	if s.q.Shuffle() {
+		step, n := 1, delta
+		if n < 0 {
+			step, n = -1, -n
+		}
+		for i := 0; i < n; i++ {
+			if _, _, ok := s.q.Move(step, false); !ok {
+				return s.stopAtEnd()
+			}
+		}
+	} else if _, _, ok := s.q.Move(delta, false); !ok {
+		return s.stopAtEnd()
+	}
+	return s.startCurrent(ctx)
 }

@@ -624,17 +624,10 @@ func (a *App) hJump(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	if _, _, ok := s.q.Jump(req.Index); !ok {
-		writeErr(w, 400, fmt.Errorf("队列为空或下标越界"))
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	// 跳播也走 Intent Queue：连点多个曲目只执行最后落点。
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.startCurrent(ctx); err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "queue": s.view(5)})
+	a.writeIntent(w, s.intents.submit(ctx, &intent{kind: intentJump, jump: &req.Index}))
 }
 
 // hSearch 多类型搜索。type=song（默认）的响应结构与旧版逐字节兼容——
@@ -760,27 +753,12 @@ func (a *App) hPlay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	tracks, source, err := a.resolveTracks(req)
-	if err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	if len(tracks) == 0 {
-		writeErr(w, 404, fmt.Errorf("没有找到可播放的歌曲"))
-		return
-	}
-
-	s.q.Replace(tracks, source, req.Index)
-	// 手动换成普通歌单/搜索播放，退出无限心动（原因推给 UI，不静默消失）
-	s.StopHotmode("已切换到其他播放来源")
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	// 交给 Intent Queue：连点几个来源时只解析/起播最后一条，避免反复
+	// resolveTracks + 推窗。predicted/seq 供前端做乐观显示。
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.startCurrent(ctx); err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	s.probeSoon("建队列播放")
-	writeJSON(w, 200, map[string]any{"ok": true, "queue": s.view(5)})
+	res := s.intents.submit(ctx, &intent{kind: intentPlay, play: &req})
+	a.writeIntent(w, res)
 }
 
 // decodePlayReq 读请求体并合并 query 参数（方便 rest_command 直接拼 URL）。
@@ -1161,23 +1139,14 @@ func (a *App) hNext(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
+	it := &intent{kind: intentNext, delta: 1}
 	if s.isLive() {
-		// 直播态的"下一首"就是换台：在当前分组内环形切换。
-		if err := s.LiveStep(ctx, 1); err != nil {
-			writeErr(w, 502, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "live_stepped": true})
-		return
+		// 直播态的"下一首"就是分组内换台。
+		it = &intent{kind: intentLiveStep, delta: 1}
 	}
-	if err := s.next(ctx); err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	s.probeSoon("下一首")
-	writeJSON(w, 200, map[string]any{"ok": true, "queue": s.view(3)})
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	a.writeIntent(w, s.intents.submit(ctx, it))
 }
 
 func (a *App) hPrev(w http.ResponseWriter, r *http.Request) {
@@ -1186,22 +1155,13 @@ func (a *App) hPrev(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
+	it := &intent{kind: intentPrev, delta: -1}
 	if s.isLive() {
-		if err := s.LiveStep(ctx, -1); err != nil {
-			writeErr(w, 502, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "live_stepped": true})
-		return
+		it = &intent{kind: intentLiveStep, delta: -1}
 	}
-	if err := s.prev(ctx); err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	s.probeSoon("上一首")
-	writeJSON(w, 200, map[string]any{"ok": true, "queue": s.view(3)})
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	a.writeIntent(w, s.intents.submit(ctx, it))
 }
 
 func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
@@ -1210,6 +1170,8 @@ func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	if s.isLive() {
 		// 直播是无界媒体：暂停只停设备，恢复走 ResumeLive（从最新内容重发）。
 		if err := s.PauseLive(r.Context()); err != nil {
@@ -1235,6 +1197,8 @@ func (a *App) hResume(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	if s.isLive() {
 		if err := s.ResumeLive(r.Context()); err != nil {
 			writeErr(w, 502, err)
@@ -1279,6 +1243,8 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	// 停止 = 停掉这台音箱当前的一切。直播态下就是关直播。
 	if s.StopLive(r.Context()) {
 		writeJSON(w, 200, map[string]any{"ok": true, "live_stopped": true})
@@ -1491,6 +1457,8 @@ func (a *App) hSeek(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	if err := s.Seek(ctx, pos); err != nil {

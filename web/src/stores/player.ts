@@ -6,6 +6,7 @@ import type {
   LiveMeta,
   LiveState,
   LyricPayload,
+  PredictedTarget,
   QueueFull,
   Speaker,
   StatePayload,
@@ -13,6 +14,17 @@ import type {
 } from '../api/types'
 
 const SPEAKER_KEY = 'xiaoai_mb_speaker'
+
+/** 服务端 Intent Queue 的乐观显示状态：点击后先按预测换 UI，SSE 到达后吸附。 */
+type OptimisticIntent = {
+  kind: 'nav' | 'live' | 'play'
+  seq: number
+  delta: number
+  jump?: number
+  track: Track | null
+  live: { key: string; name: string; group: string; logo: string } | null
+  at: number
+}
 
 /**
  * 播放器全局状态。
@@ -44,6 +56,7 @@ function createPlayerStore() {
   const liveMeta = ref<LiveMeta | null>(null)
   const liveLoading = ref(false)
   const liveError = ref('')
+  const optimistic = ref<OptimisticIntent | null>(null)
   const mode = computed(() => (state.value?.mode === 'live' ? 'live' : 'music'))
   const isLive = computed(() => mode.value === 'live')
   const live = computed<LiveState | null>(() => (isLive.value ? state.value?.live || null : null))
@@ -60,7 +73,15 @@ function createPlayerStore() {
     // 旧服务端（还没有 live.media）兼容：按频道口径显示
     return { id: 0, name: l.name, artists: l.group, album: l.sub, cover: l.logo, duration_ms: 0 }
   })
-  const current = computed<Track | null>(() => (live.value ? liveTrack.value : state.value?.queue.current || queue.value?.current || null))
+  const optimisticLiveTrack = computed<Track | null>(() => {
+    const l = optimistic.value?.live
+    if (!l) return null
+    return { id: 0, name: l.name, artists: l.group, album: '', cover: l.logo, duration_ms: 0 }
+  })
+  const current = computed<Track | null>(() => {
+    if (live.value) return optimisticLiveTrack.value ?? liveTrack.value
+    return optimistic.value?.track ?? state.value?.queue.current ?? queue.value?.current ?? null
+  })
 
   // 节目进度（不可拖动，只作倒计时视觉反馈）。没有节目单时返回 null → 播放器隐藏进度行。
   const liveProgram = computed(() => {
@@ -96,6 +117,7 @@ function createPlayerStore() {
   })
   const durationMs = computed(() => {
     if (isLive.value) return liveProgram.value?.dur || 0
+    if (optimistic.value?.track) return optimistic.value.track.duration_ms || 0
     return state.value?.queue.duration_ms || queue.value?.current?.duration_ms || 0
   })
   // 队列长度优先取 SSE 帧里的真值：/api/queue 那份是按需拉的快照，
@@ -266,15 +288,187 @@ function createPlayerStore() {
     }
   }
 
+  // 传输类动作在忙时直接忽略：连点上一首/下一首/切频道会并发下发设备命令，
+  // 既可能把队列移动交错，也会叠出多条 SSH 连接。
+  function whenIdle<T>(fn: () => Promise<T | null>): Promise<T | null> | null {
+    return busy.value ? null : fn()
+  }
+
+  // ---- Intent Queue 的乐观显示 ----
+  //
+  // 服务端会在 60ms 窗口内把一阵连点合并成一次「净位移」，但 UI 不能等它执行完
+  // 才动：点击时先按本地队列快照换标题/封面/进度，响应里的 predicted 再校正；
+  // 等 SSE 的 intent_seq 覆盖自己最后一条意图后，清除乐观状态、以服务端为准。
+
+  function predictNavLocal(delta: number, jump?: number): Track | null {
+    if (shuffle.value) return null // 随机落点无法预测，只显示「切换中 · +N」
+    const tracks = queue.value?.tracks || []
+    if (!tracks.length) return null
+    const base = state.value?.queue.index ?? queue.value?.index ?? 0
+    let idx = jump != null ? jump : base + delta
+    if (jump == null && repeat.value === 'none' && (idx < 0 || idx >= tracks.length)) {
+      return null // 会停到队尾
+    }
+    idx = ((idx % tracks.length) + tracks.length) % tracks.length
+    return tracks[idx] || null
+  }
+
+  function bumpNav(delta: number, jump?: number) {
+    const o: OptimisticIntent = optimistic.value ?? {
+      kind: 'nav', seq: 0, delta: 0, track: null, live: null, at: Date.now(),
+    }
+    if (jump != null) {
+      o.jump = jump
+      o.delta = 0
+    } else if (o.jump != null) {
+      o.jump += delta
+    } else {
+      o.delta += delta
+    }
+    o.kind = 'nav'
+    o.track = predictNavLocal(o.delta, o.jump)
+    o.at = Date.now()
+    optimistic.value = o
+    posBase = 0
+    posAt = Date.now()
+    armOptimisticTimeout()
+  }
+
+  function bumpLive(delta: number, key?: string) {
+    const l = live.value
+    let target: OptimisticIntent['live'] = null
+    if (key) {
+      const c = liveGroups.value.flatMap((g) => g.channels).find((x) => x.key === key)
+      if (c) target = { key: c.key, name: c.name, group: c.group, logo: c.logo }
+    } else if (l) {
+      const g = liveGroups.value.find((x) => x.name === l.group)
+      const i = g?.channels.findIndex((c) => c.key === l.key) ?? -1
+      if (g && i >= 0) {
+        const n = g.channels.length
+        const c = g.channels[((i + delta) % n + n) % n]
+        if (c) target = { key: c.key, name: c.name, group: c.group, logo: c.logo }
+      }
+    }
+    optimistic.value = {
+      kind: 'live',
+      seq: optimistic.value?.seq ?? 0,
+      delta: 0,
+      track: null,
+      live: target,
+      at: Date.now(),
+    }
+    armOptimisticTimeout()
+  }
+
+  function applyPredicted(p?: PredictedTarget) {
+    const o = optimistic.value
+    if (!p || !o) return
+    if (p.kind === 'nav' && p.index != null && p.name) {
+      o.track = {
+        id: p.song_id || 0,
+        name: p.name,
+        artists: p.artists || '',
+        album: p.album || '',
+        cover: p.cover || '',
+        duration_ms: p.duration_ms || 0,
+        trial_start_ms: p.trial_start_ms || undefined,
+        trial_end_ms: p.trial_end_ms || undefined,
+      }
+    }
+    if (p.kind === 'live' && p.key) {
+      o.live = { key: p.key, name: p.name || '', group: p.group || '', logo: p.logo || '' }
+    }
+  }
+
+  let optimisticTimer: number | null = null
+  function clearOptimistic() {
+    optimistic.value = null
+    if (optimisticTimer !== null) {
+      clearTimeout(optimisticTimer)
+      optimisticTimer = null
+    }
+  }
+  function armOptimisticTimeout() {
+    if (optimisticTimer !== null) clearTimeout(optimisticTimer)
+    optimisticTimer = window.setTimeout(() => {
+      optimisticTimer = null
+      if (!optimistic.value) return
+      // SSE 丢帧/断流兜底：拉一次真值并放弃乐观显示。
+      clearOptimistic()
+      void loadState()
+      void loadQueue()
+    }, 6000)
+  }
+  function noteIntentReply(r: api.QueueActionReply | null) {
+    if (!r) {
+      clearOptimistic()
+      return
+    }
+    if (r.seq && optimistic.value) {
+      optimistic.value.seq = Math.max(optimistic.value.seq, r.seq)
+    }
+    applyPredicted(r.predicted)
+    // SSE 可能比 HTTP 响应先到：响应回来时如果服务端已经执行到这一批，直接收尾。
+    const applied = state.value?.intent_seq ?? 0
+    if (optimistic.value && optimistic.value.seq > 0 && applied >= optimistic.value.seq) {
+      clearOptimistic()
+      return
+    }
+    armOptimisticTimeout()
+  }
+  async function sendIntent(fn: () => Promise<api.QueueActionReply>): Promise<api.QueueActionReply | null> {
+    try {
+      const r = await fn()
+      noteIntentReply(r)
+      return r
+    } catch (e) {
+      error.value = (e as Error).message
+      clearOptimistic()
+      return null
+    }
+  }
+
+  watch(
+    () => state.value?.intent_seq,
+    (seq) => {
+      if (seq == null) return
+      const o = optimistic.value
+      if (o && o.seq > 0 && seq >= o.seq) clearOptimistic()
+    },
+  )
+
+  const pendingNavLabel = computed(() => {
+    const o = optimistic.value
+    if (!o) return ''
+    if (o.kind === 'play') return '正在打开…'
+    if (o.kind === 'live') return '换台中…'
+    if (o.jump != null) return `切换中 · 第 ${o.jump + 1} 首`
+    if (o.delta > 0) return `切换中 · +${o.delta}`
+    if (o.delta < 0) return `切换中 · ${o.delta}`
+    return '切换中…'
+  })
+
   const actions = {
-    toggle: () => (playing.value ? act('暂停', () => api.pause(speakerId.value)) : act('继续', () => api.resume(speakerId.value))),
-    play: () => act('继续', () => api.resume(speakerId.value)),
-    pause: () => act('暂停', () => api.pause(speakerId.value)),
-    stop: () => act('停止', () => api.stop(speakerId.value)),
-    next: () => act('下一首', () => api.next(speakerId.value)),
-    prev: () => act('上一首', () => api.prev(speakerId.value)),
-    jump: (i: number) => act('切歌', () => api.jump(i, speakerId.value)),
+    toggle: () => whenIdle(() => (playing.value ? act('暂停', () => api.pause(speakerId.value)) : act('继续', () => api.resume(speakerId.value)))),
+    play: () => whenIdle(() => act('继续', () => api.resume(speakerId.value))),
+    pause: () => whenIdle(() => act('暂停', () => api.pause(speakerId.value))),
+    stop: () => whenIdle(() => act('停止', () => api.stop(speakerId.value))),
+    next: () => {
+      if (isLive.value) bumpLive(1)
+      else bumpNav(1)
+      return sendIntent(() => api.next(speakerId.value))
+    },
+    prev: () => {
+      if (isLive.value) bumpLive(-1)
+      else bumpNav(-1)
+      return sendIntent(() => api.prev(speakerId.value))
+    },
+    jump: (i: number) => {
+      bumpNav(0, i)
+      return sendIntent(() => api.jump(i, speakerId.value))
+    },
     seekTo: (ms: number) => {
+      if (busy.value || optimistic.value) return null
       // 先钳进可播区间（试听曲拖到片段外只会白等），再本地跳——服务端也会钳一次
       const start = trialStartMs.value
       const end = playableEndMs.value
@@ -322,7 +516,14 @@ function createPlayerStore() {
       if (!t) return Promise.resolve(null)
       return act('红心', () => api.setLike(t.id, !liked.value, speakerId.value), { resync: false })
     },
-    playSource: (src: api.PlaySource) => act('播放', () => api.play(src, speakerId.value)),
+    playSource: (src: api.PlaySource) => {
+      optimistic.value = {
+        kind: 'play', seq: optimistic.value?.seq ?? 0, delta: 0,
+        track: null, live: null, at: Date.now(),
+      }
+      armOptimisticTimeout()
+      return sendIntent(() => api.play(src, speakerId.value))
+    },
     enqueueSource: (src: api.PlaySource, nextNow = false) => act('添加队列', () => api.enqueue(src, nextNow, speakerId.value)),
     startHotmode: (seed: 'current' | 'liked' | string) => act('心动模式', () => api.hotmode(seed, speakerId.value)),
     stopHotmode: () => act('心动停止', () => api.hotmodeStop(speakerId.value)),
@@ -340,15 +541,18 @@ function createPlayerStore() {
     },
     playLive: async (key: string, line?: number) => {
       liveError.value = ''
-      const r = await act('直播起播', () => api.livePlay(key, line, speakerId.value), { resync: false })
+      bumpLive(0, key)
+      const r = await sendIntent(() => api.livePlay(key, line, speakerId.value))
       await loadState()
       return r
     },
     stopLive: async () => {
+      if (busy.value) return null
       await act('停止直播', () => api.liveStop(speakerId.value), { resync: false })
       await loadState()
     },
     switchLiveLine: async (line: number) => {
+      if (busy.value) return null
       const r = await act('换线', () => api.liveLine(line, live.value?.key, speakerId.value), { resync: false })
       await loadState()
       return r
@@ -489,6 +693,8 @@ function createPlayerStore() {
     liveMeta,
     liveLoading,
     liveError,
+    optimistic,
+    pendingNavLabel,
     // 方法
     start,
     stop,

@@ -116,11 +116,12 @@ func (s *Session) stateSig() string {
 			}
 		}
 	}
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s",
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
 		playErrSong, playErr,
-		liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveNowTitle, liveDisplay)
+		liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveNowTitle, liveDisplay,
+		s.intentApplied.Load())
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。
@@ -143,7 +144,10 @@ func (s *Session) statePayload(ctx context.Context, freshProbe bool) map[string]
 	if freshProbe {
 		s.triggerProbeWait(ctx)
 	}
-	out := map[string]any{"ok": true, "speaker": s.speaker.ID, "queue": s.view(5), "poll": s.pollDebug()}
+	out := map[string]any{"ok": true, "speaker": s.speaker.ID, "queue": s.view(5), "poll": s.pollDebug(),
+		// 已执行的设备命令批次序号：前端用它做乐观显示的对账（见 docs/COMMAND-GATEWAY.md）。
+		"intent_seq": s.intentApplied.Load(),
+	}
 	// 播放来源：music（默认）或 live。前端据此切换底部播放器形态。
 	// HA 集成不读这个字段，直播期间它会看到一份空队列（暂停态）——这正是
 	// 「一台音箱同一时刻只归一个来源」的预期表现。

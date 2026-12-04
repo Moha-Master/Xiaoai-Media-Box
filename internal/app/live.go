@@ -726,7 +726,7 @@ func (s *Session) LiveStep(ctx context.Context, delta int) error {
 		return fmt.Errorf("当前频道已不在订阅快照里（订阅刷新或频道改名），请重新起播")
 	}
 	n := len(group.Channels)
-	if n <= 1 {
+	if n <= 1 || delta == 0 {
 		return nil
 	}
 	cur := 0
@@ -736,11 +736,7 @@ func (s *Session) LiveStep(ctx context.Context, delta int) error {
 			break
 		}
 	}
-	step := 1
-	if delta < 0 {
-		step = -1
-	}
-	next := (cur + step + n) % n
+	next := ((cur+delta)%n + n) % n
 	ch := group.Channels[next]
 	log.Printf("[%s] 📺 直播换台：%s → %s（%s / %s，分组内 %d/%d）",
 		s.speaker.Name, group.Channels[cur].Name, ch.Name, ch.Sub, ch.Group, next+1, n)
@@ -918,14 +914,10 @@ func (a *App) hLivePlay(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.StartLive(ctx, ch, line); err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	lv, _ := s.livePayload()
-	writeJSON(w, 200, map[string]any{"ok": true, "live": lv})
+	res := s.intents.submit(ctx, &intent{kind: intentLivePlay, liveKey: ch.Key, liveLine: &line})
+	a.writeIntent(w, res)
 }
 
 // hLiveLine 同频道换线路：重新下发对应地址，不改变频道身份。
@@ -965,14 +957,10 @@ func (a *App) hLiveLine(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, fmt.Errorf("频道不存在（订阅可能刚刷新过）"))
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	if err := s.StartLive(ctx, ch, *req.Line); err != nil {
-		writeErr(w, 502, err)
-		return
-	}
-	lv, _ := s.livePayload()
-	writeJSON(w, 200, map[string]any{"ok": true, "live": lv})
+	res := s.intents.submit(ctx, &intent{kind: intentLivePlay, liveKey: ch.Key, liveLine: req.Line})
+	a.writeIntent(w, res)
 }
 
 func (a *App) hLiveStop(w http.ResponseWriter, r *http.Request) {

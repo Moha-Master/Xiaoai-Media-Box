@@ -8,6 +8,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -186,6 +187,10 @@ type ubusSSHPlayer struct {
 	timeout int
 	media   string
 	playTyp int
+	// opMu 串行化所有远端操作：每次操作都新建一条 SSH 连接，并发握手会被
+	// 设备 sshd 直接 reset（拖音量/进度条、连点切歌都会触发）。只串行、不合并，
+	// 业务层的合并（音量同值、进度松手）仍在上面做。
+	opMu sync.Mutex
 }
 
 // NewUbusSSH 返回通过 SSH 调设备 ubus 的播放器。
@@ -223,6 +228,10 @@ func (p *ubusSSHPlayer) runOut(ctx context.Context, remote string) ([]byte, erro
 // "Connection reset by peer"）。整窗 payload 一旦超过这个量级，就不能再塞进
 // ssh 的 command 参数，只能走 stdin 传到设备临时文件再由远端展开。
 func (p *ubusSSHPlayer) runOutInput(ctx context.Context, remote string, stdin []byte) ([]byte, error) {
+	// 所有远端操作在此串行：并发 SSH 握手会被设备 sshd reset。
+	// 只串行、不合并——需要合并的语义（音量同值、进度松手）在调用方做。
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 	// 一次操作一条连接（与原来的 `exec ssh` 等价，不做连接池）。
 	// 用一次操作的超时同时约束拨号/握手/读写，避免 device 卡住时挂死。
 	timeout := 15 * time.Second

@@ -114,6 +114,29 @@ export interface StatePayload {
   mode?: 'music' | 'live'
   /** mode=live 时的在播频道信息 */
   live?: LiveState
+  /** 已执行的设备命令批次序号：前端乐观显示的对账锚点 */
+  intent_seq?: number
+}
+
+/** Intent Queue 返回的「最终落点」预测（不解析媒体，只给展示用元数据） */
+export interface PredictedTarget {
+  kind: 'nav' | 'play' | 'live'
+  index?: number
+  song_id?: number
+  name?: string
+  artists?: string
+  album?: string
+  cover?: string
+  duration_ms?: number
+  trial_start_ms?: number
+  trial_end_ms?: number
+  stopped?: boolean
+  shuffle?: boolean
+  delta?: number
+  empty?: boolean
+  key?: string
+  group?: string
+  logo?: string
 }
 
 export interface LyricLine {

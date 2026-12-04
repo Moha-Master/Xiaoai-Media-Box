@@ -142,11 +142,10 @@ const modeTitle = computed(() => {
 const volIcon = computed(() => (player.muted || player.volume === 0 ? '$volMute' : player.volume < 40 ? '$volLow' : '$volHigh'))
 
 // ---- 音量滑块 ----
-// 拖动过程中只改本地草稿，停手 180ms 后才落一次 POST。
+// 拖动过程中只改本地草稿，**松手（@end）才落一次 POST**；键盘方向键用 keyup 兜底。
 // 直接绑 player.volume 会在每个 mousemove 上发一次请求；ssh 播放器每次操作
 // 新建一条连接，并发握手会被设备 sshd 直接 reset（实测 12 并发挂 7 个）。
 const volDraft = ref(player.muted ? 0 : player.volume)
-let volTimer: number | null = null
 let volDragging = false
 watch(
   () => [player.volume, player.muted] as const,
@@ -155,10 +154,6 @@ watch(
   },
 )
 function flushVolume() {
-  if (volTimer !== null) {
-    clearTimeout(volTimer)
-    volTimer = null
-  }
   volDragging = false
   const v = volDraft.value
   if (player.muted || v !== player.volume) void player.actions.setVolume(v)
@@ -166,16 +161,41 @@ function flushVolume() {
 function onVolumeInput(v: number) {
   volDraft.value = Math.round(v)
   volDragging = true
-  if (volTimer !== null) clearTimeout(volTimer)
-  volTimer = window.setTimeout(flushVolume, 180)
 }
 function onVolumeEnd(v: number) {
   volDraft.value = Math.round(v)
   flushVolume()
 }
-onUnmounted(() => {
-  if (volTimer !== null) clearTimeout(volTimer)
-})
+
+// ---- 进度条滑块 ----
+// 和音量同一套：拖动只改草稿，松手才发一次 /api/seek。
+// 每次 seek 不是一次 SSH 就完事：player_set_positon 后还要回读确认（最多两轮），
+// 按 mousemove 发会成倍放大设备操作。
+const seekDraft = ref(0)
+let seekDragging = false
+watch(
+  () => [pos.value, dur.value] as const,
+  ([p, d]) => {
+    if (!seekDragging) seekDraft.value = d > 0 ? (p / d) * 100 : 0
+  },
+  { immediate: true },
+)
+function flushSeek() {
+  seekDragging = false
+  if (!dur.value) return
+  const target = Math.round((seekDraft.value / 100) * dur.value)
+  // 松手位置和当前进度差不到 0.5 秒就不用下发
+  if (Math.abs(target - player.positionMs) < 500) return
+  void player.actions.seekTo(target)
+}
+function onSeekInput(v: number) {
+  seekDraft.value = v
+  seekDragging = true
+}
+function onSeekEnd(v: number) {
+  seekDraft.value = v
+  flushSeek()
+}
 const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂停')
 </script>
 
@@ -214,6 +234,16 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
             @click="cur && go('now')"
           >
             {{ cur ? cur.name : '没有播放中的内容' }}
+            <v-chip
+              v-if="player.pendingNavLabel"
+              size="x-small"
+              variant="tonal"
+              color="primary"
+              class="ml-1"
+              title="服务端正在合并这批操作；界面先显示预测目标，确认后会自动吸附"
+            >
+              {{ player.pendingNavLabel }}
+            </v-chip>
             <v-chip
               v-if="isTrial"
               size="x-small"
@@ -275,7 +305,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
               variant="text"
               size="small"
               :title="prevTitle"
-              :disabled="!canSkip"
+              :disabled="!canSkip || !!player.busy"
               @click="player.actions.prev()"
             />
             <v-btn
@@ -294,7 +324,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
               variant="text"
               size="small"
               :title="nextTitle"
-              :disabled="!canSkip"
+              :disabled="!canSkip || !!player.busy"
               @click="player.actions.next()"
             />
           </div>
@@ -356,16 +386,18 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
             <span class="text-caption mb-dim mb-mono mb-progress-time">{{ offline ? '--:--' : fmtMs(pos) }}</span>
             <div class="mb-seek-wrap">
               <v-slider
-                :model-value="dur ? (pos / dur) * 100 : 0"
+                :model-value="seekDraft"
                 :max="100"
                 :step="0.1"
                 color="primary"
                 density="compact"
                 hide-details
                 thumb-size="11"
-                :disabled="offline || !cur || !dur"
+                :disabled="offline || !cur || !dur || !!player.optimistic"
                 class="mb-seek"
-                @update:model-value="(v: number) => dur && player.actions.seekTo(Math.round((v / 100) * dur))"
+                @update:model-value="(v: number) => onSeekInput(v)"
+                @end="(v: number) => onSeekEnd(v)"
+                @keyup="flushSeek"
               />
               <!-- 可播区段 overlay：落在区间外压暗，区间内 accent 色带高亮 -->
               <div class="mb-seek-dim" :style="dimLeftStyle" />
@@ -400,6 +432,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           style="width: 110px; flex: none"
           @update:model-value="(v: number) => onVolumeInput(v)"
           @end="(v: number) => onVolumeEnd(v)"
+          @keyup="flushVolume"
         />
         <v-btn
           v-if="isLive || player.hasQueue"

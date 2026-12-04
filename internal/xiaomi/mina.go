@@ -426,6 +426,17 @@ type minaPlayer struct {
 	deviceID string
 	media    string
 	playType int
+	// opMu 与 ubusSSHPlayer 同义：同一台音箱的设备操作串行执行。
+	// 云端虽然不会被 SSH 握手 reset，但并发 remote/ubus 请求同样会互相拖慢，
+	// 也更容易触发 MiNA 的限流。合并语义（音量/进度）仍由上层负责。
+	opMu sync.Mutex
+}
+
+// call 串行化一次云端 ubus 调用（本 player 专属，Client 也可能被别的场景共享）。
+func (p *minaPlayer) call(ctx context.Context, path, method string, msg any) (string, error) {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	return p.client.ubusCall(ctx, p.deviceID, path, method, msg)
 }
 
 func NewPlayer(sp config.SpeakerConfig, x config.XiaomiConfig) (player.Player, error) {
@@ -472,14 +483,14 @@ func (p *minaPlayer) Describe() string {
 }
 
 func (p *minaPlayer) Play(ctx context.Context, url string, t netease.Track) error {
-	_, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_play_url", map[string]any{
+	_, err := p.call(ctx, "mediaplayer", "player_play_url", map[string]any{
 		"url": url, "type": p.playType, "media": p.media,
 	})
 	return err
 }
 
 func (p *minaPlayer) PlayWindow(ctx context.Context, items []player.WindowTrack, start int) error {
-	_, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_play_music", map[string]any{
+	_, err := p.call(ctx, "mediaplayer", "player_play_music", map[string]any{
 		"music": player.WindowPayload(items), "media": p.media,
 	})
 	return err
@@ -487,14 +498,14 @@ func (p *minaPlayer) PlayWindow(ctx context.Context, items []player.WindowTrack,
 
 // SetLoop 见 ubusSSHPlayer.SetLoop：payload 列表默认播完即停，必须显式设循环。
 func (p *minaPlayer) SetLoop(ctx context.Context) error {
-	_, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_set_loop", map[string]any{
+	_, err := p.call(ctx, "mediaplayer", "player_set_loop", map[string]any{
 		"type": 1, "media": p.media,
 	})
 	return err
 }
 
 func (p *minaPlayer) operation(ctx context.Context, action string) error {
-	_, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_play_operation", map[string]any{
+	_, err := p.call(ctx, "mediaplayer", "player_play_operation", map[string]any{
 		"action": action, "media": p.media,
 	})
 	return err
@@ -507,7 +518,7 @@ func (p *minaPlayer) Prev(ctx context.Context) error   { return p.operation(ctx,
 func (p *minaPlayer) Stop(ctx context.Context) error   { return p.operation(ctx, "stop") }
 
 func (p *minaPlayer) Seek(ctx context.Context, positionMs int) error {
-	info, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_set_positon", map[string]any{
+	info, err := p.call(ctx, "mediaplayer", "player_set_positon", map[string]any{
 		"position": positionMs, "media": p.media,
 	})
 	if err != nil {
@@ -525,12 +536,12 @@ func (p *minaPlayer) Seek(ctx context.Context, positionMs int) error {
 }
 
 func (p *minaPlayer) Volume(ctx context.Context, value int) error {
-	_, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_set_volume", map[string]any{"volume": value})
+	_, err := p.call(ctx, "mediaplayer", "player_set_volume", map[string]any{"volume": value})
 	return err
 }
 
 func (p *minaPlayer) Status(ctx context.Context) (player.DeviceStatus, error) {
-	info, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_get_play_status", map[string]any{"media": p.media})
+	info, err := p.call(ctx, "mediaplayer", "player_get_play_status", map[string]any{"media": p.media})
 	if err != nil {
 		return player.DeviceStatus{}, err
 	}

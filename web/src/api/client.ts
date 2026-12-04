@@ -7,6 +7,7 @@ import type {
   LiveState,
   NewAlbum,
   Playlist,
+  PredictedTarget,
   LyricPayload,
   QueueFull,
   QueueView,
@@ -154,6 +155,11 @@ export interface QueueActionReply {
   queue?: QueueView
   added?: number
   warning?: string
+  /** Intent Queue：applied / superseded（被后续意图覆盖） */
+  status?: 'applied' | 'superseded' | 'error'
+  /** 已执行批次序号（前端乐观显示的对账锚点） */
+  seq?: number
+  predicted?: PredictedTarget
 }
 
 /**
