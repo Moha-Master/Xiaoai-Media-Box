@@ -31,9 +31,9 @@ make build
 ./bin/xiaoai-mb
 ```
 
-然后浏览器打开 `http://<本机IP>:8088/`。**全新安装的第一屏是「设置访问密码」**
-（之后所有接口才放行），然后进入四步配置向导：
+然后浏览器打开 `http://<本机IP>:8088/`，进入设置向导：
 
+0. **设置密码**：设置一个用于 WebUI 和接口调用的密码；
 1. **服务地址**：监听端口 + 音箱取流地址（`public_base` 会用你此刻访问的地址自动填好）；
 2. **网易云账号**：手机扫码登录（可跳过，但之后无法播放）；
 3. **音箱**：添加音箱，选「原厂（云端）」或「刷机（SSH）」；云端音箱需要先扫码授权小米账号；
@@ -81,10 +81,6 @@ docs/                  设备侧协议调研记录
 
 浏览器打开 `http://<host>:<port>/` 访问 WebUI 以使用项目的主要功能。启动时如果工作目录下没有 `config.json`，WebUI 会自动进入配置向导。
 
-主题默认**跟随系统的亮/暗**（系统切换夜间模式时页面实时跟着变），顶栏右侧的按钮可以在
-「跟随系统 → 浅色 → 深色」之间切换，选择记在浏览器本地（`localStorage` 的 `xmb-theme`），
-不写进服务端配置——它只影响这台设备的显示，手机和电脑各用各的更合理。
-
 ## 高级
 
 ### 状态感知模式（`status_mode`）
@@ -109,12 +105,3 @@ docs/                  设备侧协议调研记录
    建议 `chmod 600 /data/etc/state_reporter.conf`（里面现在有密码）；
 3. **开机自启**：将仓库内 `scripts/state_reporter.initd` 放置到音箱的文件系统中 `/etc/init.d/state_reporter`，
    再 `ln -s ../init.d/state_reporter /etc/rc.d/S78state_reporter`。
-
-手工试跑（不装 init.d，命令行首参覆盖 conf 里的 url）：
-
-```bash
-sh /tmp/state_reporter.sh "http://<本服务局域网IP>:8088/api/device/state?speaker=<音箱ID>"
-```
-
-手工试跑只覆盖 `url`；服务端启用密码时 `auth_token` 仍然从 conf 读取，先填好再试。
-脚本全程**零磁盘写入**。

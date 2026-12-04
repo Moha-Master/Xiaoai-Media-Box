@@ -1,0 +1,19 @@
+#EXTM3U x-tvg-url="https://example.com/u/token/playback.xml" catchup="append" catchup-source="?playbackbegin=${(b)yyyyMMddHHmmss}&playbackend=${(e)yyyyMMddHHmmss}"
+#EXTINF:-1 tvg-id="CCTV1综合" tvg-name="CCTV1综合" tvg-logo="https://example.com/logo/cctv1.png" catchup="none" group-title="央视",CCTV1综合
+https://example.com/u/token/relay/ysp-cctv1.m3u8
+#EXTINF:-1 tvg-id="CCTV1综合" tvg-name="CCTV1综合" tvg-logo="https://example.com/logo/cctv1-alt.png" catchup="none" group-title="央视",CCTV1综合
+https://example.com/u/token/relay/bestv-fj-165.m3u8
+#EXTINF:-1 tvg-id="CCTV1综合" tvg-name="CCTV1综合" tvg-logo="https://example.com/logo/cctv1-src.webp" group-title="央视",CCTV1综合
+https://example.com/u/token/608807420
+#EXTINF:-1 tvg-id="CCTV13新闻" tvg-name="CCTV13新闻" tvg-logo="https://example.com/logo/cctv13.png" catchup="none" group-title="央视",CCTV13新闻
+https://example.com/u/token/relay/ysp-cctv13.m3u8
+#EXTINF:-1 tvg-id="CCTV新闻" tvg-name="CCTV新闻" tvg-logo="https://example.com/logo/cctv-xinwen.png" catchup="none" group-title="央视",CCTV13新闻
+https://example.com/u/token/relay/bestv-fj-173.m3u8
+#EXTINF:-1 tvg-id="东南卫视" tvg-name="东南卫视" tvg-logo="https://example.com/logo/dnws.jpg" catchup="none" group-title="卫视",东南卫视
+https://example.com/u/token/relay/fjtv-province-665248966136664064.m3u8
+#EXTINF:-1 tvg-id="东南卫视" tvg-name="东南卫视" tvg-logo="https://example.com/logo/dnws2.png" catchup="none" group-title="卫视",东南卫视
+https://example.com/u/token/relay/bestv-fj-155.m3u8
+# 普通注释行，应被忽略
+#EXTINF:-1,无属性无分组频道
+rtsp://not-http.example.com/x
+#EXTINF:-1 group-title="央视",缺 URL 的频道

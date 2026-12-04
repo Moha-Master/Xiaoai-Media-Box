@@ -11,10 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/auth"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/config"
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/live"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/netease"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/player"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/queue"
@@ -100,6 +102,43 @@ type App struct {
 	// 访问密码（auth.json，见 internal/webauth）。nil 只出现在手工构造的
 	// 测试 App 里——那种情况下 gate 直接放行。
 	auth *webauth.Store
+
+	// 电视直播来源（见 internal/live 与 app/live.go）。nil = 未配置订阅。
+	// 支持管理页热更新（唯一不动 Session 的配置块）。
+	liveSvc *live.Service
+	bootCtx context.Context // Start 时记下，供热更新后新建 Service 挂刷新循环用
+
+	// 直播自动换线的两个热更新参数。运行期 a.cfg 是只读的（拓扑改动一律重启），
+	// 而这两个值要能改完即生效：用原子快照而不是写 a.cfg.Live，
+	// 否则管理页 PUT 与 500ms 调度器的读取构成数据竞态。
+	liveKnobs atomic.Pointer[liveKnobs]
+}
+
+// liveKnobs 是直播自动换线的运行时参数快照。
+type liveKnobs struct {
+	probe      time.Duration
+	autoSwitch bool
+	display    string
+}
+
+// newLiveKnobs 把配置折算成运行时参数；nil 配置按默认值（开启、20 秒、频道优先）。
+func newLiveKnobs(lv *config.LiveConfig) *liveKnobs {
+	k := &liveKnobs{
+		probe:      time.Duration(config.DefaultLiveProbeSeconds) * time.Second,
+		autoSwitch: true,
+		display:    config.LiveDisplayChannel,
+	}
+	if lv == nil {
+		return k
+	}
+	if lv.ProbeSeconds > 0 {
+		k.probe = time.Duration(lv.ProbeSeconds) * time.Second
+	}
+	k.autoSwitch = lv.AutoLineSwitchEnabled()
+	if lv.Display != "" {
+		k.display = lv.Display
+	}
+	return k
 }
 
 func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error) {
@@ -129,6 +168,7 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 		sshCreds:  creds,
 		auth:      authStore,
 	}
+	a.liveKnobs.Store(newLiveKnobs(cfg.Live))
 	if cfg.ScrobbleEnabled() && ne != nil {
 		a.scrobbleCh = make(chan netease.PlayReport, 32)
 	}
@@ -153,6 +193,9 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 		a.sessions[sp.ID] = s
 		a.order = append(a.order, sp.ID)
 	}
+	if subs := liveSubsOf(cfg.Live); len(subs) > 0 {
+		a.liveSvc = live.NewService(subs)
+	}
 	return a, nil
 }
 
@@ -168,10 +211,18 @@ func hasSSHSpeaker(sps []config.SpeakerConfig) bool {
 
 // start 给每个 session 起探针 + 推进器。
 func (a *App) Start(ctx context.Context) {
+	a.bootCtx = ctx
 	if a.scrobbleCh != nil {
 		// 不跟随 ctx：关机时 worker 还要把已入队的最后一笔发完，
 		// 进程真正退出前它自然终止。
 		go a.runScrobbler()
+	}
+	if a.liveSvc != nil {
+		interval := time.Duration(config.DefaultLiveRefreshMinutes) * time.Minute
+		if a.cfg.Live != nil && a.cfg.Live.RefreshMinutes > 0 {
+			interval = time.Duration(a.cfg.Live.RefreshMinutes) * time.Minute
+		}
+		a.liveSvc.Run(ctx, interval)
 	}
 	for _, id := range a.order {
 		s := a.sessions[id]
@@ -402,6 +453,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/login/logout", a.hLogout)
 	mux.HandleFunc("POST /api/logout", a.hLogout)
 	mux.HandleFunc("GET /s/{id}", a.hStream)
+	a.registerLive(mux)
 	a.registerAuth(mux)
 	a.registerAdmin(mux)
 	a.registerSetup(mux)
@@ -666,6 +718,12 @@ func (a *App) hSpeakers(w http.ResponseWriter, r *http.Request) {
 			item["current"] = label
 			item["queue_index"] = v.Index
 			item["queue_total"] = v.Total
+		}
+		// 直播态没有音乐队列（q.Reset 之后 current 恒空），只靠 current 会让侧栏
+		// 显示「绿色圆点 + 空闲」——设备明明在播。把 live 块一并给出去，前端据此
+		// 显示频道名而不是「空闲」。
+		if lv, ok := s.livePayload(); ok {
+			item["live"] = lv
 		}
 		list = append(list, item)
 	}
@@ -1105,6 +1163,15 @@ func (a *App) hNext(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	if s.isLive() {
+		// 直播态的"下一首"就是换台：在当前分组内环形切换。
+		if err := s.LiveStep(ctx, 1); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "live_stepped": true})
+		return
+	}
 	if err := s.next(ctx); err != nil {
 		writeErr(w, 502, err)
 		return
@@ -1121,6 +1188,14 @@ func (a *App) hPrev(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+	if s.isLive() {
+		if err := s.LiveStep(ctx, -1); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "live_stepped": true})
+		return
+	}
 	if err := s.prev(ctx); err != nil {
 		writeErr(w, 502, err)
 		return
@@ -1133,6 +1208,15 @@ func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
 	s, err := a.pickSession(r, "")
 	if err != nil {
 		writeErr(w, 400, err)
+		return
+	}
+	if s.isLive() {
+		// 直播是无界媒体：暂停只停设备，恢复走 ResumeLive（从最新内容重发）。
+		if err := s.PauseLive(r.Context()); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
 		return
 	}
 	if err := s.player.Pause(r.Context()); err != nil {
@@ -1149,6 +1233,14 @@ func (a *App) hResume(w http.ResponseWriter, r *http.Request) {
 	s, err := a.pickSession(r, "")
 	if err != nil {
 		writeErr(w, 400, err)
+		return
+	}
+	if s.isLive() {
+		if err := s.ResumeLive(r.Context()); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -1185,6 +1277,11 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 	s, err := a.pickSession(r, "")
 	if err != nil {
 		writeErr(w, 400, err)
+		return
+	}
+	// 停止 = 停掉这台音箱当前的一切。直播态下就是关直播。
+	if s.StopLive(r.Context()) {
+		writeJSON(w, 200, map[string]any{"ok": true, "live_stopped": true})
 		return
 	}
 	if err := s.player.Stop(r.Context()); err != nil {

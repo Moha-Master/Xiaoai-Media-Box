@@ -41,12 +41,12 @@
 
 - **一个配置条目管理一台 xiaoai-mb、多台音箱**：每台一个独立 `media_player` 设备，
   队列/状态/音量互不干扰；
-- **Media Browser**：浏览「全局搜索」「当前队列」「每日推荐」「心动·当前」「心动·红心」「我的歌单」；
-  - 「全局搜索」是唯一能触发搜索的入口（HA 前端**只在非根页面**渲染搜索框，
-    根页面无论如何都不会有搜索框）；
+- **Media Browser**：根节点下分「网易云音乐 / 电视直播」两个文件夹；
+  - 网易云音乐：搜索、当前队列、每日推荐、排行榜（每个榜单可展开）、新碟上架（每张专辑可展开）、心动模式、我的歌单；
+  - 电视直播：按订阅里的分组列出频道，点频道即起播（多线路由服务端自动选路/换线）；
+  - 榜单 / 专辑 / 歌单都是**点一下整单播放、展开看曲目**；曲目点一下单曲播放；
   - 「当前队列」点任意一首是**在当前队列里跳播**（`jump:<index>`），不是新建队列；
-  - 「心动·当前 / 心动·红心」和歌单一样是**点一下就播**的入口：前者以正在放的歌为种子，
-    后者从红心歌单随机挑一首；播起来之后会自动无限续杯（见服务端 README）；
+  - 「心动模式」下两个入口和歌单一样是**点一下就播**：从红心歌单随机挑一首，或从当前歌为种子；
   - 点歌单直接整单播放，点曲目单曲播放；
 - **播放模式**：`REPEAT_SET`（关闭 / 列表循环 / 单曲循环）+ `SHUFFLE_SET`（随机），
   两者正交，落到 `xiaoai-mb` 的 `/api/mode`；
@@ -59,10 +59,10 @@
 - **红心**：每台音箱一个 `switch.<speaker>_红心`，state 就是当前曲是否已收藏，
   `turn_on` / `turn_off` 直接调网易云收藏接口（HA 的 media_player 没有 LIKE 这个
   feature，所以只能做成独立实体）；`media_player` 上也有一份 `liked` 属性；
-- **心动模式**：媒体浏览器根节点里的「心动·当前 / 心动·红心」，**和歌单一样点一下就播**：
+- **心动模式**：媒体浏览器「网易云音乐 → 心动模式」下的两个入口，**和歌单一样点一下就播**：
   拿种子歌向网易云要一批推荐、**替换**当前队列，之后由服务端无限续杯。
-  「心动·当前」会把种子排第一并把进度拉回原处（先把手头这首放完再过渡），
-  「心动·红心」从「我喜欢的音乐」里随机挑一首当种子。执行完队列 `source`
+  「从当前歌曲出发」会把种子排第一并把进度拉回原处（先把手头这首放完再过渡），
+  「从红心歌单出发」从「我喜欢的音乐」里随机挑一首当种子。执行完队列 `source`
   会显示 `心动模式·<种子>`；
 - **闹钟音量**：每台音箱一个 `number.<speaker>_闹钟音量`（0-100），走云端
   `alarm.alarm_set_volume`，与播放音量/静音互不影响；设备需要在配置里带 `device_id`；
@@ -89,10 +89,15 @@
             {{ trigger.to_state.attributes.play_error_label }}：
             {{ trigger.to_state.attributes.play_error_reason }}
   ```
-- **歌词**：每台音箱一个 `sensor.<speaker>_歌词`，state 就是**正在唱的那一行**，
-  属性带 `next_line` / `line_index` / `line_count` / `song_id`。时间轴完全由 `xiaoai-mb` 算，
-  行号一变就推一帧过来，实体自己不发任何请求；
-- **搜索**：进入「全局搜索」后顶部有搜索框；`media_player.play_media` 传纯文本
+- **电视直播**：直播时 `media_player` 显示**频道名 / 台标 / 节目单**，媒体元数据
+  遵循服务端「频道优先 / 节目优先」设置（WebUI 设置页或服务端配置 `live.display`）；
+  上一首/下一首在直播态是**同分类内换台**；暂停/继续有直播语义（继续 = 重新拉最新流）；
+  节目进度条只读（直播态自动去掉 `SEEK` 能力）；
+- **媒体信息**：每台音箱一个 `sensor.<speaker>_media_info`（旧版叫「歌词」，
+  升级时自动原地改名）：音乐时 state 是**正在唱的那一行**，电视直播时是**当前频道**；
+  属性按内容源区分（音乐：`song_id` / `next_line` / `line_index` / `line_count`；
+  直播：`program_title` / `program_next` / `line` / `lines` / `fault` / `line_switches` 等）；
+- **搜索**：进入「网易云音乐 → 搜索」后顶部有搜索框；`media_player.play_media` 传纯文本
   （如 `晴天`）也走 `xiaoai-mb` 搜索；Assist 的「播放 晴天」意图同样走这条路
   （`HassMediaSearchAndPlay` → `search_media`）；
 - **状态同步靠 SSE，不靠轮询**：集成连上 `xiaoai-mb` 的 `/api/events`，xiaoai-mb 只在"真变化"时推完整快照，
@@ -106,7 +111,7 @@
 
 ## 心动模式怎么用
 
-在媒体浏览器里点「心动·当前」或「心动·红心」即可；也可以直接调 `play_media`：
+在媒体浏览器「网易云音乐 → 心动模式」里点「从红心歌单出发」或「从当前歌曲出发」即可；也可以直接调 `play_media`：
 
 ```yaml
 # 卡片按钮 / 自动化：从红心歌单开始心动
@@ -118,10 +123,51 @@
     media_content_type: playlist
 ```
 
-「心动·当前」在队列为空时会报「当前没有在放的歌」，这是预期行为——
-没在放的时候用「心动·红心」。
+「从当前歌曲出发」在队列为空时会报「当前没有在放的歌」，这是预期行为——
+没在放的时候用「从红心歌单出发」。
 
-## 卡片上怎么放红心 / 歌词
+## 电视直播
+
+1. 先在 xiaoai-mb 的「设置 → 电视直播」里配好 m3u 订阅（WebUI 保存即热生效）；
+2. HA 媒体浏览器 →「电视直播」→ 选一个分类 → 点频道即可起播；
+3. 直播时 `media_player` 会显示频道名、台标和节目；标题的取法由服务端
+   「频道优先 / 节目优先」设置决定（WebUI 设置页可改，HA 与 WebUI 共用）；
+4. 上一首 / 下一首 = **在当前分类内换台**（环形）；暂停后点播放会重新拉最新流，
+   而不是从暂停点续播（直播没有暂停点）；
+5. 同一频道的多条线路由服务端探测并自动换线，实体属性里能看到
+   `live_line` / `live_lines` / `live_fault` / `live_line_switches` / `live_probe_state`。
+
+`play_media` 也可以直接指定频道：
+
+```yaml
+- service: media_player.play_media
+  target:
+    entity_id: media_player.hou_ting_xiao_ai_yin_xiang_play
+  data:
+    media_content_id: "live:c:<频道 key>"
+    media_content_type: channel
+```
+
+频道 key 来自媒体浏览器（或 `/api/live/channels`），订阅刷新、换序都不会变。
+
+## 媒体信息的历史记录
+
+媒体信息实体在音乐时**每换一行歌词就是一个 state**，写进 recorder 是纯噪声。
+
+- 集成已经做了一半：`_unrecorded_attributes = {MATCH_ALL}`，实体属性不会进历史；
+- state 本身 HA **没有**给集成提供 per-entity 开关，只能在 `configuration.yaml` 里排除：
+
+```yaml
+recorder:
+  exclude:
+    entities:
+      - sensor.hou_ting_xiao_ai_yin_xiang_play_media_info
+```
+
+排除后实体照常更新、卡片和自动化都能用，只是不写历史。已经写进去的旧数据
+用 `recorder.purge_entities` 清掉。
+
+## 卡片上怎么放红心 / 媒体信息
 
 HA 原生 `媒体控制` 卡片没有按钮位，两种做法：
 
@@ -139,7 +185,7 @@ type: entities
 entities:
   - entity: media_player.hou_ting_xiao_ai_yin_xiang_play
   - entity: switch.hou_ting_xiao_ai_yin_xiang_play_hong_xin
-  - entity: sensor.hou_ting_xiao_ai_yin_xiang_play_ge_ci
+  - entity: sensor.hou_ting_xiao_ai_yin_xiang_play_media_info
 ```
 
 语音侧（Assist 说「收藏这首歌」）用脚本即可，红心不需要实体也能操作：
@@ -156,11 +202,13 @@ sequence:
 | 形式 | 动作 |
 |---|---|
 | `song:186016` / `track:186016` | 单曲播放 |
-| `playlist:3778678` | 整单播放 |
+| `playlist:3778678` | 整单播放（浏览树里的 id 会带名字后缀，播放只认前面的数字 id） |
+| `toplist:19723756` | 榜单整单播放（等价于用榜单 id 当歌单） |
 | `album:12345` | 整张专辑 |
-| `daily` | 每日推荐 |
+| `daily` / `music:daily` | 每日推荐 |
 | `hotmode:current` | 心动模式·以当前歌为种子 |
 | `hotmode:liked` | 心动模式·从红心歌单随机挑一首 |
+| `live:c:<频道 key>` | 起播电视直播频道（线路 1，多线路自动换） |
 | `search:周杰伦` | 搜索并播放（取搜索结果整批入队） |
 | 纯文本 `晴天` | 当搜索词 |
 
@@ -188,6 +236,12 @@ sequence:
 - 升级到多音箱后，**旧的单音箱配置条目仍能加载**（只有一台设备）；
   想要多选，删除旧条目后重新添加一次即可；
 - 「当前队列」是浏览节点，不是 HA 原生播放列表控件（HA 的媒体播放器卡片没有队列视图）；
-- 搜索是**全网**搜索：进入「全局搜索」后搜索框的效果与所在歌单无关
+- 直播换台只在**当前分类内**环形（按订阅里的频道顺序），不跨分组；
+  频道改名会换 Key（订阅名 + 分组 + 显示名参与 Key），改名后重新点一次即可；
+- 直播没有可拖动的时间轴：`SEEK` 能力在直播态自动移除；节目进度依赖 EPG，
+  没有节目单时不显示进度条；
+- 搜索是**全网**搜索：进入「搜索」节点后搜索框的效果与所在歌单无关
   （歌单内的小输入框是前端做的本地筛选，不是搜索）；
+- 升级时「歌词」实体会原地迁移成 `sensor.*_media_info`（显示名「媒体信息」）；
+  引用旧 entity_id 的卡片/自动化需要改一次；
 - 没有自定义服务；全部走标准 `media_player` 服务，方便自动化和 Assist。

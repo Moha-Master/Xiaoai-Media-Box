@@ -99,6 +99,46 @@ type XiaomiConfig struct {
 	KeyFile   string `json:"key_file"`   // 密钥文件（0600），默认 token_file + ".key"
 }
 
+// LiveSubscription 是一条电视直播订阅（m3u 播放列表地址）。
+type LiveSubscription struct {
+	Name string `json:"name"` // 用户起的来源名（参与频道 Key，改名 = 换台）
+	URL  string `json:"url"`  // m3u 订阅地址（http/https）
+}
+
+// LiveConfig 是电视直播来源的配置。整块可缺省：nil/空 = 功能未启用。
+type LiveConfig struct {
+	Subscriptions []LiveSubscription `json:"subscriptions,omitempty"`
+	// 订阅（含 EPG）自动刷新间隔（分钟）。0 = 默认 360，负数 = 只手动刷新。
+	RefreshMinutes int `json:"refresh_minutes,omitempty"`
+	// 断流自动换线总开关。用 *bool：老配置没有这个键，nil 视为开启
+	//（与 scrobble 同理——plain bool 会让所有升级用户静默丢掉自动换线）。
+	AutoLineSwitch *bool `json:"auto_line_switch,omitempty"`
+	// 源探测间隔（秒）。0/负 = 默认 20（Normalize 补齐），上限 600（Validate 拒）。
+	ProbeSeconds int `json:"probe_seconds,omitempty"`
+	// 直播播放器里的信息展示口径：channel（频道优先）或 program（节目优先）。
+	// 空 = 默认 channel。以前只存在 WebUI 的 localStorage，现在落服务端，
+	// 让 WebUI 与 HA 集成共用同一个口径（见 app.livePayload 的 live.media）。
+	Display string `json:"display,omitempty"`
+}
+
+// 直播信息展示口径。
+const (
+	LiveDisplayChannel = "channel" // 标题=频道名，副标题=分组
+	LiveDisplayProgram = "program" // 标题=当前节目，副标题=频道名
+)
+
+// DefaultLiveRefreshMinutes 是订阅自动刷新间隔缺省值。
+const DefaultLiveRefreshMinutes = 360
+
+// DefaultLiveProbeSeconds 是源探测间隔缺省值（秒）。
+const DefaultLiveProbeSeconds = 20
+
+// MaxLiveProbeSeconds 是源探测间隔上限（秒）。
+const MaxLiveProbeSeconds = 600
+
+// AutoLineSwitchEnabled 判断是否自动换线：没写这个键的老配置一律视为开启。
+func (c LiveConfig) AutoLineSwitchEnabled() bool { return c.AutoLineSwitch == nil || *c.AutoLineSwitch }
+
 type Config struct {
 	Listen        string `json:"listen"`
 	PublicBase    string `json:"public_base"`
@@ -117,6 +157,11 @@ type Config struct {
 	StreamMode string          `json:"stream_mode"`
 	Speakers   []SpeakerConfig `json:"speakers"`
 	Xiaomi     XiaomiConfig    `json:"xiaomi"`
+	// Live 是电视直播来源（见 internal/live 与 app/live.go）。
+	// 指针 + omitempty：没配置就不往 config.json 里塞空块。
+	// 这块支持热更新（管理页保存即刷新，不需要重启）——它只影响
+	// live.Service 的订阅列表，不碰任何 Session/播放器拓扑。
+	Live *LiveConfig `json:"live,omitempty"`
 	// Player 是旧版单设备配置，只在 speakers[] 为空时被升级成一台音箱。
 	// 用指针 + omitempty：升级完成后保存配置就不会再带上这个块。
 	Player *PlayerConfig `json:"player,omitempty"`
@@ -412,6 +457,35 @@ func Normalize(cfg *Config, path string) error {
 	}
 	if cfg.Xiaomi.KeyFile == "" {
 		cfg.Xiaomi.KeyFile = cfg.Xiaomi.TokenFile + ".key"
+	}
+	// 电视直播订阅：名字/地址去空白；没名字自动补「订阅N」；刷新间隔缺省 6 小时。
+	if cfg.Live != nil {
+		lv := *cfg.Live
+		// 切片要另开一份：直接改 lv.Subscriptions[i] 会写进调用方原来的底层数组，
+		// 让「保存前/后」两份配置互相污染（ChangedKeys 依赖两边独立可比）。
+		lv.Subscriptions = append([]LiveSubscription(nil), cfg.Live.Subscriptions...)
+		for i := range lv.Subscriptions {
+			lv.Subscriptions[i].Name = strings.TrimSpace(lv.Subscriptions[i].Name)
+			lv.Subscriptions[i].URL = strings.TrimSpace(lv.Subscriptions[i].URL)
+			if lv.Subscriptions[i].Name == "" {
+				lv.Subscriptions[i].Name = fmt.Sprintf("订阅%d", i+1)
+			}
+		}
+		if lv.RefreshMinutes == 0 {
+			lv.RefreshMinutes = DefaultLiveRefreshMinutes
+		}
+		// 探测间隔 0/负 → 默认；总开关 nil → 显式置开（写回配置时键可见，语义同 scrobble）。
+		if lv.ProbeSeconds <= 0 {
+			lv.ProbeSeconds = DefaultLiveProbeSeconds
+		}
+		if lv.AutoLineSwitch == nil {
+			v := true
+			lv.AutoLineSwitch = &v
+		}
+		if lv.Display == "" {
+			lv.Display = LiveDisplayChannel
+		}
+		cfg.Live = &lv
 	}
 
 	// 认证文件的相对路径**相对配置文件**，而不是进程 cwd。

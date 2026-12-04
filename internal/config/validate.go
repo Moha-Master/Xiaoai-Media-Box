@@ -125,6 +125,35 @@ func (c Config) Validate() error {
 		problems = append(problems, "至少要有音箱（speakers[] 为空）")
 	}
 
+	// 电视直播订阅：URL 必须 http(s)（服务端要能拉、设备要能连），订阅名不能重复
+	// ——订阅名参与频道 Key，重名会让两个来源的同名频道在界面上互相顶掉。
+	if c.Live != nil {
+		if c.Live.RefreshMinutes < -1 || c.Live.RefreshMinutes > 7*24*60 {
+			add("live.refresh_minutes=%d 不合法（-1=只手动刷新，0=默认 %d，上限 %d 分钟）",
+				c.Live.RefreshMinutes, DefaultLiveRefreshMinutes, 7*24*60)
+		}
+		if c.Live.ProbeSeconds < 1 || c.Live.ProbeSeconds > MaxLiveProbeSeconds {
+			add("live.probe_seconds=%d 不合法（0=默认 %d，上限 %d 秒）",
+				c.Live.ProbeSeconds, DefaultLiveProbeSeconds, MaxLiveProbeSeconds)
+		}
+		if c.Live.Display != LiveDisplayChannel && c.Live.Display != LiveDisplayProgram {
+			add("live.display=%q 不合法（只能是 %q 或 %q）",
+				c.Live.Display, LiveDisplayChannel, LiveDisplayProgram)
+		}
+		seenSub := map[string]bool{}
+		for i, sub := range c.Live.Subscriptions {
+			where := fmt.Sprintf("live.subscriptions[%d]", i)
+			if sub.Name != "" && seenSub[sub.Name] {
+				add("%s 的 name=%q 与其它订阅重名", where, sub.Name)
+			}
+			seenSub[sub.Name] = true
+			u, err := url.Parse(sub.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				add("%s 的 url=%q 必须是 http(s):// 完整地址", where, sub.URL)
+			}
+		}
+	}
+
 	if len(problems) > 0 {
 		return fmt.Errorf("配置不合法：%s", strings.Join(problems, "；"))
 	}

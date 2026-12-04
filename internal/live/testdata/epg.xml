@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<tv generator-info-name="test">
+    <channel id="CCTV1综合">
+        <display-name lang="zh">CCTV1综合</display-name>
+    </channel>
+    <channel id="CCTV13新闻">
+        <display-name lang="zh">CCTV13新闻</display-name>
+    </channel>
+    <programme channel="CCTV1综合" start="20261203090000 +0800" stop="20261203093000 +0800">
+        <title lang="zh">早间新闻</title>
+    </programme>
+    <programme channel="CCTV1综合" start="20261203093000 +0800" stop="20261203104500 +0800">
+        <title lang="zh">今日说法</title>
+    </programme>
+    <programme channel="CCTV1综合" start="20261203104500 +0800" stop="20261203120000 +0800">
+        <title lang="zh">新闻联播（重播）</title>
+    </programme>
+    <programme channel="CCTV1综合" start="20200101000000 +0800" stop="20200101010000 +0800">
+        <title lang="zh">远古节目-应被窗口裁剪</title>
+    </programme>
+    <programme channel="CCTV13新闻" start="20261203080000 +0800" stop="20261203110000 +0800">
+        <title lang="zh">新闻直播间</title>
+    </programme>
+</tv>

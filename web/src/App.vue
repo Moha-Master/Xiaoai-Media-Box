@@ -9,6 +9,7 @@ import CollectionView from './views/CollectionView.vue'
 import DeviceView from './views/DeviceView.vue'
 import MusicView from './views/MusicView.vue'
 import NowView from './views/NowView.vue'
+import LiveView from './views/LiveView.vue'
 import SearchView from './views/SearchView.vue'
 import SetupView from './views/SetupView.vue'
 import { useHashRoute, type RouteName } from './composables/useHashRoute'
@@ -45,6 +46,7 @@ const VIEWS: Record<RouteName, Component> = {
   search: SearchView,
   collection: CollectionView,
   now: NowView,
+  live: LiveView,
   settings: AdminView,
   device: DeviceView,
   setup: SetupView,
@@ -54,26 +56,32 @@ const TITLES: Record<RouteName, string> = {
   search: '搜索',
   collection: '曲目列表',
   now: '正在播放',
+  live: '电视直播',
   settings: '设置',
   device: '设备调试',
   setup: '首次配置',
 }
+// 沉浸播放页（now）是跨内容复用的公共控件：音乐/直播/空闲都由 NowView 分支渲染。
 const view = computed(() => VIEWS[route.value])
 // 浏览页的标题用实际歌单/专辑名（入口已经带在 query 里），其它页面用固定标题
-const title = computed(() =>
-  route.value === 'collection'
-    ? routeQuery.value.get('title') || TITLES[route.value]
-    : TITLES[route.value],
-)
+const title = computed(() => {
+  if (route.value === 'now') return player.isLive ? '电视直播' : TITLES.now
+  return route.value === 'collection' ? routeQuery.value.get('title') || TITLES[route.value] : TITLES[route.value]
+})
 
 // 在「配置好了没」返回之前不渲染具体页面：否则未初始化时首帧会挂载
 // MusicView，白白打一批 /api/user/playlists 的 401。
 const booted = ref(false)
 
-/** 侧栏音箱条目的状态文本：曲名优先，其次未知，最后空闲 */
+/** 侧栏音箱条目的状态文本：直播 > 曲名 > 未知 > 空闲 */
 function speakerStatus(sp: Speaker): string {
   // 设备不可达优先于一切：这时 sp.current 是"最后已知"，不能当成现状报出去
   if (sp.unreachable) return '设备离线 · 状态未知'
+  // 直播态队列是空的（current 恒空），不特殊处理就会显示"绿色圆点 + 空闲"
+  if (sp.live) {
+    const prog = sp.live.program?.now?.title
+    return prog ? `直播 · ${sp.live.name} · ${prog}` : `直播 · ${sp.live.name}`
+  }
   if (sp.current) return sp.current
   if (sp.playing === undefined) return '状态未知'
   return '空闲'
@@ -87,7 +95,7 @@ watch(
     Object.entries(player.perSpeaker)
       .map(
         ([id, s]) =>
-          `${id}:${s.queue.current?.id ?? ''}:${s.queue.playing ? 1 : 0}:${player.playing ? 1 : 0}:${s.unreachable ? 1 : 0}`,
+          `${id}:${s.queue.current?.id ?? ''}:${s.queue.playing ? 1 : 0}:${player.playing ? 1 : 0}:${s.unreachable ? 1 : 0}:${s.live?.key ?? ''}:${s.live?.playing ? 1 : 0}`,
       )
       .join('|'),
   () => player.loadSpeakers(),
@@ -228,6 +236,13 @@ function onVisible() {
             title="网易云音乐"
             value="music"
             @click="go('music')"
+          />
+          <v-list-item
+            :active="route === 'live'"
+            prepend-icon="$tv"
+            title="电视直播"
+            value="live"
+            @click="go('live')"
           />
           <v-list-item
             :active="route === 'settings'"

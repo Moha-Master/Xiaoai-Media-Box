@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import aiohttp
 from homeassistant.components.media_player import (
@@ -63,7 +64,7 @@ REPEAT_ARG = {
 def _parse_media_id(media_id: str) -> dict[str, Any]:
     """Map a BrowseMedia / Assist media id to xiaoai-mb's POST /api/play body."""
     s = (media_id or "").strip()
-    if s == "daily":
+    if s in ("daily", "music:daily"):
         return {"daily": True}
     if ":" in s:
         prefix, rest = s.split(":", 1)
@@ -73,14 +74,47 @@ def _parse_media_id(media_id: str) -> dict[str, Any]:
                 return {"song_ids": [int(rest)]}
             except ValueError:
                 pass
-        elif prefix == "playlist":
-            return {"playlist_id": rest}
+        elif prefix in ("playlist", "toplist"):
+            # 浏览树把名字编码在 id 里（"playlist:123|名字"），播放只认前面的 id。
+            return {"playlist_id": rest.split("|", 1)[0]}
         elif prefix == "album":
-            return {"album_id": rest}
+            return {"album_id": rest.split("|", 1)[0]}
         elif prefix == "search":
             return {"query": rest}
     # 纯文本：Assist / 手动调用都当搜索
     return {"query": s}
+
+
+def _id_title(media_id: str, fallback: str) -> str:
+    """取浏览 id 里编码的显示名（"playlist:123|名字"），没有就用兜底。"""
+    if "|" in media_id:
+        name = unquote(media_id.split("|", 1)[1]).strip()
+        if name:
+            return name
+    return fallback
+
+
+def _dir(
+    content_id: str,
+    title: str,
+    children: list[BrowseMedia] | None = None,
+    *,
+    can_play: bool = False,
+    can_search: bool = False,
+) -> BrowseMedia:
+    return BrowseMedia(
+        media_class=MediaClass.DIRECTORY,
+        media_content_id=content_id,
+        media_content_type="directory",
+        title=title,
+        can_play=can_play,
+        can_expand=True,
+        can_search=can_search,
+        search_media_classes=(
+            [MediaClass.TRACK, MediaClass.PLAYLIST] if can_search else None
+        ),
+        children=children,
+    )
 
 
 def _track_title(t: dict) -> str:
@@ -164,11 +198,48 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         return self._queue.get("current")
 
     @property
+    def _live(self) -> dict | None:
+        """在播直播（mode=live 时才有）；否则 None。"""
+        if (self._data.get("mode") or "music") != "live":
+            return None
+        return self._data.get("live") or None
+
+    @property
+    def _live_media(self) -> dict:
+        """服务端派生好的三行元数据（口径由服务端的 live.display 决定）。"""
+        live = self._live or {}
+        media = live.get("media") or {}
+        return {
+            "title": media.get("title") or live.get("name"),
+            "artist": media.get("artist") or live.get("group"),
+            "album": media.get("album") or live.get("sub"),
+        }
+
+    @property
+    def _live_program_now(self) -> dict:
+        return ((self._live or {}).get("program") or {}).get("now") or {}
+
+    @property
+    def supported_features(self) -> MediaPlayerEntityFeature:
+        # 直播没有可拖动的时间轴：去掉 SEEK（进度条仍会显示节目进度，
+        # 因为 HA 前端的「显示进度」和「允许拖动」是两件事）。
+        if self._live is not None:
+            return FEATURES & ~MediaPlayerEntityFeature.SEEK
+        return FEATURES
+
+    @property
     def state(self) -> MediaPlayerState | None:
         # 设备不可达 → 未知。绝不能回落到「暂停」或「空闲」：那会把
         # 「问不到」谎报成「知道它没在放」，自动化会据此做错决定。
         if self._data.get("unreachable"):
             return None
+        live = self._live
+        if live is not None:
+            return (
+                MediaPlayerState.PLAYING
+                if live.get("playing")
+                else MediaPlayerState.PAUSED
+            )
         device = self._device
         queue = self._queue
         if device.get("playing") or queue.get("playing"):
@@ -181,30 +252,50 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_title(self) -> str | None:
+        if self._live is not None:
+            return self._live_media["title"]
         cur = self._current
         return cur.get("name") if cur else None
 
     @property
     def media_artist(self) -> str | None:
+        if self._live is not None:
+            return self._live_media["artist"]
         cur = self._current
         return cur.get("artists") if cur else None
 
     @property
     def media_album_name(self) -> str | None:
+        if self._live is not None:
+            return self._live_media["album"]
         cur = self._current
         return cur.get("album") if cur else None
 
     @property
     def media_playlist(self) -> str | None:
+        if self._live is not None:
+            return (self._live or {}).get("group") or None
         return self._queue.get("source") or None
 
     @property
     def entity_picture(self) -> str | None:
+        if self._live is not None:
+            return (self._live or {}).get("logo") or None
         cur = self._current
         return cur.get("cover") if cur else None
 
     @property
     def media_duration(self) -> float | None:
+        if self._live is not None:
+            now = self._live_program_now
+            start, stop = now.get("start_ms"), now.get("stop_ms")
+            if (
+                isinstance(start, (int, float))
+                and isinstance(stop, (int, float))
+                and stop > start
+            ):
+                return (stop - start) / 1000
+            return None
         cur = self._current
         if not cur:
             return None
@@ -213,6 +304,18 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_position(self) -> float | None:
+        if self._live is not None:
+            now = self._live_program_now
+            start, stop = now.get("start_ms"), now.get("stop_ms")
+            if (
+                not isinstance(start, (int, float))
+                or not isinstance(stop, (int, float))
+                or stop <= start
+            ):
+                return None
+            anchor = self.coordinator.state_updated_at(self._speaker_id)
+            ts_ms = anchor.timestamp() * 1000 if anchor is not None else time.time() * 1000
+            return max(0.0, min((ts_ms - start) / 1000, (stop - start) / 1000))
         if not self._current:
             return None
         return (self._queue.get("position_ms") or 0) / 1000
@@ -237,11 +340,16 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_content_id(self) -> str | None:
+        if self._live is not None:
+            key = (self._live or {}).get("key")
+            return f"live:c:{key}" if key else None
         cur = self._current
         return f"song:{cur.get('id')}" if cur else None
 
     @property
     def media_content_type(self) -> MediaType | None:
+        if self._live is not None:
+            return MediaType.CHANNEL
         return MediaType.MUSIC if self._current else None
 
     @property
@@ -250,6 +358,7 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         hot = self._data.get("hotmode") or {}
         err = self._data.get("play_error") or {}
         attrs: dict[str, Any] = {
+            "mode": "live" if self._live is not None else "music",
             "speaker_id": self._speaker_id,
             "speaker_name": self._speaker_name,
             "daemon_url": self.coordinator.base_url,
@@ -286,6 +395,33 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
             # 放进实体属性会带来无意义的 state_changed 写入
             "event_stream": "connected" if self.coordinator.stream_ok else "polling",
         }
+        live = self._live
+        if live is not None:
+            # 直播元数据：媒体卡片只看 media_* 与封面，这里额外把频道/节目细节
+            # 暴露给自动化（换台、故障、线路、节目切换都能直接触发）。
+            now = self._live_program_now
+            nxt = (live.get("program") or {}).get("next") or {}
+            attrs.update(
+                {
+                    "live_channel": live.get("name"),
+                    "live_channel_key": live.get("key"),
+                    "live_group": live.get("group"),
+                    "live_sub": live.get("sub"),
+                    "live_line": (live.get("line") or 0) + 1,
+                    "live_lines": live.get("lines"),
+                    "live_group_index": live.get("group_index"),
+                    "live_group_total": live.get("group_total"),
+                    "live_playing": bool(live.get("playing")),
+                    "live_program_title": now.get("title") or None,
+                    "live_program_next": nxt.get("title") or None,
+                    "live_program_start_ms": now.get("start_ms"),
+                    "live_program_stop_ms": now.get("stop_ms"),
+                    "live_fault": bool(live.get("fault")),
+                    "live_fault_reason": live.get("fault_reason") or None,
+                    "live_line_switches": live.get("line_switches") or 0,
+                    "live_probe_state": live.get("probe_state"),
+                }
+            )
         return attrs
 
     @property
@@ -368,6 +504,8 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         await self.coordinator.async_refresh_fresh(self._speaker_id)
 
     async def async_media_seek(self, position: float) -> None:
+        if self._live is not None:
+            raise HomeAssistantError("电视直播没有可拖动的时间轴（进度只是节目剩余时间）")
         await self._post("/api/seek", {"position_ms": max(0, round(position * 1000))})
         await self.coordinator.async_refresh_fresh(self._speaker_id)
 
@@ -385,7 +523,14 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
     ) -> None:
-        if media_id.startswith("hotmode:"):
+        if media_id.startswith("live:"):
+            key = media_id[len("live:c:") :] if media_id.startswith("live:c:") else media_id[len("live:") :]
+            key = key.split("|", 1)[0].strip()
+            if not key:
+                raise HomeAssistantError(f"无效的频道 id: {media_id}")
+            # 直播没有"加入队列"的语义：起播就是接管设备。
+            await self._post("/api/live/play", {"key": key, "line": 0})
+        elif media_id.startswith("hotmode:"):
             seed = media_id.split(":", 1)[1].strip() or "current"
             if seed not in ("current", "liked"):
                 raise HomeAssistantError(f"无效的心动种子: {seed}")
@@ -413,89 +558,55 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         media_content_type: MediaType | str | None = None,
         media_content_id: str | None = None,
     ) -> BrowseMedia:
-        if not media_content_id or media_content_id == "root":
-            return BrowseMedia(
-                media_class=MediaClass.DIRECTORY,
-                media_content_id="root",
-                media_content_type="directory",
-                title=self._speaker_name,
-                can_play=False,
-                can_expand=True,
-                can_search=True,
-                search_media_classes=[MediaClass.TRACK, MediaClass.PLAYLIST],
-                children=[
-                    BrowseMedia(
-                        media_class=MediaClass.DIRECTORY,
-                        media_content_id="search",
-                        media_content_type="directory",
-                        title="全局搜索",
-                        can_play=False,
-                        can_expand=True,
-                        can_search=True,
-                        search_media_classes=[
-                            MediaClass.TRACK,
-                            MediaClass.PLAYLIST,
-                        ],
-                    ),
-                    BrowseMedia(
-                        media_class=MediaClass.PLAYLIST,
-                        media_content_id="queue",
-                        media_content_type=MediaType.PLAYLIST,
-                        title="当前队列",
-                        can_play=False,
-                        can_expand=True,
-                    ),
-                    BrowseMedia(
-                        media_class=MediaClass.PLAYLIST,
-                        media_content_id="daily",
-                        media_content_type=MediaType.PLAYLIST,
-                        title="每日推荐",
-                        can_play=True,
-                        can_expand=True,
-                    ),
-                    BrowseMedia(
-                        media_class=MediaClass.PLAYLIST,
-                        media_content_id="hotmode:current",
-                        media_content_type=MediaType.PLAYLIST,
-                        title="心动·当前",
-                        can_play=True,
-                        can_expand=False,
-                    ),
-                    BrowseMedia(
-                        media_class=MediaClass.PLAYLIST,
-                        media_content_id="hotmode:liked",
-                        media_content_type=MediaType.PLAYLIST,
-                        title="心动·红心",
-                        can_play=True,
-                        can_expand=False,
-                    ),
-                    BrowseMedia(
-                        media_class=MediaClass.DIRECTORY,
-                        media_content_id="playlists",
-                        media_content_type="directory",
-                        title="我的歌单",
-                        can_play=False,
-                        can_expand=True,
-                    ),
+        """两层目录：网易云音乐 / 电视直播。
+
+        id 约定（旧 id 仍兼容，见下面的 legacy 映射）：
+          music / live                       根下的两个文件夹
+          music:search|queue|daily           搜索 / 当前队列 / 每日推荐
+          music:toplists|newalbums|hotmode|playlists
+          toplist:<id>|<名字>                榜单（可展开、可整单播放）
+          album:<id>|<名字>                  专辑（可展开、可整张播放）
+          playlist:<id>|<名字>               歌单（可展开、可整单播放）
+          hotmode:liked|current              心动模式入口（点一下即播）
+          live:g:<分组名>                    直播分类
+          live:c:<频道 key>                  直播频道（点一下即播）
+        """
+        mid = (media_content_id or "root").strip() or "root"
+        # 兼容升级前的 id：卡片/自动化里可能还写着 daily/search/queue/playlists。
+        mid = {
+            "search": "music:search",
+            "queue": "music:queue",
+            "daily": "music:daily",
+            "playlists": "music:playlists",
+        }.get(mid, mid)
+
+        if mid == "root":
+            return _dir(
+                "root",
+                self._speaker_name,
+                [_dir("music", "网易云音乐"), _dir("live", "电视直播")],
+            )
+
+        if mid == "music":
+            return _dir(
+                "music",
+                "网易云音乐",
+                [
+                    _dir("music:search", "搜索", can_search=True),
+                    _dir("music:queue", "当前队列"),
+                    _dir("music:daily", "每日推荐", can_play=True),
+                    _dir("music:toplists", "排行榜"),
+                    _dir("music:newalbums", "新碟上架"),
+                    _dir("music:hotmode", "心动模式"),
+                    _dir("music:playlists", "我的歌单"),
                 ],
             )
 
-        if media_content_id == "search":
-            # 搜索框由前端在“进入这个节点后”渲染；结果由 async_search_media 给，
-            # 后端永远是全网搜索，不做节点内过滤。
-            return BrowseMedia(
-                media_class=MediaClass.DIRECTORY,
-                media_content_id="search",
-                media_content_type="directory",
-                title="全局搜索",
-                can_play=False,
-                can_expand=True,
-                can_search=True,
-                search_media_classes=[MediaClass.TRACK, MediaClass.PLAYLIST],
-                children=[],
-            )
+        if mid == "music:search":
+            # 搜索框由前端在进入这个节点后渲染；结果由 async_search_media 给。
+            return _dir("music:search", "搜索", [], can_search=True)
 
-        if media_content_id == "queue":
+        if mid == "music:queue":
             data = await self._get(
                 "/api/queue", params={"speaker": self._speaker_id}
             )
@@ -518,22 +629,93 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
                         thumbnail=t.get("cover"),
                     )
                 )
-            return BrowseMedia(
-                media_class=MediaClass.PLAYLIST,
-                media_content_id="queue",
-                media_content_type=MediaType.PLAYLIST,
-                title="当前队列",
-                can_play=False,
-                can_expand=True,
-                children=children,
+            return _dir("music:queue", "当前队列", children)
+
+        if mid == "music:daily":
+            data = await self._get("/api/daily")
+            tracks = data.get("tracks", [])
+            return _dir(
+                "music:daily",
+                "每日推荐",
+                [_track_browse(t) for t in tracks],
+                can_play=True,
             )
 
-        if media_content_id == "playlists":
+        if mid == "music:toplists":
+            data = await self._get("/api/toplist")
+            children = [
+                BrowseMedia(
+                    media_class=MediaClass.PLAYLIST,
+                    media_content_id=(
+                        f"toplist:{t.get('id')}|"
+                        f"{quote(str(t.get('name') or t.get('id')), safe='')}"
+                    ),
+                    media_content_type=MediaType.PLAYLIST,
+                    title=t.get("name") or str(t.get("id")),
+                    can_play=True,
+                    can_expand=True,
+                    thumbnail=t.get("cover"),
+                )
+                for t in data.get("toplist", [])
+            ]
+            return _dir("music:toplists", "排行榜", children)
+
+        if mid == "music:newalbums":
+            data = await self._get("/api/newalbums")
+            children = []
+            for a in data.get("albums", []):
+                title = a.get("name") or str(a.get("id"))
+                if a.get("artist"):
+                    title = f"{title} · {a['artist']}"
+                children.append(
+                    BrowseMedia(
+                        media_class=MediaClass.ALBUM,
+                        media_content_id=(
+                            f"album:{a.get('id')}|"
+                            f"{quote(str(a.get('name') or a.get('id')), safe='')}"
+                        ),
+                        media_content_type=MediaType.ALBUM,
+                        title=title,
+                        can_play=True,
+                        can_expand=True,
+                        thumbnail=a.get("pic_url"),
+                    )
+                )
+            return _dir("music:newalbums", "新碟上架", children)
+
+        if mid == "music:hotmode":
+            return _dir(
+                "music:hotmode",
+                "心动模式",
+                [
+                    BrowseMedia(
+                        media_class=MediaClass.PLAYLIST,
+                        media_content_id="hotmode:liked",
+                        media_content_type=MediaType.PLAYLIST,
+                        title="从红心歌单出发",
+                        can_play=True,
+                        can_expand=False,
+                    ),
+                    BrowseMedia(
+                        media_class=MediaClass.PLAYLIST,
+                        media_content_id="hotmode:current",
+                        media_content_type=MediaType.PLAYLIST,
+                        title="从当前歌曲出发",
+                        can_play=True,
+                        can_expand=False,
+                    ),
+                ],
+            )
+
+        if mid == "music:playlists":
             data = await self._get("/api/user/playlists")
             children = [
                 BrowseMedia(
                     media_class=MediaClass.PLAYLIST,
-                    media_content_id=f"playlist:{p.get('id')}",
+                    media_content_id=(
+                        f"playlist:{p.get('id')}|"
+                        f"{quote(str(p.get('name') or p.get('id')), safe='')}"
+                    ),
                     media_content_type=MediaType.PLAYLIST,
                     title=p.get("name") or str(p.get("id")),
                     can_play=True,
@@ -542,51 +724,81 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
                 )
                 for p in data.get("playlists", [])
             ]
-            return BrowseMedia(
-                media_class=MediaClass.DIRECTORY,
-                media_content_id="playlists",
-                media_content_type="directory",
-                title="我的歌单",
-                can_play=False,
-                can_expand=True,
-                children=children,
-            )
+            return _dir("music:playlists", "我的歌单", children)
 
-        if media_content_id == "daily":
-            data = await self._get("/api/daily")
-            tracks = data.get("tracks", [])
+        if mid.startswith(("playlist:", "toplist:")):
+            kind, rest = mid.split(":", 1)
+            item_id = rest.split("|", 1)[0]
+            fallback = f"{'榜单' if kind == 'toplist' else '歌单'} {item_id}"
+            data = await self._get(f"/api/playlist/{quote(item_id, safe='')}")
             return BrowseMedia(
                 media_class=MediaClass.PLAYLIST,
-                media_content_id="daily",
+                media_content_id=mid,
                 media_content_type=MediaType.PLAYLIST,
-                title="每日推荐",
+                title=_id_title(mid, fallback),
                 can_play=True,
                 can_expand=True,
-                children=[_track_browse(t) for t in tracks],
+                children=[_track_browse(t) for t in data.get("tracks", [])],
             )
 
-        if media_content_id.startswith("playlist:"):
-            playlist_id = media_content_id.split(":", 1)[1]
-            data = await self._get(f"/api/playlist/{playlist_id}")
-            tracks = data.get("tracks", [])
+        if mid.startswith("album:"):
+            item_id = mid.split(":", 1)[1].split("|", 1)[0]
+            data = await self._get(f"/api/album/{quote(item_id, safe='')}")
             return BrowseMedia(
-                media_class=MediaClass.PLAYLIST,
-                media_content_id=media_content_id,
-                media_content_type=MediaType.PLAYLIST,
-                title=f"歌单 {playlist_id}",
+                media_class=MediaClass.ALBUM,
+                media_content_id=mid,
+                media_content_type=MediaType.ALBUM,
+                title=_id_title(mid, f"专辑 {item_id}"),
                 can_play=True,
                 can_expand=True,
-                children=[_track_browse(t) for t in tracks],
+                children=[_track_browse(t) for t in data.get("tracks", [])],
             )
 
-        return BrowseMedia(
-            media_class=MediaClass.DIRECTORY,
-            media_content_id=media_content_id,
-            media_content_type="directory",
-            title="未知项",
-            can_play=False,
-            can_expand=False,
-        )
+        if mid == "live":
+            data = await self._get(
+                "/api/live/channels", params={"speaker": self._speaker_id}
+            )
+            children = [
+                _dir(
+                    f"live:g:{quote(str(g.get('name') or ''), safe='')}",
+                    str(g.get("name") or "未分组"),
+                )
+                for g in data.get("groups") or []
+            ]
+            return _dir("live", "电视直播", children)
+
+        if mid.startswith("live:g:"):
+            group_name = unquote(mid[len("live:g:") :])
+            data = await self._get(
+                "/api/live/channels", params={"speaker": self._speaker_id}
+            )
+            for g in data.get("groups") or []:
+                if str(g.get("name") or "") != group_name:
+                    continue
+                live = self._live or {}
+                children = []
+                for c in g.get("channels") or []:
+                    title = str(c.get("name") or "")
+                    if live and live.get("key") == c.get("key"):
+                        title = "▶ " + title
+                    now = ((c.get("program") or {}).get("now") or {}).get("title")
+                    if now:
+                        title = f"{title} · {now}"
+                    children.append(
+                        BrowseMedia(
+                            media_class=MediaClass.CHANNEL,
+                            media_content_id=f"live:c:{c.get('key')}",
+                            media_content_type=MediaType.CHANNEL,
+                            title=title,
+                            can_play=True,
+                            can_expand=False,
+                            thumbnail=c.get("logo"),
+                        )
+                    )
+                return _dir(mid, group_name, children)
+            return _dir(mid, group_name, [])
+
+        return _dir(mid, "未知项")
 
     async def async_search_media(self, query: SearchMediaQuery) -> SearchMedia:
         data = await self._get(

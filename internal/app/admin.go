@@ -113,6 +113,22 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	if cur.Speakers != nil {
 		in.Speakers = append([]config.SpeakerConfig(nil), cur.Speakers...)
 	}
+	// Live 是 *LiveConfig，坑与 Speakers 同源：json.Decode 对非 nil 指针是「原地复用」，
+	// 浅拷贝会让 cur.Live 跟着被改，ChangedKeys 就查不出变动、热更新也不触发。
+	// 注意 *bool 字段（auto_line_switch）还有第二层：解码是「写进指针指向的值」，
+	// 结构体浅拷贝时指针仍然共享——必须连指针目标一起换新，否则关→开的翻转
+	// 会被写进磁盘现值，ChangedKeys 一样查不出变动。
+	if cur.Live != nil {
+		lv := *cur.Live
+		if cur.Live.Subscriptions != nil {
+			lv.Subscriptions = append([]config.LiveSubscription(nil), cur.Live.Subscriptions...)
+		}
+		if cur.Live.AutoLineSwitch != nil {
+			v := *cur.Live.AutoLineSwitch
+			lv.AutoLineSwitch = &v
+		}
+		in.Live = &lv
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	// 未知键直接报错：配置页里一个拼错的 window 静默无效，比 400 难查得多
@@ -165,18 +181,36 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("⚙️ 配置已保存（%v）：备份 %s", changed, backup)
+	// 电视直播订阅支持热生效（不碰 Session/拓扑）：其余字段仍要重启。
+	requiresRestart := false
+	liveHot := false
+	for _, k := range changed {
+		if k == "live" {
+			liveHot = true
+		} else {
+			requiresRestart = true
+		}
+	}
+	if liveHot {
+		a.applyLiveConfig(in.Live)
+	}
+	note := "音箱拓扑、监听地址、认证文件路径这些在启动时就定下来了，需要重启才生效"
+	if !requiresRestart && liveHot {
+		note = "电视直播订阅已热生效，无需重启"
+	}
 	writeJSON(w, 200, map[string]any{
 		"ok":      true,
 		"changed": changed,
 		"speakers_changed": map[string]any{
 			"added": emptyIfNil(added), "removed": emptyIfNil(removed), "modified": emptyIfNil(modified),
 		},
-		"requires_restart": true,
+		"requires_restart": requiresRestart,
+		"live_reloaded":    liveHot,
 		"backup":           backup,
 		"path":             in.ConfigPath,
 		// 非空时前端必须提示：这些 ssh 音箱缺凭据，现在重启会失败
 		"missing_ssh_credentials": emptyIfNil(missingCreds),
-		"note":                    "音箱拓扑、监听地址、认证文件路径这些在启动时就定下来了，需要重启才生效",
+		"note":                    note,
 	})
 }
 

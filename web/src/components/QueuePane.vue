@@ -1,11 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import MediaSequencePane from './MediaSequencePane.vue'
+import { useHashRoute } from '../composables/useHashRoute'
 import { player } from '../stores/player'
 import { fmtMs } from '../utils/format'
 import type { Track } from '../api/types'
 
-// 抽屉里由外层提供「播放队列 · N 首」标题栏，这里可以只出列表
-const props = defineProps<{ hideHead?: boolean; open?: boolean }>()
+// 音乐模块自己决定媒体序列的标题栏内容（标题 / 计数 / 徽标 / 功能按钮），
+// 外壳只提供布局与滚动定位。
+const props = defineProps<{ open?: boolean }>()
+const emit = defineEmits<{ close: [] }>()
+
+const { go } = useHashRoute()
+
+function openNow() {
+  emit('close')
+  go('now')
+}
 
 const tracks = computed<Track[]>(() => player.queue?.tracks || [])
 // 下标必须优先用 SSE 状态帧里的真值：/api/queue 是「按需拉的快照」，
@@ -48,6 +59,10 @@ watch(
     if (open) centeredForOpen = await scrollToCurrent()
   },
 )
+// 抽屉开着时从直播切回音乐，组件是“带着 open=true 挂载”的，不会触发上面的 watch
+onMounted(() => {
+  if (props.open) void scrollToCurrent('nearest')
+})
 watch(
   () => tracks.value.length,
   async (n) => {
@@ -73,44 +88,44 @@ function nudge(i: number, delta: number) {
 </script>
 
 <template>
-  <div ref="listEl" class="mb-scroll mb-queue">
-    <div v-if="!props.hideHead" class="mb-queue-head">
-      <div class="d-flex align-center ga-2 flex-wrap">
-        <v-icon size="18" icon="$queue" class="mb-dim" />
-        <span class="text-body-medium">{{ player.queue?.source || '队列' }}</span>
-        <span class="text-caption mb-dim mb-mono">{{ total }} 首</span>
-        <v-chip v-if="player.queue?.shuffle" size="x-small" variant="tonal" color="primary">随机</v-chip>
-        <v-chip v-if="player.hotmode?.on" size="x-small" variant="tonal" color="error" prepend-icon="$heartPulse">
-          心动模式
-        </v-chip>
-        <v-chip
-          v-else-if="player.hotmode?.stop_reason"
-          size="x-small"
-          variant="tonal"
-          color="secondary"
-          prepend-icon="$heartPulse"
-          :title="`心动已停止：${player.hotmode.stop_reason}`"
-        >
-          心动已停止
-        </v-chip>
-      </div>
-      <div class="d-flex align-center ga-1">
-        <v-btn size="small" variant="text" prepend-icon="$refresh" :loading="!player.queue" @click="player.loadQueue()">
-          刷新
-        </v-btn>
-        <v-btn
-          size="small"
-          variant="text"
-          color="error"
-          prepend-icon="$remove"
-          :disabled="!total"
-          @click="player.actions.clear()"
-        >
-          清空
-        </v-btn>
-      </div>
-    </div>
+  <MediaSequencePane closable :open="open" @close="emit('close')">
+    <template #head>
+      <v-icon icon="$queue" size="18" class="mb-dim" />
+      <span class="text-body-large font-weight-medium">播放列表</span>
+      <span class="text-caption mb-dim mb-mono">{{ total }} 首</span>
+      <v-chip v-if="player.queue?.shuffle" size="x-small" variant="tonal" color="primary">随机</v-chip>
+      <v-chip v-if="player.hotmode?.on" size="x-small" variant="tonal" color="error" prepend-icon="$heartPulse">
+        心动模式
+      </v-chip>
+      <v-chip
+        v-else-if="player.hotmode?.stop_reason"
+        size="x-small"
+        variant="tonal"
+        color="secondary"
+        prepend-icon="$heartPulse"
+        :title="`心动已停止：${player.hotmode.stop_reason}`"
+      >
+        心动已停止
+      </v-chip>
+    </template>
 
+    <template #actions>
+      <v-btn size="small" variant="text" prepend-icon="$refresh" :loading="!player.queue" @click="player.loadQueue()">
+        刷新
+      </v-btn>
+      <v-btn
+        size="small"
+        variant="text"
+        color="error"
+        prepend-icon="$remove"
+        :disabled="!total"
+        @click="player.actions.clear()"
+      >
+        清空
+      </v-btn>
+    </template>
+
+    <div ref="listEl" class="mb-queue">
     <v-alert v-if="!total" type="info" variant="tonal" density="compact" class="ma-3">
       队列是空的。去「发现」里点歌单 / 每日推荐，或者用心动模式 ♾
     </v-alert>
@@ -179,7 +194,14 @@ function nudge(i: number, delta: number) {
 
       <div class="mb-row-dur text-caption mb-dim mb-mono">{{ fmtMs(t.duration_ms) }}</div>
     </div>
-  </div>
+    </div>
+
+    <template #footer>
+      <v-btn block variant="tonal" color="primary" prepend-icon="$disc" @click="openNow">
+        打开播放页
+      </v-btn>
+    </template>
+  </MediaSequencePane>
 </template>
 
 <style scoped>
@@ -190,23 +212,7 @@ function nudge(i: number, delta: number) {
 }
 
 .mb-queue {
-  /* 抽屉里 flex 填满剩余高度（F1 的 max-height 会让抽屉下部留白，已移除） */
-  flex: 1 1 auto;
-  min-height: 240px;
   padding-bottom: 12px;
-}
-.mb-queue-head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px;
-  background: rgb(var(--v-theme-surface));
-  border-bottom: 1px solid var(--mb-line-weak);
-  flex-wrap: wrap;
 }
 .mb-row {
   position: relative;

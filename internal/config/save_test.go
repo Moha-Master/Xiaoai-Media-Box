@@ -239,6 +239,115 @@ func TestChangedKeysAndSpeakerDiff(t *testing.T) {
 	}
 }
 
+// Live 是 *LiveConfig：解码请求体时不能原地改写「磁盘现值」那份配置，
+// 否则 ChangedKeys 查不出变动，管理页保存订阅会变成静默无效。
+func TestLiveConfigDecodeDoesNotAliasCurrent(t *testing.T) {
+	cur := Config{Listen: "127.0.0.1:1", Live: &LiveConfig{
+		Subscriptions:  []LiveSubscription{{Name: "a", URL: "u1"}},
+		RefreshMinutes: -1,
+	}}
+	// 模拟 hAdminConfigPut 的深拷贝
+	in := cur
+	lv := *cur.Live
+	lv.Subscriptions = append([]LiveSubscription(nil), cur.Live.Subscriptions...)
+	in.Live = &lv
+
+	body := `{"live":{"subscriptions":[{"name":"a","url":"u1"},{"name":"b","url":"u2"}],"refresh_minutes":-1}}`
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		t.Fatal(err)
+	}
+	if err := Normalize(&in, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	if len(cur.Live.Subscriptions) != 1 {
+		t.Fatalf("磁盘现值被解码污染了：%v", cur.Live.Subscriptions)
+	}
+	keys := ChangedKeys(cur, in)
+	hasLive := false
+	for _, k := range keys {
+		if k == "live" {
+			hasLive = true
+		}
+	}
+	if !hasLive {
+		t.Fatalf("应报 live 变动：%v", keys)
+	}
+}
+
+// 直播新增的两个标量字段走同一个 *LiveConfig 指针：PUT 解码必须同样深拷贝，
+// 且改了 probe_seconds 后 ChangedKeys 要能报出 live（热生效依赖这个信号）。
+func TestLiveProbeFieldsChangedKeysAfterPut(t *testing.T) {
+	on := true
+	cur := Config{Listen: "127.0.0.1:1", Live: &LiveConfig{
+		Subscriptions:  []LiveSubscription{{Name: "a", URL: "u1"}},
+		RefreshMinutes: -1,
+		AutoLineSwitch: &on,
+		ProbeSeconds:   20,
+	}}
+	// 模拟 hAdminConfigPut 的深拷贝（Speakers/Live 各自独立一份）
+	in := cur
+	lv := *cur.Live
+	lv.Subscriptions = append([]LiveSubscription(nil), cur.Live.Subscriptions...)
+	in.Live = &lv
+
+	body := `{"live":{"subscriptions":[{"name":"a","url":"u1"}],"refresh_minutes":-1,"auto_line_switch":true,"probe_seconds":45}}`
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		t.Fatal(err)
+	}
+	if err := Normalize(&in, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	if cur.Live.ProbeSeconds != 20 {
+		t.Fatalf("磁盘现值被解码污染（probe_seconds=%d）", cur.Live.ProbeSeconds)
+	}
+	if in.Live.ProbeSeconds != 45 {
+		t.Fatalf("新值没写进草稿：%d", in.Live.ProbeSeconds)
+	}
+	keys := ChangedKeys(cur, in)
+	hasLive := false
+	for _, k := range keys {
+		if k == "live" {
+			hasLive = true
+		}
+	}
+	if !hasLive {
+		t.Fatalf("改 probe_seconds 应报 live 变动：%v", keys)
+	}
+
+	// 反向：开关从关到开（auto_line_switch false→true）同样要报 live。
+	// *bool 还有第二层坑：json 解码是「写进指针指向的值」，深拷贝结构体时
+	// 指针仍共享——必须连指针目标一起换新（与 hAdminConfigPut 的做法一致）。
+	off := false
+	cur2 := Config{Listen: "127.0.0.1:1", Live: &LiveConfig{AutoLineSwitch: &off, ProbeSeconds: 20}}
+	in2 := cur2
+	lv2 := *cur2.Live
+	v := *cur2.Live.AutoLineSwitch // 结构体拷贝会共享同一个 *bool 指针，必须换成新目标
+	lv2.AutoLineSwitch = &v
+	in2.Live = &lv2
+	body2 := `{"live":{"auto_line_switch":true,"probe_seconds":20}}`
+	if err := json.Unmarshal([]byte(body2), &in2); err != nil {
+		t.Fatal(err)
+	}
+	if err := Normalize(&in2, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	if !in2.Live.AutoLineSwitchEnabled() {
+		t.Fatal("开关应为开")
+	}
+	if cur2.Live.AutoLineSwitchEnabled() {
+		t.Fatal("磁盘现值被解码污染：auto_line_switch 被原地翻转了")
+	}
+	found := false
+	for _, k := range ChangedKeys(cur2, in2) {
+		if k == "live" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("开关翻转应报 live 变动")
+	}
+}
+
 // 网页提交走 Marshal→Unmarshal 时，BaseDir/ConfigPath 不该被抹掉或被序列化出去。
 func TestInternalFieldsNotSerialized(t *testing.T) {
 	dir := t.TempDir()

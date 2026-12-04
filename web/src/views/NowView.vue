@@ -1,13 +1,22 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useTheme } from 'vuetify'
-import { getPalette } from '../api/client'
+import { getPalette, liveEpg } from '../api/client'
+import type { LiveProgram } from '../api/types'
 import { useHashRoute } from '../composables/useHashRoute'
 import { player } from '../stores/player'
 import { fmtMs } from '../utils/format'
 
 const { go } = useHashRoute()
 const theme = useTheme()
+
+// 全屏播放页是跨内容复用的公共控件：
+//   左＝媒体图（音乐唱片 / 直播台标 / 空闲占位）+ 信息概览 + 内容专属按钮；
+//   右＝可滚动的自定义列表（音乐歌词 / 直播节目单），共享「跟随 / 浏览」双模式。
+// 内容差异只通过这里的条件分支体现，骨架与交互保持一致。
+const isLive = computed(() => player.isLive)
+const cur = computed(() => player.current)
+const live = computed(() => player.live)
 
 // ---- 取色背景 ----
 // 与后端 defaultPalette（internal/app/recommend.go）保持一致的蓝灰系兜底。
@@ -20,7 +29,7 @@ const surfaceColor = computed(() => theme.global.current.value.colors.surface ||
 
 const isDark = computed(() => theme.global.current.value.dark)
 
-/** 歌词区实际落在的背景色：深色上是 palette.dark；浅色上把同一颜色提亮到近白。
+/** 列表区实际落在的背景色：深色上是 palette.dark；浅色上把同一颜色提亮到近白。
  *  当前行颜色要跟它算 WCAG 对比度，不能拿深色版的 palDark 当参照。 */
 const lyricBg = computed(() =>
   isDark.value ? palDark.value : mixColor(palDark.value, '#ffffff', 0.9),
@@ -56,28 +65,32 @@ function gradientOf(v: string, d: string): string {
   return `linear-gradient(180deg, ${mixColor(v, '#ffffff', 0.78)} 0%, ${mixColor(d, '#ffffff', 0.9)} 55%, ${surfaceColor.value} 100%)`
 }
 
+function applyGradient(next: string) {
+  if (!bgA.value && !bgB.value) {
+    bgA.value = next // 首次直接铺底，不做交叉
+    flip.value = true
+  } else if (flip.value) {
+    bgB.value = next
+    flip.value = false
+  } else {
+    bgA.value = next
+    flip.value = true
+  }
+}
+
 let palSeq = 0
 watch(
-  () => player.current?.id,
+  // 直播的合成曲目 id 是 0：不请求调色板，直接用蓝灰兜底。
+  () => (isLive.value ? 0 : cur.value?.id || 0),
   async (id) => {
     if (!id) return
     const seq = ++palSeq
     try {
       const p = await getPalette(id)
       if (seq !== palSeq) return // 换曲竞态：只认最后一单
-      const next = gradientOf(p.vibrant || FALLBACK.vibrant, p.dark || FALLBACK.dark)
       vibrant.value = p.vibrant || FALLBACK.vibrant
       palDark.value = p.dark || FALLBACK.dark
-      if (!bgA.value && !bgB.value) {
-        bgA.value = next // 首次直接铺底，不做交叉
-        flip.value = true
-      } else if (flip.value) {
-        bgB.value = next
-        flip.value = false
-      } else {
-        bgA.value = next
-        flip.value = true
-      }
+      applyGradient(gradientOf(vibrant.value, palDark.value))
     } catch {
       /* 静默：保留当前颜色（后端失败也会给 fallback 调色板） */
     }
@@ -85,24 +98,27 @@ watch(
   { immediate: true },
 )
 
+// 进入直播：切回蓝灰兜底渐变（同时保证 accent 对比度用同一套色）
+watch(isLive, (lv) => {
+  if (!lv) return
+  vibrant.value = FALLBACK.vibrant
+  palDark.value = FALLBACK.dark
+  applyGradient(gradientOf(FALLBACK.vibrant, FALLBACK.dark))
+})
+
 // 切亮暗主题时，用当前色 + 新 surface 重画正在显示的那层渐变
 watch(
   () => theme.global.name.value,
-  () => {
-    const next = gradientOf(vibrant.value, palDark.value)
-    if (flip.value) bgA.value = next
-    else bgB.value = next
-  },
+  () => applyGradient(gradientOf(vibrant.value, palDark.value)),
 )
 
-// ---- 唱片 ----
-const cur = computed(() => player.current)
+// ---- 左侧：信息与按钮 ----
 const hotBusy = computed(() => player.busy === '心动模式' || player.busy === '心动停止')
 const hotOn = computed(() => !!player.hotmode?.on)
 
-// ---- 可读的歌词高亮色 ----
+// ---- 可读的列表高亮色 ----
 // 直接用取色主色做当前行颜色，在深色渐变上经常和背景糊成一片。
-// 以歌词区背景（palDark）为参照算 WCAG 对比度，不足 4.5:1 就沿白/黑方向
+// 以列表区背景（palDark）为参照算 WCAG 对比度，不足 4.5:1 就沿白/黑方向
 // 逐步混合，直到可读为止；色调仍然来自封面。
 function srgbChannel(v: number): number {
   const c = v / 255
@@ -140,9 +156,9 @@ const lyricAccent = computed(() => {
   return target
 })
 
-// ---- 试听标记（进度条已移除，只留可读的区间提示）----
-const isTrial = computed(() => player.isTrial)
+// ---- 通用状态 ----
 const offline = computed(() => player.unreachable)
+const isTrial = computed(() => !isLive.value && player.isTrial)
 const trialTitle = computed(() =>
   isTrial.value
     ? `VIP 试听片段：${fmtMs(player.trialStartMs)}–${fmtMs(player.playableEndMs)}（原曲 ${fmtMs(player.durationMs)}）`
@@ -154,19 +170,21 @@ function toggleHotmode() {
   else player.actions.startHotmode('current')
 }
 
-// ---- 歌词 ----
+// ---- 音乐歌词 ----
 // 双语歌词在服务端拼成「原文 / 翻译」（internal/netease/netease.go 的 Lyric），
 // 这里拆成两行显示；翻译里如果还有 " / " 就并回第二行，不丢内容。
 const lines = computed(() =>
-  (player.lyric?.lines || []).map((l) => {
-    const text = l.text || ''
-    const i = text.indexOf(' / ')
-    return i > 0
-      ? { t_ms: l.t_ms, main: text.slice(0, i), trans: text.slice(i + 3) }
-      : { t_ms: l.t_ms, main: text, trans: '' }
-  }),
+  isLive.value
+    ? []
+    : (player.lyric?.lines || []).map((l) => {
+        const text = l.text || ''
+        const i = text.indexOf(' / ')
+        return i > 0
+          ? { t_ms: l.t_ms, main: text.slice(0, i), trans: text.slice(i + 3) }
+          : { t_ms: l.t_ms, main: text, trans: '' }
+      }),
 )
-const active = computed(() => {
+const activeLyric = computed(() => {
   const pos = player.positionMs
   let i = -1
   for (let k = 0; k < lines.value.length; k++) {
@@ -178,14 +196,68 @@ const active = computed(() => {
 
 /** 按离当前行的距离衰减透明度 */
 function lineOpacity(i: number): number {
-  const d = Math.abs(i - active.value)
+  const d = Math.abs(i - activeLyric.value)
   if (d === 0) return 1
   return Math.max(0.18, 0.55 - 0.12 * (d - 1))
 }
 
-const lyricEl = ref<HTMLElement | null>(null)
-// 手动滚动后进入「浏览模式」：停止自动跟随、显示行时间；
-// 最后一次滚动后 10 秒自动回到跟随，点「回到当前歌词」可立即恢复。
+// ---- 直播节目单 ----
+const programs = ref<LiveProgram[]>([])
+const epgLoading = ref(false)
+const epgErr = ref('')
+
+async function loadEpg() {
+  const key = player.live?.key
+  if (!isLive.value || !key) return
+  epgLoading.value = true
+  epgErr.value = ''
+  try {
+    const r = await liveEpg(key)
+    programs.value = r.programs || []
+  } catch (e) {
+    epgErr.value = (e as Error).message
+    programs.value = []
+  } finally {
+    epgLoading.value = false
+  }
+}
+
+watch(() => player.live?.key, () => void loadEpg(), { immediate: true })
+watch(() => player.liveMeta?.at, () => void loadEpg()) // 订阅刷新后节目单可能变了
+
+// 节目高亮与「已播」样式需要墙上时间；只在直播态跑 1s 时钟。
+const nowMs = ref(Date.now())
+let ticker: number | undefined
+function syncTicker() {
+  if (isLive.value) {
+    if (ticker === undefined) ticker = window.setInterval(() => (nowMs.value = Date.now()), 1000)
+  } else if (ticker !== undefined) {
+    clearInterval(ticker)
+    ticker = undefined
+  }
+}
+watch(isLive, syncTicker, { immediate: true })
+onUnmounted(() => ticker !== undefined && clearInterval(ticker))
+
+const activeProgram = computed(() =>
+  programs.value.findIndex((p) => nowMs.value >= p.start_ms && nowMs.value < p.stop_ms),
+)
+function isPast(p: LiveProgram): boolean {
+  return p.stop_ms <= nowMs.value
+}
+function fmtClock(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+// ---- 通用列表：跟随 / 浏览双模式 ----
+// 音乐歌词与直播节目单共用同一套滚动跟随逻辑：
+// 手动滚动后进入「浏览模式」（停止自动跟随、字号回到正常），
+// 最后一次滚动后 10 秒自动回到跟随，点「回到当前…」可立即恢复。
+const active = computed(() => (isLive.value ? activeProgram.value : activeLyric.value))
+const hasList = computed(() => (isLive.value ? programs.value.length > 0 : lines.value.length > 0))
+
+const listEl = ref<HTMLElement | null>(null)
 const userHold = ref(false)
 let holdTimer: number | undefined
 
@@ -197,11 +269,12 @@ function clearHoldTimer() {
 }
 
 function onUserScroll(e?: Event) {
-  if (!lines.value.length) return
-  // 点在歌词行上是 seek，不是滚动；拖动滚动条/空白处才算
-  if (e && e.type === 'pointerdown') {
+  if (!hasList.value) return
+  // 点在歌词行上是 seek，不是滚动；拖动滚动条/空白处才算。
+  // 节目单行不可点，pointerdown 也算开始浏览。
+  if (e && e.type === 'pointerdown' && !isLive.value) {
     const t = e.target as HTMLElement
-    if (t?.closest?.('.now-lyric-line')) return
+    if (t?.closest?.('.now-list-line')) return
   }
   userHold.value = true
   clearHoldTimer()
@@ -214,7 +287,7 @@ function onUserScroll(e?: Event) {
 
 async function scrollToActive() {
   await nextTick()
-  lyricEl.value?.querySelector('[data-on="1"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  listEl.value?.querySelector('[data-on="1"]')?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
 function resumeFollow() {
@@ -223,12 +296,14 @@ function resumeFollow() {
   scrollToActive()
 }
 
-// 进度驱动的行变化才滚动；换歌（lines 整体更换）也回正
-watch(active, () => {
+// 高亮行变化、列表内容到达（节目单异步加载）都补一次定位；浏览模式下不打扰用户。
+watch([active, () => programs.value.length], () => {
   if (!userHold.value && active.value >= 0) scrollToActive()
 })
+
+// 换歌 / 换频道：重置浏览模式并回正
 watch(
-  () => player.current?.id,
+  () => (isLive.value ? player.live?.key : player.current?.id),
   () => {
     clearHoldTimer()
     userHold.value = false
@@ -237,6 +312,16 @@ watch(
 )
 onMounted(scrollToActive)
 onUnmounted(clearHoldTimer)
+
+const backLabel = computed(() => (isLive.value ? '回到当前节目' : '回到当前歌词'))
+const backTitle = computed(() => (isLive.value ? '返回电视直播' : '返回首页'))
+
+// ---- 线路切换 ----
+const lineMenu = ref(false)
+async function pickLine(line: number) {
+  lineMenu.value = false
+  await player.actions.switchLiveLine(line)
+}
 </script>
 
 <template>
@@ -248,12 +333,27 @@ onUnmounted(clearHoldTimer)
     </div>
 
     <div class="now-grid">
-      <!-- 返回首页：内容区右上角悬浮 -->
-      <v-btn class="now-back" icon="$down" variant="text" size="large" title="返回首页" @click="go('music')" />
+      <!-- 返回：内容区右上角悬浮 -->
+      <v-btn class="now-back" icon="$down" variant="text" size="large" :title="backTitle" @click="go(isLive ? 'live' : 'music')" />
 
-      <!-- 左：唱片 + 曲目信息 + 操作 -->
+      <!-- 左：媒体图 + 信息概览 + 内容专属按钮 -->
       <div class="now-left mb-scroll">
-        <button class="disc-btn" :title="player.playing ? '点击暂停' : '点击播放'" :disabled="!cur" @click="player.actions.toggle()">
+        <!-- 空闲：方形占位，不用唱片样式 -->
+        <div v-if="!cur" class="now-tile now-tile--empty">
+          <v-icon icon="$musicNote" size="48" class="mb-dim" />
+        </div>
+        <!-- 直播：方形台标 -->
+        <div v-else-if="isLive" class="now-tile">
+          <v-img v-if="cur.cover" :src="cur.cover" cover class="now-tile-img" />
+          <v-icon v-else icon="$tv" size="56" class="mb-dim" />
+        </div>
+        <!-- 音乐：旋转唱片 -->
+        <button
+          v-else
+          class="disc-btn"
+          :title="player.playing ? '点击暂停' : '点击播放'"
+          @click="player.actions.toggle()"
+        >
           <div class="disc" :class="{ 'disc--paused': !player.playing }">
             <v-img v-if="cur?.cover" :src="cur.cover" cover class="disc-img" />
             <div v-else class="disc-img disc-img--empty d-flex align-center justify-center">
@@ -269,98 +369,190 @@ onUnmounted(clearHoldTimer)
 
         <div class="now-meta">
           <div class="now-title">
-            {{ cur ? cur.name : '没有播放中的歌曲' }}
-            <v-chip v-if="isTrial" size="x-small" variant="tonal" color="warning" class="ml-2" :title="trialTitle">
-              试听
-            </v-chip>
-            <v-chip
-              v-if="offline"
-              size="x-small"
-              variant="flat"
-              color="error"
-              class="ml-2"
-              title="设备主动上报静默超时，状态与进度冻结为未知"
-            >
-              设备离线 · 状态未知
-            </v-chip>
+            {{ cur ? cur.name : '没有播放中的内容' }}
+            <template v-if="!isLive">
+              <v-chip v-if="isTrial" size="x-small" variant="tonal" color="warning" class="ml-2" :title="trialTitle">
+                试听
+              </v-chip>
+              <v-chip
+                v-if="offline"
+                size="x-small"
+                variant="flat"
+                color="error"
+                class="ml-2"
+                title="设备主动上报静默超时，状态与进度冻结为未知"
+              >
+                设备离线 · 状态未知
+              </v-chip>
+            </template>
           </div>
-          <div class="now-sub">
-            <template v-if="cur">{{ cur.artists }}<span v-if="cur.album"> · {{ cur.album }}</span></template>
-            <template v-else>去「首页」或搜索挑一首</template>
+          <div v-if="cur" class="now-sub">
+            {{ cur.artists }}<span v-if="cur.album"> · {{ cur.album }}</span>
           </div>
         </div>
 
-        <div class="now-actions">
-          <v-btn
-            :icon="player.liked ? '$heart' : '$heartOutline'"
-            variant="tonal"
-            :color="player.liked ? 'error' : 'secondary'"
-            :title="player.liked ? '取消红心' : '红心收藏'"
-            :disabled="!cur"
-            @click="player.actions.toggleLike()"
-          />
-          <v-btn
-            :icon="hotOn ? '$heartPulse' : '$hotmode'"
-            variant="tonal"
-            :color="hotOn ? 'error' : 'secondary'"
-            :title="hotOn ? '退出心动模式' : '以当前曲为种子无限续杯'"
-            :disabled="!cur"
-            :loading="hotBusy"
-            @click="toggleHotmode"
-          />
+        <!-- 按钮只在对应内容出现：音乐=红心/心动，直播=线路切换 -->
+        <div v-if="cur" class="now-actions">
+          <template v-if="isLive">
+            <v-btn
+              icon="$tv"
+              variant="tonal"
+              color="secondary"
+              :disabled="!live || live.lines <= 1"
+              :title="live && live.lines > 1 ? `切换线路（${live.line + 1}/${live.lines}）` : '该频道只有一条线路'"
+              @click="lineMenu = true"
+            />
+          </template>
+          <template v-else>
+            <v-btn
+              :icon="player.liked ? '$heart' : '$heartOutline'"
+              variant="tonal"
+              :color="player.liked ? 'error' : 'secondary'"
+              :title="player.liked ? '取消红心' : '红心收藏'"
+              @click="player.actions.toggleLike()"
+            />
+            <v-btn
+              :icon="hotOn ? '$heartPulse' : '$hotmode'"
+              variant="tonal"
+              :color="hotOn ? 'error' : 'secondary'"
+              :title="hotOn ? '退出心动模式' : '以当前曲为种子无限续杯'"
+              :loading="hotBusy"
+              @click="toggleHotmode"
+            />
+          </template>
         </div>
       </div>
 
-      <!-- 右：歌词流 -->
+      <!-- 右：可滚动的自定义列表（音乐=歌词，直播=节目单） -->
       <div class="now-right">
-        <div v-if="!cur" class="now-lyric-empty">
-          <v-icon icon="$disc" size="40" class="mb-dim" />
-          <div class="mt-3">没有播放中的歌曲</div>
-        </div>
-        <div v-else-if="offline" class="now-lyric-empty">
+        <!-- 空闲 -->
+        <div v-if="!cur" class="now-list-empty">
           <v-icon icon="$musicNote" size="40" class="mb-dim" />
-          <div class="mt-3 text-body-large">设备离线，歌词未知</div>
-          <div class="text-caption mb-dim mt-1">音箱恢复上报后自动继续（不会拿冻结位置硬猜行号）</div>
+          <div class="mt-3 text-body-large">无内容</div>
         </div>
-        <div v-else-if="!lines.length" class="now-lyric-empty">
-          <v-icon icon="$musicNote" size="40" class="mb-dim" />
-          <div class="mt-3 text-body-large">暂无歌词</div>
-          <div v-if="cur.album" class="text-caption mb-dim mt-1">专辑 · {{ cur.album }}</div>
-        </div>
-        <template v-else>
-          <div
-            ref="lyricEl"
-            class="mb-scroll now-lyric"
-            :class="{ 'now-lyric--browse': userHold }"
-            @wheel.passive="onUserScroll($event)"
-            @touchmove.passive="onUserScroll($event)"
-            @pointerdown="onUserScroll($event)"
-          >
-            <div
-              v-for="(l, i) in lines"
-              :key="i"
-              class="now-lyric-line"
-              :class="{ 'now-lyric-line--on': i === active }"
-              :style="{ opacity: lineOpacity(i) }"
-              :data-on="i === active ? '1' : '0'"
-              role="button"
-              tabindex="0"
-              @click="player.actions.seekTo(l.t_ms)"
-              @keyup.enter="player.actions.seekTo(l.t_ms)"
-            >
-              <span class="now-lyric-time mb-mono">{{ fmtMs(l.t_ms) }}</span>
-              <span class="now-lyric-body">
-                <span class="now-lyric-main">{{ l.main }}</span>
-                <span v-if="l.trans" class="now-lyric-trans">{{ l.trans }}</span>
-              </span>
-            </div>
+
+        <!-- 直播节目单：只有列表，没有标题栏/按钮 -->
+        <template v-else-if="isLive">
+          <div v-if="epgLoading && !programs.length" class="now-list-empty">
+            <v-progress-circular indeterminate size="28" width="2" color="primary" />
+            <div class="mt-3 text-body-large">节目单加载中…</div>
           </div>
-          <v-btn v-if="userHold" class="now-lyric-back" size="small" variant="flat" color="primary" rounded="pill" prepend-icon="$next" @click="resumeFollow">
-            回到当前歌词
-          </v-btn>
+          <div v-else-if="epgErr" class="now-list-empty">
+            <v-icon icon="$time" size="40" class="mb-dim" />
+            <div class="mt-3 text-body-large">{{ epgErr }}</div>
+          </div>
+          <div v-else-if="!programs.length" class="now-list-empty">
+            <v-icon icon="$time" size="40" class="mb-dim" />
+            <div class="mt-3 text-body-large">该频道暂无节目单</div>
+            <div class="text-caption mb-dim mt-1">直播照常进行，只是没有节目单可显示</div>
+          </div>
+          <template v-else>
+            <div
+              ref="listEl"
+              class="mb-scroll now-list now-list--epg"
+              :class="{ 'now-list--browse': userHold }"
+              @wheel.passive="onUserScroll($event)"
+              @touchmove.passive="onUserScroll($event)"
+              @pointerdown="onUserScroll($event)"
+            >
+              <div
+                v-for="(p, i) in programs"
+                :key="i"
+                class="now-list-line now-list-line--static"
+                :class="{ 'now-list-line--on': i === activeProgram, 'now-list-line--past': isPast(p) }"
+                :data-on="i === activeProgram ? '1' : '0'"
+              >
+                <span class="now-list-time mb-mono">{{ fmtClock(p.start_ms) }}</span>
+                <span class="now-list-body">
+                  <span class="now-list-main">{{ p.title }}</span>
+                </span>
+              </div>
+            </div>
+            <v-btn
+              v-if="userHold"
+              class="now-list-back"
+              size="small"
+              variant="flat"
+              color="primary"
+              rounded="pill"
+              prepend-icon="$next"
+              @click="resumeFollow"
+            >
+              {{ backLabel }}
+            </v-btn>
+          </template>
+        </template>
+
+        <!-- 音乐歌词 -->
+        <template v-else>
+          <div v-if="offline" class="now-list-empty">
+            <v-icon icon="$musicNote" size="40" class="mb-dim" />
+            <div class="mt-3 text-body-large">设备离线，歌词未知</div>
+            <div class="text-caption mb-dim mt-1">音箱恢复上报后自动继续（不会拿冻结位置硬猜行号）</div>
+          </div>
+          <div v-else-if="!lines.length" class="now-list-empty">
+            <v-icon icon="$musicNote" size="40" class="mb-dim" />
+            <div class="mt-3 text-body-large">暂无歌词</div>
+            <div v-if="cur.album" class="text-caption mb-dim mt-1">专辑 · {{ cur.album }}</div>
+          </div>
+          <template v-else>
+            <div
+              ref="listEl"
+              class="mb-scroll now-list"
+              :class="{ 'now-list--browse': userHold }"
+              @wheel.passive="onUserScroll($event)"
+              @touchmove.passive="onUserScroll($event)"
+              @pointerdown="onUserScroll($event)"
+            >
+              <div
+                v-for="(l, i) in lines"
+                :key="i"
+                class="now-list-line"
+                :class="{ 'now-list-line--on': i === activeLyric }"
+                :style="{ opacity: lineOpacity(i) }"
+                :data-on="i === activeLyric ? '1' : '0'"
+                role="button"
+                tabindex="0"
+                @click="player.actions.seekTo(l.t_ms)"
+                @keyup.enter="player.actions.seekTo(l.t_ms)"
+              >
+                <span class="now-list-time mb-mono">{{ fmtMs(l.t_ms) }}</span>
+                <span class="now-list-body">
+                  <span class="now-list-main">{{ l.main }}</span>
+                  <span v-if="l.trans" class="now-list-trans">{{ l.trans }}</span>
+                </span>
+              </div>
+            </div>
+            <v-btn
+              v-if="userHold"
+              class="now-list-back"
+              size="small"
+              variant="flat"
+              color="primary"
+              rounded="pill"
+              prepend-icon="$next"
+              @click="resumeFollow"
+            >
+              {{ backLabel }}
+            </v-btn>
+          </template>
         </template>
       </div>
     </div>
+
+    <v-menu v-model="lineMenu" location="top" offset="8">
+      <v-list density="compact" nav>
+        <v-list-subheader>选择线路</v-list-subheader>
+        <v-list-item
+          v-for="i in live?.lines || 1"
+          :key="i"
+          :prepend-icon="i - 1 === (live?.line || 0) ? '$ok' : undefined"
+          :title="`线路 ${i}`"
+          :active="i - 1 === (live?.line || 0)"
+          @click="pickLine(i - 1)"
+        />
+      </v-list>
+    </v-menu>
   </div>
 </template>
 
@@ -369,7 +561,7 @@ onUnmounted(clearHoldTimer)
   position: relative;
   height: 100%;
   overflow: hidden;
-  /* 兜底底色（没有在播歌曲、渐变层还没铺上时可见）：100% 处与播放器栏同色 */
+  /* 兜底底色（没有在播内容、渐变层还没铺上时可见）：100% 处与播放器栏同色 */
   background: linear-gradient(180deg, #17202c 0%, #1a2433 55%, #171c23 100%);
   color: #fff;
 }
@@ -401,7 +593,7 @@ onUnmounted(clearHoldTimer)
   padding: 20px 24px 20px;
 }
 
-/* ---- 返回首页按钮 ---- */
+/* ---- 返回按钮 ---- */
 .now-back {
   position: absolute;
   top: 10px;
@@ -430,9 +622,6 @@ onUnmounted(clearHoldTimer)
   border-radius: 50%;
   cursor: pointer;
   flex: none;
-}
-.disc-btn:disabled {
-  cursor: default;
 }
 .disc {
   position: absolute;
@@ -503,8 +692,32 @@ onUnmounted(clearHoldTimer)
   opacity: 0;
   transition: opacity 0.18s ease;
 }
-.disc-btn:not(:disabled):hover .disc-hover {
+.disc-btn:hover .disc-hover {
   opacity: 1;
+}
+
+/* 直播台标 / 空闲占位：方形卡片（空闲态明确不用唱片样式） */
+.now-tile {
+  flex: none;
+  width: min(280px, 72%, 40vh);
+  aspect-ratio: 1;
+  border-radius: 20px;
+  background: var(--mb-tint);
+  box-shadow:
+    0 16px 48px rgba(0, 0, 0, 0.45),
+    0 0 0 1px var(--mb-line);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.now-tile--empty {
+  background: var(--mb-hover);
+  box-shadow: 0 0 0 1px var(--mb-line);
+}
+.now-tile-img {
+  width: 82%;
+  height: 82%;
 }
 
 .now-meta {
@@ -531,21 +744,21 @@ onUnmounted(clearHoldTimer)
   gap: 12px;
 }
 
-/* ---- 右栏：歌词 ---- */
+/* ---- 右栏：通用可滚动列表（歌词 / 节目单共用双模式） ---- */
 .now-right {
   position: relative;
   min-width: 0;
   min-height: 0;
   display: flex;
 }
-.now-lyric {
-  /* 跟随模式：字号大、段间距大；双行内部的行距由 .now-lyric-trans 固定 */
-  --lyric-size: 18px;
-  --lyric-size-on: 24px;
-  --lyric-gap: 14px;
-  --lyric-time-w: 0px;
-  --lyric-time-op: 0;
-  --lyric-time-gap: 0px;
+.now-list {
+  /* 跟随模式：字号大、段间距大；双行内部的行距由 .now-list-trans 固定 */
+  --list-size: 18px;
+  --list-size-on: 24px;
+  --list-gap: 14px;
+  --list-time-w: 0px;
+  --list-time-op: 0;
+  --list-time-gap: 0px;
   flex: 1;
   min-height: 0;
   padding: 24px 12px 45vh;
@@ -554,22 +767,28 @@ onUnmounted(clearHoldTimer)
   -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 9%, #000 91%, transparent 100%);
 }
 /* 浏览模式（手动滚动之后、暂停跟随）：显示行时间；字号沿用原来的正常模式 */
-.now-lyric--browse {
-  --lyric-size: 16px;
-  --lyric-size-on: 20px;
-  --lyric-gap: 8px;
-  --lyric-time-w: 44px;
-  --lyric-time-op: 0.5;
-  --lyric-time-gap: 12px;
+.now-list--browse {
+  --list-size: 16px;
+  --list-size-on: 20px;
+  --list-gap: 8px;
+  --list-time-w: 44px;
+  --list-time-op: 0.5;
+  --list-time-gap: 12px;
 }
-.now-lyric-line {
+/* 节目单：时间本身就是内容（靠它区分场次），两种模式都保留 */
+.now-list--epg {
+  --list-time-w: 52px;
+  --list-time-op: 0.85;
+  --list-time-gap: 12px;
+}
+.now-list-line {
   display: flex;
   gap: 0;
-  padding: var(--lyric-gap) 12px;
+  padding: var(--list-gap) 12px;
   border-radius: 10px;
   cursor: pointer;
   line-height: 1.45;
-  font-size: var(--lyric-size);
+  font-size: var(--list-size);
   transition:
     opacity 0.25s ease,
     font-size 0.25s ease,
@@ -577,16 +796,25 @@ onUnmounted(clearHoldTimer)
     color 0.25s ease,
     background-color 0.15s ease;
 }
-.now-lyric-line:hover {
+.now-list-line:hover {
   background: var(--mb-hover);
 }
-.now-lyric-time {
+.now-list-line--static {
+  cursor: default;
+}
+.now-list-line--static:hover {
+  background: transparent;
+}
+.now-list-line--past {
+  opacity: 0.5;
+}
+.now-list-time {
   flex: none;
-  width: var(--lyric-time-w);
-  margin-right: var(--lyric-time-gap);
+  width: var(--list-time-w);
+  margin-right: var(--list-time-gap);
   padding-top: 3px;
   font-size: 12px;
-  opacity: var(--lyric-time-op);
+  opacity: var(--list-time-op);
   overflow: hidden;
   white-space: nowrap;
   transition:
@@ -594,12 +822,15 @@ onUnmounted(clearHoldTimer)
     margin-right 0.25s ease,
     opacity 0.25s ease;
 }
-.now-lyric-body {
+.now-list--epg .now-list-time {
+  padding-top: 0;
+}
+.now-list-body {
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
-.now-lyric-trans {
+.now-list-trans {
   font-size: 0.82em;
   font-weight: 400;
   opacity: 0.72;
@@ -607,15 +838,15 @@ onUnmounted(clearHoldTimer)
   line-height: 20px;
   margin-top: 1px;
 }
-.now-lyric-line--on {
-  font-size: var(--lyric-size-on);
+.now-list-line--on {
+  font-size: var(--list-size-on);
   font-weight: 700;
   color: v-bind('lyricAccent');
 }
-.now-lyric-line--on .now-lyric-time {
+.now-list-line--on .now-list-time {
   opacity: 0.8;
 }
-.now-lyric-empty {
+.now-list-empty {
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -624,7 +855,7 @@ onUnmounted(clearHoldTimer)
   text-align: center;
   opacity: 0.75;
 }
-.now-lyric-back {
+.now-list-back {
   position: absolute;
   left: 50%;
   bottom: 18px;
@@ -649,6 +880,10 @@ onUnmounted(clearHoldTimer)
   .disc-btn {
     width: min(180px, 44vw);
   }
+  .now-tile {
+    width: min(150px, 40vw);
+    border-radius: 16px;
+  }
   .now-title {
     font-size: 17px;
     -webkit-line-clamp: 1;
@@ -656,16 +891,20 @@ onUnmounted(clearHoldTimer)
   .now-sub {
     font-size: 12px;
   }
-  .now-lyric {
+  .now-list {
     padding: 8px 8px 30vh;
-    --lyric-size: 16px;
-    --lyric-size-on: 20px;
-    --lyric-gap: 10px;
+    --list-size: 16px;
+    --list-size-on: 20px;
+    --list-gap: 10px;
   }
-  .now-lyric--browse {
-    --lyric-size: 15px;
-    --lyric-size-on: 18px;
-    --lyric-gap: 6px;
+  .now-list--browse {
+    --list-size: 15px;
+    --list-size-on: 18px;
+    --list-gap: 6px;
+  }
+  .now-list--epg {
+    --list-time-w: 46px;
+    --list-time-gap: 10px;
   }
 }
 </style>

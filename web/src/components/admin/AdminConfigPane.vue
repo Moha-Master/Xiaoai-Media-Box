@@ -3,35 +3,25 @@ import { ref, watch } from 'vue'
 import * as api from '../../api/client'
 import type { SSHCredentialPublic } from '../../api/types'
 import SshCredentialDialog from './SshCredentialDialog.vue'
+import AdminPasswordCard from './AdminPasswordCard.vue'
 import type { AdminConfigReply } from '../../api/client'
-import type { AppConfig, SpeakerConfig, XiaomiDevice } from '../../api/types'
+import type { SpeakerConfig, XiaomiDevice } from '../../api/types'
 import { player } from '../../stores/player'
+import { adminDraft, adminDraftDirty, loadAdminDraft, markAdminDraftSaved } from '../../composables/useAdminDraft'
 
 const props = defineProps<{
   cfg: AdminConfigReply | null
   loading: boolean
+  /** 当前分栏：三栏共享同一份草稿，只渲染各自的卡片 */
+  section: 'basic' | 'netease' | 'speakers'
 }>()
 
 const emit = defineEmits<{
   saved: [reply: api.AdminPutReply]
 }>()
 
-// 表单本地可变状态
-const form = ref<AppConfig>({
-  listen: '0.0.0.0:8088',
-  public_base: 'http://127.0.0.1:8088',
-  cookie_file: 'cookie.json',
-  quality: 'exhigh',
-  window: 20,
-  loop: 'list',
-  stream_mode: 'redirect',
-  hotmode_extend_below: 20,
-  hotmode_extend_max_fail: 3,
-  queue_persist: true,
-  scrobble: true,
-  scrobble_min_seconds: 30,
-  speakers: [],
-})
+// 表单本地可变状态：三栏共享同一份草稿（见 useAdminDraft），避免互相覆盖。
+const form = adminDraft
 
 // SSH 凭据（脱敏列表，按 speaker id）；私钥/密码不进配置文件
 const sshCreds = ref<Record<string, SSHCredentialPublic>>({})
@@ -136,26 +126,7 @@ const statusModeOptions = [
 
 watch(
   () => props.cfg,
-  (c) => {
-    if (!c) return
-    const raw = c.config
-    form.value = {
-      listen: raw.listen || '0.0.0.0:8088',
-      public_base: raw.public_base || 'http://127.0.0.1:8088',
-      cookie_file: raw.cookie_file || 'cookie.json',
-      cookie_key_file: raw.cookie_key_file,
-      quality: raw.quality || 'exhigh',
-      window: raw.window || 20,
-      loop: raw.loop || 'list',
-      stream_mode: raw.stream_mode || 'redirect',
-      hotmode_extend_below: raw.hotmode_extend_below ?? 20,
-      hotmode_extend_max_fail: raw.hotmode_extend_max_fail ?? 3,
-      queue_persist: raw.queue_persist ?? true,
-      scrobble: raw.scrobble ?? true,
-      scrobble_min_seconds: raw.scrobble_min_seconds ?? 30,
-      speakers: (raw.speakers || []).map((s: SpeakerConfig) => ({ ...s })),
-    }
-  },
+  (c) => loadAdminDraft(c),
   { immediate: true },
 )
 
@@ -269,6 +240,7 @@ async function submitConfig() {
   saving.value = true
   try {
     const res = await api.adminPutConfig(form.value as unknown as Record<string, unknown>)
+    markAdminDraftSaved()
     emit('saved', res)
   } catch (e) {
     player.error = (e as Error).message
@@ -280,8 +252,8 @@ async function submitConfig() {
 
 <template>
   <div class="d-flex flex-column ga-4">
-    <!-- 全局常规设置卡片 -->
-    <v-card variant="flat" color="surface" rounded="lg">
+    <!-- 基本：服务级设置（监听 / 取流 / 播放窗口 / 持久化） -->
+    <v-card v-if="section === 'basic'" variant="flat" color="surface" rounded="lg">
       <v-card-title class="d-flex align-center ga-2">
         <v-icon icon="$settings" size="20" color="primary" /> 全局服务设置
       </v-card-title>
@@ -306,18 +278,6 @@ async function submitConfig() {
             />
           </v-col>
 
-          <v-col cols="12" md="6">
-            <v-select
-              v-model="form.quality"
-              label="音质级别 (quality)"
-              :items="qualityOptions"
-              item-title="title"
-              item-value="value"
-              density="compact"
-              hint="网易云解析时的目标音质"
-              persistent-hint
-            />
-          </v-col>
           <v-col cols="12" md="6">
             <v-select
               v-model="form.loop"
@@ -355,6 +315,52 @@ async function submitConfig() {
           </v-col>
 
           <v-col cols="12" md="6">
+            <v-switch
+              v-model="form.queue_persist"
+              label="播放队列快照持久化 (queue_persist)"
+              color="primary"
+              density="compact"
+              hint="重启后自动恢复列表与进度（恢复时不自动出声）"
+              persistent-hint
+            />
+          </v-col>
+        </v-row>
+      </v-card-text>
+    </v-card>
+
+    <!-- 访问密码（基本）：独立于 config.json，改完立即生效 -->
+    <AdminPasswordCard v-if="section === 'basic'" />
+
+    <!-- 网易云：音质 / 心动续杯 / 播放记录写回 / 认证文件 -->
+    <v-card v-if="section === 'netease'" variant="flat" color="surface" rounded="lg">
+      <v-card-title class="d-flex align-center ga-2">
+        <v-icon icon="$music" size="20" color="primary" /> 网易云播放设置
+      </v-card-title>
+      <v-card-text>
+        <v-row dense>
+          <v-col cols="12" md="6">
+            <v-select
+              v-model="form.quality"
+              label="音质级别 (quality)"
+              :items="qualityOptions"
+              item-title="title"
+              item-value="value"
+              density="compact"
+              hint="网易云解析时的目标音质（试听曲会被降为标准 128k）"
+              persistent-hint
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-text-field
+              v-model="form.cookie_file"
+              label="网易云 Cookie 存储路径 (cookie_file)"
+              density="compact"
+              hint="加密存储的认证文件，默认 cookie.json"
+              persistent-hint
+            />
+          </v-col>
+
+          <v-col cols="12" md="6">
             <v-text-field
               v-model.number="form.hotmode_extend_below"
               type="number"
@@ -377,16 +383,6 @@ async function submitConfig() {
 
           <v-col cols="12" md="6">
             <v-switch
-              v-model="form.queue_persist"
-              label="播放队列快照持久化 (queue_persist)"
-              color="primary"
-              density="compact"
-              hint="重启后自动恢复列表与进度（恢复时不自动出声）"
-              persistent-hint
-            />
-          </v-col>
-          <v-col cols="12" md="6">
-            <v-switch
               v-model="form.scrobble"
               label="写回播放记录 (scrobble)"
               color="primary"
@@ -407,21 +403,12 @@ async function submitConfig() {
               persistent-hint
             />
           </v-col>
-          <v-col cols="12" md="6">
-            <v-text-field
-              v-model="form.cookie_file"
-              label="网易云 Cookie 存储路径 (cookie_file)"
-              density="compact"
-              hint="加密存储的认证文件，默认 cookie.json"
-              persistent-hint
-            />
-          </v-col>
         </v-row>
       </v-card-text>
     </v-card>
 
     <!-- 音箱列表管理卡片 -->
-    <v-card variant="flat" color="surface" rounded="lg">
+    <v-card v-if="section === 'speakers'" variant="flat" color="surface" rounded="lg">
       <v-card-title class="d-flex align-center ga-2">
         <v-icon icon="$device" size="20" color="primary" /> 音箱配置列表 (speakers)
         <v-spacer />
@@ -494,9 +481,13 @@ async function submitConfig() {
       </v-card-text>
     </v-card>
 
-    <!-- 保存按钮条 -->
-    <div class="d-flex align-center justify-end ga-3 py-2">
-      <span class="text-caption mb-dim">修改配置后点击保存，需要重启服务生效</span>
+    <!-- 保存按钮条：三栏共享同一份草稿，保存会一次性提交所有设置分栏；
+         电视直播订阅是唯一热生效的独立配置块，在它自己的分栏里保存。 -->
+    <div class="d-flex align-center justify-end ga-3 py-2 flex-wrap">
+      <span v-if="adminDraftDirty" class="text-caption" style="color: rgb(var(--v-theme-warning))">
+        有未保存的改动
+      </span>
+      <span class="text-caption mb-dim">保存会写入全部分栏；除电视直播外都需要重启生效</span>
       <v-btn color="primary" variant="flat" size="large" prepend-icon="$ok" :loading="saving" @click="submitConfig">
         保存配置
       </v-btn>

@@ -5,17 +5,30 @@ import type { AdminConfigReply, AdminPutReply } from '../api/client'
 import AdminAuthPane from '../components/admin/AdminAuthPane.vue'
 import AdminConfigPane from '../components/admin/AdminConfigPane.vue'
 import AdminStatusPane from '../components/admin/AdminStatusPane.vue'
+import LiveConfigPane from '../components/admin/LiveConfigPane.vue'
 import { useHashRoute } from '../composables/useHashRoute'
 import { player } from '../stores/player'
 
 const { routeQuery } = useHashRoute()
-const activeTab = ref<'config' | 'auth' | 'status'>('config')
+// 设置页分栏：基本 / 音箱 / 网易云 / 电视直播 / 状态与调试。
+// 兼容旧链接：config→basic、auth→netease（首页「我的歌单」未登录引导用的就是 auth）。
+const TABS = ['basic', 'speakers', 'netease', 'live', 'status'] as const
+type AdminTab = (typeof TABS)[number]
+const activeTab = ref<AdminTab>('basic')
 
-// 首页「我的歌单」未登录引导用 ?tab=auth 直达账号 tab
+function normalizeTab(t: string | null): AdminTab | null {
+  if (!t) return null
+  if (t === 'config') return 'basic'
+  if (t === 'auth') return 'netease'
+  if (t === 'xiaomi') return 'speakers'
+  return (TABS as readonly string[]).includes(t) ? (t as AdminTab) : null
+}
+
 watch(
   () => routeQuery.value.get('tab'),
   (t) => {
-    if (t === 'auth' || t === 'config' || t === 'status') activeTab.value = t
+    const tab = normalizeTab(t)
+    if (tab) activeTab.value = tab
   },
   { immediate: true },
 )
@@ -73,9 +86,9 @@ load()
 
     <v-card variant="flat" color="surface" rounded="lg" class="mb-4">
       <v-tabs v-model="activeTab" density="comfortable" color="primary" slider-size="3">
-        <v-tab value="config">
+        <v-tab value="basic">
           <v-icon icon="$settings" size="18" start />
-          配置与音箱
+          基本
           <v-badge
             v-if="cfg?.requires_restart"
             color="warning"
@@ -84,13 +97,21 @@ load()
             class="ml-1"
           />
         </v-tab>
-        <v-tab value="auth">
-          <v-icon icon="$account" size="18" start />
-          账号与认证
+        <v-tab value="speakers">
+          <v-icon icon="$device" size="18" start />
+          音箱
+        </v-tab>
+        <v-tab value="netease">
+          <v-icon icon="$music" size="18" start />
+          网易云
+        </v-tab>
+        <v-tab value="live">
+          <v-icon icon="$tv" size="18" start />
+          电视直播
         </v-tab>
         <v-tab value="status">
           <v-icon icon="$info" size="18" start />
-          运维与状态
+          状态与调试
           <v-badge
             v-if="cfg?.requires_restart"
             color="warning"
@@ -105,12 +126,26 @@ load()
 
       <div class="pa-4">
         <v-window v-model="activeTab">
-          <v-window-item value="config">
-            <AdminConfigPane :cfg="cfg" :loading="loading" @saved="onConfigSaved" />
+          <v-window-item value="basic">
+            <AdminConfigPane :cfg="cfg" :loading="loading" section="basic" @saved="onConfigSaved" />
           </v-window-item>
 
-          <v-window-item value="auth">
-            <AdminAuthPane />
+          <v-window-item value="speakers">
+            <div class="d-flex flex-column ga-4">
+              <AdminAuthPane section="xiaomi" />
+              <AdminConfigPane :cfg="cfg" :loading="loading" section="speakers" @saved="onConfigSaved" />
+            </div>
+          </v-window-item>
+
+          <v-window-item value="netease">
+            <div class="d-flex flex-column ga-4">
+              <AdminAuthPane section="netease" />
+              <AdminConfigPane :cfg="cfg" :loading="loading" section="netease" @saved="onConfigSaved" />
+            </div>
+          </v-window-item>
+
+          <v-window-item value="live">
+            <LiveConfigPane :cfg="cfg" :loading="loading" @saved="onConfigSaved" />
           </v-window-item>
 
           <v-window-item value="status">

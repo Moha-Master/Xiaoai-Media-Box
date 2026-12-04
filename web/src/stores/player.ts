@@ -1,6 +1,16 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import * as api from '../api/client'
-import type { Account, LyricPayload, QueueFull, Speaker, StatePayload, Track } from '../api/types'
+import type {
+  Account,
+  LiveGroup,
+  LiveMeta,
+  LiveState,
+  LyricPayload,
+  QueueFull,
+  Speaker,
+  StatePayload,
+  Track,
+} from '../api/types'
 
 const SPEAKER_KEY = 'xiaoai_mb_speaker'
 
@@ -26,6 +36,40 @@ function createPlayerStore() {
   /** 每台音箱最近一帧状态，给侧栏列表用（SSE 推的是 all，不过滤） */
   const perSpeaker = reactive<Record<string, StatePayload>>({})
 
+  // ---- 电视直播（第二内容源）----
+  // 服务端在 state 帧里带 mode='live' + live 块；这里把它派生成一个「合成 Track」，
+  // 让 PlayerBar / NowView 现有的渲染（标题 / 艺人 / 专辑 / 封面）直接复用，
+  // 只是根据直播态禁用进度条拖动与播放类按钮。
+  const liveGroups = ref<LiveGroup[]>([])
+  const liveMeta = ref<LiveMeta | null>(null)
+  const liveLoading = ref(false)
+  const liveError = ref('')
+  const mode = computed(() => (state.value?.mode === 'live' ? 'live' : 'music'))
+  const isLive = computed(() => mode.value === 'live')
+  const live = computed<LiveState | null>(() => (isLive.value ? state.value?.live || null : null))
+  const livePlaying = computed(() => !!live.value?.playing && !unreachable.value)
+  // 媒体信息映射由服务端派生（live.media）：WebUI 与 HA 共用同一份口径，
+  // 展示设置（频道优先/节目优先）存在服务端配置里，不再是浏览器本地偏好。
+  const liveTrack = computed<Track | null>(() => {
+    const l = live.value
+    if (!l) return null
+    const m = l.media
+    if (m?.title) {
+      return { id: 0, name: m.title, artists: m.artist, album: m.album, cover: l.logo, duration_ms: 0 }
+    }
+    // 旧服务端（还没有 live.media）兼容：按频道口径显示
+    return { id: 0, name: l.name, artists: l.group, album: l.sub, cover: l.logo, duration_ms: 0 }
+  })
+  const current = computed<Track | null>(() => (live.value ? liveTrack.value : state.value?.queue.current || queue.value?.current || null))
+
+  // 节目进度（不可拖动，只作倒计时视觉反馈）。没有节目单时返回 null → 播放器隐藏进度行。
+  const liveProgram = computed(() => {
+    const p = live.value?.program?.now
+    if (!p || !p.stop_ms || p.stop_ms <= p.start_ms) return null
+    const pos = Math.min(Math.max(now.value - p.start_ms, 0), p.stop_ms - p.start_ms)
+    return { pos, dur: p.stop_ms - p.start_ms, title: p.title, endMs: p.stop_ms }
+  })
+
   // ---- 进度本地插值 ----
   // 服务端只给「快照位置 + 是否播放」，进度条要每秒动，所以在本地记一个基准点：
   // position_ms 是采样时刻的值，posAt 是采样的墙上时间，二者相加得到当前位置。
@@ -40,20 +84,23 @@ function createPlayerStore() {
   }
   ensureClock()
 
-  const playing = computed(() => !!state.value?.queue.playing)
+  const playing = computed(() => (isLive.value ? livePlaying.value : !!state.value?.queue.playing))
   // 设备不可达时**不再插值**：服务端的 position_ms 已经是冻结值，
   // 本地继续按墙上时间加就会看到进度条涨过曲尾（4:27 显示到 7:12）。
   const unreachable = computed(() => !!state.value?.unreachable)
   const positionMs = computed(() => {
+    if (isLive.value) return liveProgram.value?.pos || 0
     if (unreachable.value) return posBase
     if (!playing.value) return posBase
     return posBase + Math.max(0, now.value - posAt)
   })
-  const durationMs = computed(() => state.value?.queue.duration_ms || queue.value?.current?.duration_ms || 0)
+  const durationMs = computed(() => {
+    if (isLive.value) return liveProgram.value?.dur || 0
+    return state.value?.queue.duration_ms || queue.value?.current?.duration_ms || 0
+  })
   // 队列长度优先取 SSE 帧里的真值：/api/queue 那份是按需拉的快照，
   // 拿它当计数会在续杯/清空后显示陈旧数字。
   const queueTotal = computed(() => state.value?.queue.total ?? queue.value?.total ?? 0)
-  const current = computed<Track | null>(() => state.value?.queue.current || queue.value?.current || null)
   // ---- 试听片段（原曲时间轴）----
   // 进度条底槽代表原曲总长，可播区间 [trialStartMs, playableEndMs] 用色带高亮；
   // 时间轴统一是原曲轴（服务端已换算），只有设备边界做偏移。
@@ -102,7 +149,8 @@ function createPlayerStore() {
     // 续杯 +上百首、别的客户端清空、设备侧自己接歌）在抽屉里永远看不见，
     // 只有刷新页面才更新——这不是缓存策略，是陈旧 bug。
     // 只比 total：换曲不改列表内容，别为此把几百首重拉一遍。
-    if (!booting && queue.value) {
+    // 直播态下队列被清空、抽屉禁用，不补拉（否则每帧都误判形状变化狂发 /api/queue）。
+    if (!booting && queue.value && frame.mode !== 'live') {
       if (queue.value.total !== frame.queue.total) {
         scheduleQueueReload()
       } else if (frame.queue.current) {
@@ -203,6 +251,21 @@ function createPlayerStore() {
     }
   }
 
+  // 拉频道列表 + meta（不触发 state 重取，供 actions 内部复用）
+  async function loadLiveChannels() {
+    liveLoading.value = true
+    liveError.value = ''
+    try {
+      const r = await api.liveChannels(speakerId.value)
+      liveGroups.value = r.groups || []
+      liveMeta.value = r.meta
+    } catch (e) {
+      liveError.value = (e as Error).message
+    } finally {
+      liveLoading.value = false
+    }
+  }
+
   const actions = {
     toggle: () => (playing.value ? act('暂停', () => api.pause(speakerId.value)) : act('继续', () => api.resume(speakerId.value))),
     play: () => act('继续', () => api.resume(speakerId.value)),
@@ -267,6 +330,40 @@ function createPlayerStore() {
     clear: () => act('清空', () => api.clearQueue(speakerId.value)),
     moveTo: (from: number, to: number) => act('排序', () => api.moveTrack(from, to, speakerId.value)),
     setAlarmVolume: (v: number) => act('闹钟音量', () => api.setAlarmVolume(v, speakerId.value), { resync: false }),
+
+    // ---- 电视直播 ----
+    // 直播动作完成后不 resync 音乐队列（服务端已把队列清空），只拉一次 state 让
+    // mode/live 立刻回来；loadLive 会顺带把 state 也刷新。
+    loadLive: async () => {
+      await loadLiveChannels()
+      await loadState()
+    },
+    playLive: async (key: string, line?: number) => {
+      liveError.value = ''
+      const r = await act('直播起播', () => api.livePlay(key, line, speakerId.value), { resync: false })
+      await loadState()
+      return r
+    },
+    stopLive: async () => {
+      await act('停止直播', () => api.liveStop(speakerId.value), { resync: false })
+      await loadState()
+    },
+    switchLiveLine: async (line: number) => {
+      const r = await act('换线', () => api.liveLine(line, live.value?.key, speakerId.value), { resync: false })
+      await loadState()
+      return r
+    },
+    refreshLive: async () => {
+      liveError.value = ''
+      try {
+        const r = await api.liveRefresh()
+        if (r.warning) liveError.value = r.warning
+      } catch (e) {
+        liveError.value = (e as Error).message
+      }
+      await loadLiveChannels()
+      await loadState()
+    },
   }
 
   // ---- SSE ----
@@ -381,6 +478,17 @@ function createPlayerStore() {
     device,
     playError,
     hasQueue,
+    // 电视直播
+    mode,
+    isLive,
+    live,
+    livePlaying,
+    liveTrack,
+    liveProgram,
+    liveGroups,
+    liveMeta,
+    liveLoading,
+    liveError,
     // 方法
     start,
     stop,

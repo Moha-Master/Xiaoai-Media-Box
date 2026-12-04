@@ -120,6 +120,12 @@ type Session struct {
 	muted    bool
 	mutePrev int
 
+	// 电视直播（见 live.go）。liveMu 护住 live：写点在 HTTP handler 与调度器
+	// （liveSync），读点在状态快照/SSE。live != nil = 这台音箱当前归直播管，
+	// 音乐调度（推进/心动/歌词/scrobble/设备对账）整体让位。
+	liveMu sync.Mutex
+	live   *liveRef
+
 	// 闹钟音量：独立于播放音量，走云端 MiNA 的 alarm.* ubus 方法
 	alarm      xiaomi.AlarmVolumeController
 	alarmMu    sync.Mutex
@@ -187,6 +193,9 @@ func newSession(a *App, sp config.SpeakerConfig) (*Session, error) {
 
 // startCurrent 解析当前曲并把 URL 推给设备。解析失败的曲目直接跳过。
 func (s *Session) startCurrent(ctx context.Context) error {
+	// 任何音乐起播都覆盖直播：清掉 live 标记，随后的 Play 会顶掉设备上的直播流。
+	// （用户约定：不做「直播/音乐各存一份状态」，直接覆盖，简单且稳。）
+	s.exitLive("音乐起播")
 	s.clearPendingEdit()
 	if s.windowMode {
 		if wp, ok := s.player.(player.WindowPlayer); ok {
@@ -886,9 +895,10 @@ func (s *Session) runScheduler(ctx context.Context) {
 		case <-tick.C:
 			// 可达性：推送静默超时 → 冻结整个播放器（见 poll.go 的 push 部分）
 			s.checkPushLiveness()
+			live := s.isLive()
 			// 预计播完：设备侧可能已经切歌了，立刻探一次，别等下一个 status_poll。
 			// 「播完」按可播区间算——试听曲在片段终点就该切，不能按 4 分钟的原曲总长爬。
-			if v := s.q.View(0); v.Current != nil && v.Playing && v.DurationMs > 0 &&
+			if v := s.q.View(0); !live && v.Current != nil && v.Playing && v.DurationMs > 0 &&
 				v.PositionMs >= v.Current.PlayableEndMs()-1200 {
 				if s.endProbeID != v.Current.ID || time.Since(s.endProbeAt) > 2*time.Second {
 					s.endProbeID = v.Current.ID
@@ -902,8 +912,25 @@ func (s *Session) runScheduler(ctx context.Context) {
 			if st, fresh := s.deviceFresh(); fresh {
 				if g := s.device.generation(); g != s.lastDevGen {
 					s.lastDevGen = g
-					s.syncWithDevice(ctx, st)
+					if live {
+						// 直播对账：认频道身份/播放态，绝不碰音乐队列（见 live.go）。
+						// 音乐路径在直播下会把陌生 audio_id 判成「外部内容抢占」→ 重推窗口。
+						s.liveSync(st)
+					} else {
+						s.syncWithDevice(ctx, st)
+					}
 				}
+			}
+			if live {
+				// 直播模式整体旁路音乐推进：不自动接歌、不续杯、不累计播放时长
+				// （否则会把直播当歌唱到点切歌，还会把时长写回网易云）、不推歌词。
+				// 落盘照常：接管时队列已清空，这里只会把「空队列」这一事实记下去。
+				// 源探测/自动换线的到期检查也挂在这个 tick 上——它只做闸门判断，
+				// 真正的网络探测在锁外 goroutine 里跑，不会卡住调度器。
+				s.liveProbeTick()
+				s.emitStateIfChanged()
+				s.saveStateIfChanged()
+				continue
 			}
 			// 起播确认：设备一直没认领当前曲 → 补发一次，再不应答就判失败停下。
 			// 必须在 tracker 之前：判失败要先把这段"以为在播"的时间丢掉。

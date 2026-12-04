@@ -8,6 +8,11 @@ import { fmtTime } from '../../utils/format'
 
 // 扫码登录（网易云 / 小米）的定时器与状态机收在 composable 里，
 // 与首次配置向导共用同一份实现。
+// 设置页把这些卡片拆进了「网易云」「音箱」两栏，用 section 控制渲染哪一半。
+const props = defineProps<{
+  section: 'netease' | 'xiaomi'
+}>()
+
 const {
   dialog: ncmQrDialog,
   image: ncmQrImage,
@@ -131,7 +136,7 @@ function copyToClipboard(text: string) {
 }
 
 onMounted(() => {
-  loadXiaomiStatus()
+  if (props.section !== 'netease') loadXiaomiStatus()
 })
 
 </script>
@@ -139,7 +144,7 @@ onMounted(() => {
 <template>
   <div class="d-flex flex-column ga-4">
     <!-- 网易云账号卡片 -->
-    <v-card variant="flat" color="surface" rounded="lg">
+    <v-card v-if="section === 'netease'" variant="flat" color="surface" rounded="lg">
       <v-card-title class="d-flex align-center ga-2">
         <v-icon icon="$music" size="20" color="primary" /> 网易云音乐账号
         <v-spacer />
@@ -186,7 +191,7 @@ onMounted(() => {
     </v-card>
 
     <!-- 小米账号卡片 -->
-    <v-card variant="flat" color="surface" rounded="lg">
+    <v-card v-if="section === 'xiaomi'" variant="flat" color="surface" rounded="lg">
       <v-card-title class="d-flex align-center ga-2">
         <v-icon icon="$phone" size="20" color="primary" /> 小米账号（云端 MiNA 通道）
         <v-spacer />

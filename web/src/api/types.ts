@@ -110,11 +110,106 @@ export interface StatePayload {
   unreachable?: boolean
   /** 起播失败：下发后设备一直没认领这首歌（不推进队列、不写播放记录） */
   play_error?: PlayError
+  /** 播放来源：music（默认）或 live。缺省按 music 处理（旧帧兼容） */
+  mode?: 'music' | 'live'
+  /** mode=live 时的在播频道信息 */
+  live?: LiveState
 }
 
 export interface LyricLine {
   t_ms: number
   text: string
+}
+
+/** 电视直播：单条节目（now/next 与全天列表都用它，时间取服务器本地墙钟毫秒） */
+export interface LiveProgram {
+  title: string
+  start_ms: number
+  stop_ms: number
+}
+
+export interface LiveProgramBlock {
+  now?: LiveProgram
+  next?: LiveProgram
+}
+
+/** /api/live/channels 里的频道项 */
+export interface LiveChannel {
+  key: string
+  name: string
+  group: string
+  sub: string
+  logo: string
+  lines: number
+  program?: LiveProgramBlock
+}
+
+export interface LiveGroup {
+  name: string
+  channels: LiveChannel[]
+}
+
+/** 订阅快照概览 */
+export interface LiveMeta {
+  channels: number
+  groups: number
+  epg_ok: boolean
+  at: number
+  err?: string
+  loaded: boolean
+}
+
+/** 直播源健康机状态（服务端 probeState） */
+export type LiveProbeState = 'probing' | 'healthy' | 'suspect' | 'switching' | 'halted'
+
+/** 直播故障原因（fault=true 时有意义） */
+export type LiveFaultReason = 'source_dead' | 'zombie' | 'unreachable' | 'all_lines_failed' | 'halted' | ''
+
+/** state 帧与 /api/live/play 回执里的在播频道 */
+export interface LiveState {
+  key: string
+  name: string
+  group: string
+  sub: string
+  logo: string
+  line: number
+  lines: number
+  started_at: number
+  playing: boolean
+  /** 线路故障标记：换线过 / 全部失败 / 已暂停 / 用户已停止 时为真 */
+  fault: boolean
+  fault_reason: LiveFaultReason
+  /** 自动换线累计次数（本次在播周期） */
+  line_switches: number
+  /** 最近一次自动换线的 unix 秒；0 = 从未 */
+  last_switch_at: number
+  probe_state: LiveProbeState
+  /** 最近一次源探测完成的 unix 秒；0 = 从未 */
+  probe_checked_at: number
+  /** 本轮故障里已试过且失败的线路下标 */
+  lines_tried: number[]
+  /** 展示口径（服务端配置）：频道优先 / 节目优先 */
+  display?: 'channel' | 'program'
+  /** 服务端派生的播放器元数据（三行都按 display 口径算好，WebUI/HA 共用） */
+  media?: { title: string; artist: string; album: string }
+  /** 当前频道在其分组里的下标与分组总频道数（换台按钮据此启停） */
+  group_index?: number
+  group_total?: number
+  program?: LiveProgramBlock
+}
+
+export interface LiveChannelsResp {
+  ok: boolean
+  groups: LiveGroup[]
+  meta: LiveMeta
+  playing?: LiveState
+}
+
+export interface LiveEpgResp {
+  ok: boolean
+  key: string
+  day: string
+  programs: LiveProgram[]
 }
 
 export interface LyricSnapshot {
@@ -218,6 +313,8 @@ export interface Speaker {
   current?: string
   queue_index?: number
   queue_total?: number
+  /** 直播态摘要（nil = 这台在放音乐/空闲）；侧栏副标题优先显示它 */
+  live?: LiveState
 }
 
 export interface Account {
@@ -276,6 +373,24 @@ export interface AppConfig {
   scrobble_min_seconds: number
   xiaomi?: XiaomiConfig
   speakers: SpeakerConfig[]
+  live?: LiveConfig
+}
+
+/** 电视直播配置块（对应 Go config.LiveConfig） */
+export interface LiveConfig {
+  subscriptions?: LiveSubscription[]
+  refresh_minutes?: number
+  /** 断流自动换线总开关（缺省 = 开，服务端老配置兼容语义） */
+  auto_line_switch?: boolean
+  /** 源探测间隔（秒），0/缺省 = 20，上限 600 */
+  probe_seconds?: number
+  /** 播放器信息展示口径：channel=频道优先（缺省），program=节目优先；服务端持久设置 */
+  display?: 'channel' | 'program'
+}
+
+export interface LiveSubscription {
+  name: string
+  url: string
 }
 
 export interface XiaomiDevice {

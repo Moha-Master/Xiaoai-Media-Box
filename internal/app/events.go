@@ -94,10 +94,33 @@ func (s *Session) stateSig() string {
 	// 在线/离线也要能推出去（HA 的 available 依赖它）。
 	// v.Unreachable 已经通过 v.Playing 的冻结间接变了，但这里显式带上：
 	// 判离线的那一刻必须保证签名变，否则 HA 收不到 available=false 那一帧。
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d",
+	// 直播状态也要进签名：换频道/换线路/播放态翻转都必须推帧（见 live.go）。
+	// 直播故障标记（fault / fault_reason）与自动换线计数（line_switches）必须在内——
+	// 自动换线靠它们把「线路故障，已切换」推给前端；fault_reason 单独进签名是因为
+	// source_dead → halted（用户停播）时 fault 与计数都不变，只变原因，少了它会推不出去。
+	// probe_checked_at 这类时间戳**不许**进签名（每次探测都变，会变成秒级刷帧）。
+	liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveNowTitle := "", 0, false, false, "", 0, ""
+	liveDisplay := s.app.liveDisplayMode()
+	if lv, ok := s.livePayload(); ok {
+		liveKey, _ = lv["key"].(string)
+		if n, isInt := lv["line"].(int); isInt {
+			liveLine = n
+		}
+		livePlaying, _ = lv["playing"].(bool)
+		liveFault, _ = lv["fault"].(bool)
+		liveFaultReason, _ = lv["fault_reason"].(string)
+		liveSwitches, _ = lv["line_switches"].(int)
+		if prog, isMap := lv["program"].(map[string]any); isMap {
+			if now, isMap := prog["now"].(map[string]any); isMap {
+				liveNowTitle, _ = now["title"].(string)
+			}
+		}
+	}
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
-		playErrSong, playErr)
+		playErrSong, playErr,
+		liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveNowTitle, liveDisplay)
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。
@@ -121,6 +144,15 @@ func (s *Session) statePayload(ctx context.Context, freshProbe bool) map[string]
 		s.triggerProbeWait(ctx)
 	}
 	out := map[string]any{"ok": true, "speaker": s.speaker.ID, "queue": s.view(5), "poll": s.pollDebug()}
+	// 播放来源：music（默认）或 live。前端据此切换底部播放器形态。
+	// HA 集成不读这个字段，直播期间它会看到一份空队列（暂停态）——这正是
+	// 「一台音箱同一时刻只归一个来源」的预期表现。
+	if lv, ok := s.livePayload(); ok {
+		out["mode"] = "live"
+		out["live"] = lv
+	} else {
+		out["mode"] = "music"
+	}
 	// 顶层 unreachable：设备不可达（推送静默超时）时为 true。
 	// 单独放顶层是因为 device 块在数据过期后会整块消失，HA 需要一个
 	// 不依赖 device 块存在的、稳定的“这台音箱现在问不到”的信号。

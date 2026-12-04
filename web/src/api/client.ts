@@ -2,6 +2,9 @@ import type {
   Account,
   AppConfig,
   AuthStatus,
+  LiveChannelsResp,
+  LiveEpgResp,
+  LiveState,
   NewAlbum,
   Playlist,
   LyricPayload,
@@ -211,6 +214,43 @@ export const moveTrack = (from: number, to: number, speaker?: string) =>
     { from, to },
   )
 
+// ---------- 电视直播（/api/live/*）----------
+
+export interface LivePlayReply {
+  ok: boolean
+  live?: LiveState
+  warning?: string
+}
+
+export interface LiveStopReply {
+  ok: boolean
+  stopped?: boolean
+  live_stopped?: boolean
+}
+
+export interface LiveRefreshReply {
+  ok: boolean
+  meta: LiveChannelsResp['meta']
+  warning?: string
+}
+
+/** 分组 + 频道列表（含线路数、now/next 节目）与当前在播频道 */
+export const liveChannels = (speaker?: string) =>
+  request<LiveChannelsResp>(withSpeaker('/api/live/channels', speaker))
+export const livePlay = (key: string, line?: number, speaker?: string) =>
+  post<LivePlayReply>(withSpeaker('/api/live/play', speaker), { key, line }, true)
+export const liveStop = (speaker?: string) => post<LiveStopReply>(withSpeaker('/api/live/stop', speaker))
+/** 同频道换线路（line 从 0 起） */
+export const liveLine = (line: number, key?: string, speaker?: string) =>
+  post<LivePlayReply>(withSpeaker('/api/live/line', speaker), { line, key }, true)
+/** 手动重拉订阅 + 节目单 */
+export const liveRefresh = () => post<LiveRefreshReply>('/api/live/refresh', undefined, true)
+/** 全天节目单：day = YYYY-MM-DD（缺省今天） */
+export const liveEpg = (key: string, day?: string) => {
+  const qs = day ? `?key=${encodeURIComponent(key)}&day=${encodeURIComponent(day)}` : `?key=${encodeURIComponent(key)}`
+  return request<LiveEpgResp>(`/api/live/epg${qs}`)
+}
+
 // ---------- 管理面（/api/admin/*）----------
 
 export interface AdminBackup {
@@ -247,6 +287,8 @@ export interface AdminPutReply {
   unchanged?: boolean
   speakers_changed?: { added: string[]; removed: string[]; modified: string[] }
   requires_restart: boolean
+  /** 只改了电视直播订阅时为 true：热生效，不用重启 */
+  live_reloaded?: boolean
   /** 非空表示这些 ssh 音箱缺凭据：现在重启会直接失败（不再降级 noop） */
   missing_ssh_credentials?: string[]
   backup?: string

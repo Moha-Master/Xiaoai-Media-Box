@@ -4,18 +4,21 @@ import { ref } from 'vue'
  * 页面（音乐 / 搜索 / 曲目列表 / 正在播放 / 设置 / 设备调试 / 首次配置向导）不值得引入
  * vue-router：用 hash 切换既省一个依赖，也让 Go 那边不需要为深链接做 history 回退。
  */
-const KNOWN = ['music', 'search', 'collection', 'now', 'settings', 'device', 'setup'] as const
+const KNOWN = ['music', 'search', 'collection', 'now', 'live', 'settings', 'device', 'setup'] as const
 export type RouteName = (typeof KNOWN)[number]
 
 // 旧路由别名：#/player、#/admin 继续可用（书签 / 旧入口）
 const ALIAS: Record<string, RouteName> = { player: 'music', admin: 'settings' }
 
-// 路由名 → hash 路径。now 是 music 下的沉浸播放子页，hash 用 music/now。
+// 路由名 → hash 路径。now 是沉浸播放子页（music/now），音乐与直播共用这一个入口，
+// 由 App.vue 按 player.isLive 决定渲染音乐播放页还是直播全屏页。
+// live 是电视直播首页（分组卡片 → 频道列表）。
 const PATHS: Record<RouteName, string> = {
   music: 'music',
   search: 'search',
   collection: 'collection',
   now: 'music/now',
+  live: 'live',
   settings: 'settings',
   device: 'device',
   setup: 'setup',
