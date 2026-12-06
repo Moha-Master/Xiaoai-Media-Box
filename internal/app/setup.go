@@ -143,10 +143,10 @@ func (a *App) hSetupFinish(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	// SSH 音箱缺凭据不能保存：新行为是启动直接报错（不再降级 noop），
+	// SSH / 定制音箱缺凭据不能保存：新行为是启动直接报错（不再降级 noop），
 	// 别让"看起来配好了"的配置落盘后把服务起不来。
 	for _, sp := range cfg.Speakers {
-		if sp.Control == "ssh" {
+		if sp.Control == "ssh" || sp.Control == "custom" {
 			a.credMu.Lock()
 			_, ok := a.sshCreds[sp.ID]
 			a.credMu.Unlock()

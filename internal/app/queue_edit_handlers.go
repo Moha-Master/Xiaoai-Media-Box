@@ -52,6 +52,9 @@ func (a *App) hQueueRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	// 与 Intent Queue / 曲尾换窗 / pause/seek 串行：编辑和推窗不能交错。
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	if req.All {
 		if err := s.player.Stop(r.Context()); err != nil {
 			writeErr(w, 502, err)
@@ -59,13 +62,14 @@ func (a *App) hQueueRemove(w http.ResponseWriter, r *http.Request) {
 		}
 		s.q.Reset()
 		s.clearPendingEdit()
+		s.clearWindowDirty()
 		s.clearStartWait() // 队列都没了，"起播失败"这条结论也就作废
 		s.probeSoon("清空队列")
 		a.queueEditResponse(w, s, nil, map[string]any{"removed": 0, "cleared": true})
 		return
 	}
 
-	before, _, _ := s.q.Current()
+	before, curIdx, _ := s.q.Current()
 	curBefore := before.ID
 	posBefore := s.q.PositionMs()
 	wasPlaying := s.q.View(0).Playing
@@ -74,11 +78,13 @@ func (a *App) hQueueRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("队列为空或下标越界（index=%d）", req.Index))
 		return
 	}
+	// 删除已播部分不影响设备未来播放；删除当前曲由 applyQueueEdit 走立即重推。
+	affectsWindow := curIdx >= 0 && req.Index > curIdx
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	var warning error
-	if err := s.applyQueueEdit(ctx, curBefore, posBefore, wasPlaying); err != nil {
+	if err := s.applyQueueEdit(ctx, curBefore, posBefore, wasPlaying, affectsWindow); err != nil {
 		warning = fmt.Errorf("队列已删除，但设备侧同步失败：%w", err)
 		log.Printf("[%s] %v", s.speaker.Name, warning)
 	}
@@ -102,7 +108,11 @@ func (a *App) hQueueMove(w http.ResponseWriter, r *http.Request) {
 	s, err := a.pickSession(r, req.Speaker)
 	if err != nil {
 		writeErr(w, 400, err)
+		return
 	}
+	// 同 hQueueRemove：编辑与推窗串行。
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
 	if req.From == req.To {
 		a.queueEditResponse(w, s, nil, map[string]any{"moved": false})
 		return
@@ -112,7 +122,7 @@ func (a *App) hQueueMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	before, _, _ := s.q.Current()
+	before, curIdx, _ := s.q.Current()
 	curBefore := before.ID
 	posBefore := s.q.PositionMs()
 	wasPlaying := s.q.View(0).Playing
@@ -120,11 +130,14 @@ func (a *App) hQueueMove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("移动失败（from=%d to=%d）", req.From, req.To))
 		return
 	}
+	// 只动已播部分（from/to 都在当前曲之前）对设备没有影响；
+	// 动到当前曲或它之后的顺序都要在曲尾/换歌时重建窗口。
+	affectsWindow := curIdx >= 0 && (req.From == curIdx || req.From > curIdx || req.To > curIdx)
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	var warning error
-	if err := s.applyQueueEdit(ctx, curBefore, posBefore, wasPlaying); err != nil {
+	if err := s.applyQueueEdit(ctx, curBefore, posBefore, wasPlaying, affectsWindow); err != nil {
 		warning = fmt.Errorf("队列已重排，但设备侧同步失败：%w", err)
 		log.Printf("[%s] %v", s.speaker.Name, warning)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,6 +104,13 @@ type Session struct {
 	qEditMu  sync.Mutex
 	pendEdit bool
 	pendPos  int
+
+	// 惰性窗口：编辑只改权威队列，不立刻推设备。
+	//   - 推送模式：当前曲临近播完时换窗（新窗从下一首开始，当前曲不会被重播）；
+	//   - 轮询模式：等设备自己换歌后再重推（回读太慢，不冒险截当前曲尾巴）。
+	// 换窗基准一律取“此刻的当前曲”，见 applyDirtyWindow。
+	winMu    sync.Mutex
+	winDirty bool
 
 	// 播放日志（写回网易云最近播放/听歌排行），见 scrobble.go
 	tracker playTracker
@@ -254,6 +262,14 @@ func (s *Session) next(ctx context.Context) error {
 	defer s.transportMu.Unlock()
 	s.clearPendingEdit()
 	if s.windowMode {
+		if s.windowDirtyState() {
+			// 设备窗口是编辑前的旧列表：不能走设备 next（会掉进旧窗口的下一首），
+			// 按权威队列推进后重推新窗。
+			if _, _, ok := s.q.Move(1, false); !ok {
+				return s.stopAtEnd()
+			}
+			return s.startCurrent(ctx)
+		}
 		if s.q.Shuffle() || s.q.Loop() != queue.LoopList {
 			// 随机 / 单曲 / 不循环：设备窗口里的“下一首”不一定就是队列的下一首，
 			// 本地移动后重推整窗最可靠。
@@ -282,6 +298,11 @@ func (s *Session) prev(ctx context.Context) error {
 	defer s.transportMu.Unlock()
 	s.clearPendingEdit()
 	if s.windowMode {
+		if s.windowDirtyState() {
+			// 同 next：窗口是旧的，先按权威队列移动再重推。
+			s.q.Move(-1, false)
+			return s.startCurrent(ctx)
+		}
 		if s.q.Shuffle() || s.q.Loop() != queue.LoopList {
 			s.q.Move(-1, false)
 			return s.startCurrent(ctx)
@@ -356,33 +377,16 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 			order = append(order, n)
 		}
 	}
-	win := make([]player.WindowTrack, 0, len(order))
-	// 推窗前对窗口 ids 做一次批量 resolve：把试听区间修正回队列（SetPlayable），
-	// 顺带预热直链——设备首次取流不再卡在现取现跳上。
-	winIDs := make([]int64, 0, len(order))
+	orderTracks := make([]netease.Track, 0, len(order))
 	for _, n := range order {
-		winIDs = append(winIDs, tracks[n].ID)
+		orderTracks = append(orderTracks, tracks[n])
 	}
-	infos := s.app.resolveMany(winIDs)
-	for _, n := range order {
-		t := tracks[n]
-		dur := t.Duration
-		if info, ok := infos[t.ID]; ok {
-			s.q.SetPlayable(t.ID, info.StartMs, info.EndMs)
-			// 设备拿到的是截断后的片段文件，duration_in_ms 必须传**片段真实长度**
-			// （time 字段）；响应没给 time 时回退用区间长度。
-			switch {
-			case info.ClipMs > 0:
-				dur = info.ClipMs
-			case t.IsTrial():
-				dur = t.ClipMs()
-			}
-		}
-		win = append(win, player.WindowTrack{SongID: t.ID, Duration: dur, URL: s.app.deviceURL(t.ID)})
-	}
+	win := s.makeWindowTracks(orderTracks)
 	if err := wp.PlayWindow(ctx, win, 0); err != nil {
 		return err
 	}
+	// 设备已经拿到权威队列的这一窗，脏标记作废（失败时保留，等下一个时机重试）。
+	s.clearWindowDirty()
 	// payload 建立的列表默认播完即停，每次推窗后都要重设"循环这一窗"，
 	// 否则 queue.LoopNone 的"绕回队首"探测、queue.LoopList 的持续播放都不再成立。
 	if ls, ok := s.player.(player.LoopSetter); ok {
@@ -408,6 +412,38 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 		map[bool]string{true: "（随机）", false: ""}[s.q.Shuffle()])
 	s.probeSoon("整窗下发")
 	return nil
+}
+
+func (s *Session) isCustom() bool {
+	return strings.EqualFold(s.speaker.Control, "custom")
+}
+
+// makeWindowTracks 把一组 netease.Track 转成下发给设备窗口的 WindowTrack。
+// 解析并填入真实的 ClipMs 试听时长，确保设备拿到的时长与实际文件一致。
+func (s *Session) makeWindowTracks(tracks []netease.Track) []player.WindowTrack {
+	if len(tracks) == 0 {
+		return nil
+	}
+	winIDs := make([]int64, 0, len(tracks))
+	for _, t := range tracks {
+		winIDs = append(winIDs, t.ID)
+	}
+	infos := s.app.resolveMany(winIDs)
+	win := make([]player.WindowTrack, 0, len(tracks))
+	for _, t := range tracks {
+		dur := t.Duration
+		if info, ok := infos[t.ID]; ok {
+			s.q.SetPlayable(t.ID, info.StartMs, info.EndMs)
+			switch {
+			case info.ClipMs > 0:
+				dur = info.ClipMs
+			case t.IsTrial():
+				dur = t.ClipMs()
+			}
+		}
+		win = append(win, player.WindowTrack{SongID: t.ID, Duration: dur, URL: s.app.deviceURL(t.ID)})
+	}
+	return win
 }
 
 // ---------- 视图 / 进度 / 音量 / 入队 ----------
@@ -454,7 +490,7 @@ func (s *Session) freezeView(v *queue.QueueView) {
 // Seek 拖动进度条。入参是**原曲轴**（歌词/前端显示同轴）。
 // 设备侧是 player_set_positon（毫秒，实机验证有效），下发前换算成片段轴。
 func (s *Session) Seek(ctx context.Context, positionMs int) error {
-	s.clearPendingEdit()
+	pend, _ := s.pendingEdit()
 	t, _, ok := s.q.Current()
 	if !ok {
 		return fmt.Errorf("队列为空")
@@ -469,6 +505,13 @@ func (s *Session) Seek(ctx context.Context, positionMs int) error {
 	}
 	if end > 1000 && positionMs > end-1000 {
 		positionMs = end - 1000
+	}
+	if pend {
+		// 暂停时改过队列、又拖了进度：窗口仍是旧的，恢复时仍要重推，
+		// 但位置要用这次拖到的目标（不能因为一次 seek 就把待同步标记丢掉）。
+		s.setPendingEdit(positionMs)
+	} else {
+		s.clearPendingEdit()
 	}
 	if !s.seekVerified(ctx, positionMs, 2) {
 		return fmt.Errorf("设备没有接受跳转（目标 %dms）", positionMs)
@@ -783,32 +826,43 @@ func (s *Session) Enqueue(ctx context.Context, tracks []netease.Track, next bool
 		return nil
 	}
 	v := s.q.View(0)
-	pos := v.PositionMs
 	playing := v.Playing && v.Current != nil
 	if next {
 		s.q.InsertAfterCurrent(tracks)
 	} else {
 		s.q.Append(tracks)
 	}
-	if !playing || !s.windowMode {
+	if !s.windowMode {
 		return nil
 	}
-	wp, ok := s.player.(player.WindowPlayer)
-	if !ok {
+	if !playing {
+		// 暂停/停止：此刻不碰设备，等 resume 时重推 + 回进度。
+		if v.Current != nil {
+			s.setPendingEdit(v.PositionMs)
+		}
 		return nil
 	}
-	if err := s.pushWindow(ctx, wp); err != nil {
-		return err
-	}
-	// pushWindow 里的 SetPlayable 可能把当前曲的位置从片段轴重锚定到原曲轴，
-	// 这里必须重新取一次（旧值是换算前的，直接用会把进度拖错）。
-	pos = s.q.View(0).PositionMs
-	if pos > 1500 {
-		// 重推窗口会让当前曲从头播，把位置补回去
-		if !s.seekVerified(ctx, pos, 4) {
-			log.Printf("[%s] 入队后回跳到 %dms 未成功", s.speaker.Name, pos)
+	// 定制播放器（custom）：直接增量推入设备窗口，当前播放曲目毫秒无感、不被打断。
+	if s.isCustom() {
+		if wa, ok := s.player.(player.WindowAppender); ok {
+			win := s.makeWindowTracks(tracks)
+			var err error
+			if next {
+				err = wa.InsertFrontWindow(ctx, win)
+			} else {
+				err = wa.AppendWindow(ctx, win)
+			}
+			if err == nil {
+				log.Printf("[%s] ⚡ 定制播放器即时%s %d 首（当前播放不打断）",
+					s.speaker.Name, map[bool]string{true: "插播到下一首", false: "追加"}[next], len(tracks))
+				return nil
+			}
+			log.Printf("[%s] 定制播放器即时加歌失败，回退标脏：%v", s.speaker.Name, err)
 		}
 	}
+	// 原厂音箱（ssh / cloud）或失败兜底：只标脏。整窗模式下设备自己按旧窗继续播，曲尾（推送模式）
+	// 或设备换歌（轮询模式）时再一次性重推——直接推窗会让当前曲从头再来。
+	s.markWindowDirty()
 	return nil
 }
 
@@ -988,6 +1042,8 @@ func (s *Session) runScheduler(ctx context.Context) {
 			// 离线期间不做任何"猜"：不推进、不续杯、不推歌词帧。
 			// 恢复上报后下一帧真值会把位置重新锚定，队列指针也没被乱挪过。
 			if !s.unreachable.Load() {
+				// 队列编辑攒下的脏窗口：推送模式在曲尾前换窗（轮询模式等换歌）
+				s.windowEditTick(ctx)
 				// 本地估算始终在推进：没有设备回读时也能按时接歌
 				s.advanceByTimer(ctx)
 				// 无限心动：补货 + 在窗口末尾无缝重推
@@ -1031,6 +1087,13 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 			return
 		}
 		if v.Playing && st.Status == 0 && v.PositionMs > 3000 {
+			// 队列编辑过的脏窗口：设备停下可能正是因为旧窗口播到尽头，
+			// 直接重推会重播读到的当前曲，改为按新队列从下一首开始。
+			if s.windowDirtyState() && s.windowMode {
+				if err := s.applyDirtyWindow(ctx, curID); err == nil {
+					return
+				}
+			}
 			if s.windowMode {
 				s.repush(ctx, "设备已停止")
 			} else {
@@ -1077,6 +1140,21 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		return
 	}
 	if t, idx, ok := s.q.FindByID(devTrack); ok {
+		if s.windowDirtyState() && s.windowMode {
+			if s.deviceOnQueueNext(curID, devTrack) {
+				// 设备走到的就是权威队列里的“下一首”：这一窗当前的顺序没坏
+				// （多半只是把更后面的歌挪了位置），不值得打断它。
+				// 脏标记留着，等下一次换歌再重建。
+			} else {
+				// 编辑后还没重建窗口：设备自己走进了旧窗口的下一首。
+				// 不能把它认领成当前曲（会把新插入的“下一首”跳过），
+				// 以队列为准，从当前曲的下一首重推。
+				if err := s.applyDirtyWindow(ctx, curID); err != nil {
+					log.Printf("[%s] 设备换歌后按新队列重推失败：%v", s.speaker.Name, err)
+				}
+				return
+			}
+		}
 		// 不循环时窗口到队尾就截断了，但设备的 LoopSequence 仍会绕回窗口开头。
 		// 认出来这个“绕回”，就当作整张队列播完，停下。
 		winFrom, _, _ := s.windowBounds()

@@ -202,7 +202,7 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 // hasSSHSpeaker 判断配置里有没有走 SSH 通道的音箱（决定凭据文件读失败是否致命）。
 func hasSSHSpeaker(sps []config.SpeakerConfig) bool {
 	for _, sp := range sps {
-		if strings.EqualFold(sp.Control, "ssh") {
+		if strings.EqualFold(sp.Control, "ssh") || strings.EqualFold(sp.Control, "custom") {
 			return true
 		}
 	}
@@ -1186,6 +1186,11 @@ func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.q.MarkPaused()
+	// 队列编辑攒下的脏窗口：现在不说，恢复时必须重推一次（并跳回原进度），
+	// 否则 resume 会接着放设备手里那窗旧列表。
+	if s.windowDirtyState() {
+		s.setPendingEdit(s.q.PositionMs())
+	}
 	s.clearStartWait() // 用户主动暂停：不再期待设备起播，旧的失败判定作废
 	s.probeSoon("暂停")
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -1256,6 +1261,7 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 	}
 	s.q.Reset()
 	s.clearPendingEdit()
+	s.clearWindowDirty()
 	s.clearStartWait()
 	s.probeSoon("停止")
 	writeJSON(w, 200, map[string]any{"ok": true})

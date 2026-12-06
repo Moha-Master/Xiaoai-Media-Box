@@ -1,0 +1,1232 @@
+/* mediaplayer-shell 片 1：ubus 骨架 + 只读状态 + 参数解析。
+ *
+ * 目标：
+ *   - 注册与原厂同名的 39 个方法（对象名可用 -DMP_OBJECT_NAME 改，默认 mediaplayer_shell，
+ *     避免与正在运行的原厂 mediaplayer 冲突）；
+ *   - 只读方法按契约 §7 输出；
+ *   - 写方法解析参数、更新内存状态、回 code（片 2 才接引擎）。
+ *
+ * 本片不碰 ALSA、不真正播放，也不写 /data（除了只读）。
+ */
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+#include <libubox/blobmsg.h>
+#include <libubox/uloop.h>
+#include <libubus.h>
+
+#include "engine.h"
+#include "queue.h"
+#include "volume.h"
+#include "report.h"
+#include "cJSON.h"
+
+#ifndef MP_OBJECT_NAME
+#define MP_OBJECT_NAME "mediaplayer_shell"
+#endif
+
+#define VOLUME_CFG "/data/player/volume.cfg"
+#define NIGHT_VOLUME_CFG "/data/player/nightvolume.cfg"
+#define ALARM_VOLUME_CFG "/data/player/alarmvolume.cfg"
+#define DLNA_SWITCH_CFG "/data/etc/dlnaswitch.cfg"
+
+/* ---------------- 内部状态 ---------------- */
+static struct mp_state {
+    int status;          /* 0 停止 / 1 播放 / 2 暂停 / 3 过渡 */
+    int volume;          /* ubus 百分比 */
+    int origin_volume;
+    int loop_type;       /* 0 SINGLE / 1 LIST / 2 SEQUENCE / 3 RANDOM */
+    int media_type;
+    int position_ms;
+    int duration_ms;
+    char audio_id[128];
+    int alarm_volume;
+    int led_status;
+    int dlna_status;
+    int player_mode;
+    int timed_shutoff;
+    int is_alarm;
+    int mdplay_type;
+    int mdplay_status;
+} st = {
+    .volume = 24,
+    .origin_volume = 24,
+    .loop_type = 2,
+};
+
+/* ---------------- 小工具 ---------------- */
+static int read_cfg_int(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char line[160];
+    int v = -1;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = strchr(line, '=');
+        if (!p) continue;
+        char *q = p + 1;
+        while (*q == ' ' || *q == '"') q++;
+        v = atoi(q);
+        break;
+    }
+    fclose(f);
+    return v;
+}
+
+/* write_cfg_int 写原厂同款 `volume = "N"`（cfg_get_string_int 的格式）。 */
+static int write_cfg_int(const char *path, int v) {
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fprintf(f, "volume = \"%d\"\n", v);
+    fclose(f);
+    return 0;
+}
+
+/* night_volume_active：原厂在落盘/恢复时要问 nightmode 当前是不是夜间音量档
+ * （`ubus call nightmode current` 的 volume 字段是 "night"/"normal"）。
+ * 用 popen 而不是 libubus invoke：本轮音量操作频率极低，命令简单可靠；
+ * 从 uloop 回调里再 ubus_invoke 同一个 ctx 有递归跑 uloop 的风险。 */
+static int night_volume_active(void) {
+    FILE *p = popen("ubus -t 1 call nightmode current 2>/dev/null", "r");
+    if (!p) return 0;
+    char raw[512] = "";
+    size_t n = fread(raw, 1, sizeof(raw) - 1, p);
+    pclose(p);
+    raw[n] = 0;
+    /* 去掉空白，兼容 pretty / 紧凑两种 JSON 输出 */
+    char compact[512];
+    size_t j = 0;
+    for (size_t i = 0; raw[i] && j < sizeof(compact) - 1; i++)
+        if (raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r')
+            compact[j++] = raw[i];
+    compact[j] = 0;
+    return strstr(compact, "\"volume\":\"night\"") != NULL;
+}
+
+static struct queue g_q;
+
+static void start_current(void);
+
+/* 音量落盘：原厂 set_persist_volume_times(2) = 最后一次改音量后 2 秒写
+ * /data/player/volume.cfg（夜间写 nightvolume.cfg），存的是 ALSA 原始值。
+ * 系统（ledserver）启动后会调 player_retore_last_volume 按日夜方向恢复。 */
+static struct uloop_timeout g_vol_persist;
+
+static void persist_volume_cb(struct uloop_timeout *t) {
+    (void)t;
+    int night = night_volume_active();
+    int raw = volume_get_alsa();
+    if (raw < 0) raw = volume_percent_to_alsa(volume_get_percent(), night);
+    write_cfg_int(night ? NIGHT_VOLUME_CFG : VOLUME_CFG, raw);
+}
+
+static void schedule_persist_volume(void) {
+    uloop_timeout_set(&g_vol_persist, 2000);
+}
+
+/* 直连模式（player_play_url 起播、不属于队列）：直播 m3u8 走这条路。
+ * 直播暂停 = 停拉流，恢复 = 重发同一 URL 追直播边缘（与 NAS 侧
+ * PauseLive/ResumeLive 语义对齐）。 */
+static int g_direct;
+static char g_cur_url[QT_URL_MAX];
+static int g_live_paused;
+
+static int url_is_live(const char *u) { return u && strstr(u, ".m3u8"); }
+
+/* 自然播完检测：Playing(3) → Stopped/Ended/Error 的边沿。
+ * 所有由我们自己发起的引擎动作都必须 reset_edge()，否则手动 stop
+ * 会被当成「自然播完」而误触发自动下一首。 */
+static int g_prev_raw = -1;
+static void reset_edge(void) { g_prev_raw = -1; }
+
+/* 自动接歌/TTS 恢复的换曲瞬间，引擎 raw 会短暂停在 Ended/Stopped(5/6)，
+ * 直接回报 status=0 会让服务端误判「用户停止」。在这个窗口内改报 3（过渡态），
+  * 与原厂行为一致：原厂切歌回读看不到 0。 */
+static long g_gap_until; /* CLOCK_MONOTONIC 毫秒 */
+static void gap_hold(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    g_gap_until = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L + 3000;
+}
+static int effective_status(int s) {
+    if (s != 0 || g_gap_until == 0) return s;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (ts.tv_sec * 1000L + ts.tv_nsec / 1000000L >= g_gap_until) {
+        g_gap_until = 0; /* 窗口过期：真的停了 */
+        return 0;
+    }
+    return 3;
+}
+
+static struct blob_buf g_buf;
+
+static void reply_reset(void) {
+    memset(&g_buf, 0, sizeof(g_buf));
+    blob_buf_init(&g_buf, 0);
+}
+
+static void reply_finish(struct ubus_context *ctx, struct ubus_request_data *req) {
+    ubus_send_reply(ctx, req, g_buf.head);
+    blob_buf_free(&g_buf);
+}
+
+static void reply_code(struct ubus_context *ctx, struct ubus_request_data *req, int code) {
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "code", (uint32_t)code);
+    reply_finish(ctx, req);
+}
+
+static void reply_code_info(struct ubus_context *ctx, struct ubus_request_data *req,
+                            int code, const char *info) {
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "code", (uint32_t)code);
+    if (info) blobmsg_add_string(&g_buf, "info", info);
+    reply_finish(ctx, req);
+}
+
+static int arg_str(struct blob_attr **tb, int idx, const char *name) {
+    (void)name;
+    return tb[idx] ? 1 : 0;
+}
+
+/* ---------------- policies ---------------- */
+enum { W_ACTION, W_SOURCE, __W_MAX };
+static const struct blobmsg_policy pol_wakeup[] = {
+    [W_ACTION] = {.name = "action", .type = BLOBMSG_TYPE_STRING},
+    [W_SOURCE] = {.name = "source", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { O_MEDIA, O_ACTION, O_MESSAGE, O_GROUP, O_DIALOG, O_INSTR, __O_MAX };
+static const struct blobmsg_policy pol_operation[] = {
+    [O_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+    [O_ACTION] = {.name = "action", .type = BLOBMSG_TYPE_STRING},
+    [O_MESSAGE] = {.name = "message", .type = BLOBMSG_TYPE_STRING},
+    [O_GROUP] = {.name = "group", .type = BLOBMSG_TYPE_STRING},
+    [O_DIALOG] = {.name = "dialog_id", .type = BLOBMSG_TYPE_STRING},
+    [O_INSTR] = {.name = "instruction_id", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { U_URL, U_TYPE, U_GROUP, U_MEDIA, U_SRC, U_DIALOG, U_ID, U_INSTR, U_DUR, U_AUTH, __U_MAX };
+static const struct blobmsg_policy pol_play_url[] = {
+    [U_URL] = {.name = "url", .type = BLOBMSG_TYPE_STRING},
+    [U_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_INT32},
+    [U_GROUP] = {.name = "group", .type = BLOBMSG_TYPE_STRING},
+    [U_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+    [U_SRC] = {.name = "src", .type = BLOBMSG_TYPE_STRING},
+    [U_DIALOG] = {.name = "dialog_id", .type = BLOBMSG_TYPE_STRING},
+    [U_ID] = {.name = "id", .type = BLOBMSG_TYPE_STRING},
+    [U_INSTR] = {.name = "instruction_id", .type = BLOBMSG_TYPE_STRING},
+    [U_DUR] = {.name = "duration", .type = BLOBMSG_TYPE_INT32},
+    [U_AUTH] = {.name = "auth", .type = BLOBMSG_TYPE_BOOL},
+};
+
+enum { L_STATUS, __L_MAX };
+static const struct blobmsg_policy pol_status[] = {
+    [L_STATUS] = {.name = "status", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { LA_ACTION, __LA_MAX };
+static const struct blobmsg_policy pol_action[] = {
+    [LA_ACTION] = {.name = "action", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { P_POS, P_MEDIA, __P_MAX };
+static const struct blobmsg_policy pol_position[] = {
+    [P_POS] = {.name = "position", .type = BLOBMSG_TYPE_INT32},
+    [P_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { LP_TYPE, LP_MEDIA, __LP_MAX };
+static const struct blobmsg_policy pol_loop[] = {
+    [LP_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_INT32},
+    [LP_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { M_MUSIC, M_STARTID, M_STARTOFF, M_GROUP, M_MEDIA, M_SRC, M_DIALOG, M_ID, M_INSTR, M_DUR, __M_MAX };
+static const struct blobmsg_policy pol_play_music[] = {
+    [M_MUSIC] = {.name = "music", .type = BLOBMSG_TYPE_STRING},
+    [M_STARTID] = {.name = "startaudioid", .type = BLOBMSG_TYPE_STRING},
+    [M_STARTOFF] = {.name = "startOffset", .type = BLOBMSG_TYPE_INT32},
+    [M_GROUP] = {.name = "group", .type = BLOBMSG_TYPE_STRING},
+    [M_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+    [M_SRC] = {.name = "src", .type = BLOBMSG_TYPE_STRING},
+    [M_DIALOG] = {.name = "dialog_id", .type = BLOBMSG_TYPE_STRING},
+    [M_ID] = {.name = "id", .type = BLOBMSG_TYPE_STRING},
+    [M_INSTR] = {.name = "instruction_id", .type = BLOBMSG_TYPE_STRING},
+    [M_DUR] = {.name = "duration", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { V_VOLUME, V_MEDIA, V_BEEP, V_TYPE, V_UNIT, V_SILENCE, V_LEDNUM, __V_MAX };
+static const struct blobmsg_policy pol_set_volume[] = {
+    [V_VOLUME] = {.name = "volume", .type = BLOBMSG_TYPE_INT32},
+    [V_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+    [V_BEEP] = {.name = "beep", .type = BLOBMSG_TYPE_INT32},
+    [V_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_STRING},
+    [V_UNIT] = {.name = "unit", .type = BLOBMSG_TYPE_STRING},
+    [V_SILENCE] = {.name = "tts_silence", .type = BLOBMSG_TYPE_BOOL},
+    [V_LEDNUM] = {.name = "lednum", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { CV_VOLUME, CV_MEDIA, __CV_MAX };
+static const struct blobmsg_policy pol_cont_volume[] = {
+    [CV_VOLUME] = {.name = "volume", .type = BLOBMSG_TYPE_INT32},
+    [CV_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { MV_UP, MV_VALUE, MV_TYPE, MV_UNIT, MV_SILENCE, __MV_MAX };
+static const struct blobmsg_policy pol_modify_volume[] = {
+    [MV_UP] = {.name = "isVolumeUp", .type = BLOBMSG_TYPE_INT32},
+    [MV_VALUE] = {.name = "value", .type = BLOBMSG_TYPE_INT32},
+    [MV_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_STRING},
+    [MV_UNIT] = {.name = "unit", .type = BLOBMSG_TYPE_STRING},
+    [MV_SILENCE] = {.name = "tts_silence", .type = BLOBMSG_TYPE_BOOL},
+};
+
+enum { I_INDEX, I_MEDIA, __I_MAX };
+static const struct blobmsg_policy pol_index[] = {
+    [I_INDEX] = {.name = "index", .type = BLOBMSG_TYPE_INT32},
+    [I_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { AR_ID, AR_TYPE, AR_REMINDER, AR_VOLUME, AR_TIME, AR_QUERY, __AR_MAX };
+static const struct blobmsg_policy pol_alarm_reminder[] = {
+    [AR_ID] = {.name = "id", .type = BLOBMSG_TYPE_STRING},
+    [AR_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_INT32},
+    [AR_REMINDER] = {.name = "reminder", .type = BLOBMSG_TYPE_STRING},
+    [AR_VOLUME] = {.name = "volume", .type = BLOBMSG_TYPE_INT32},
+    [AR_TIME] = {.name = "timeReminder", .type = BLOBMSG_TYPE_STRING},
+    [AR_QUERY] = {.name = "query", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { R_MESSAGE, R_SRC, R_VOLUME, __R_MAX };
+static const struct blobmsg_policy pol_resource[] = {
+    [R_MESSAGE] = {.name = "message", .type = BLOBMSG_TYPE_STRING},
+    [R_SRC] = {.name = "src", .type = BLOBMSG_TYPE_STRING},
+    [R_VOLUME] = {.name = "volume", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { AP_TYPE, AP_ID, AP_OFF, AP_MEDIA, __AP_MAX };
+static const struct blobmsg_policy pol_album[] = {
+    [AP_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_INT32},
+    [AP_ID] = {.name = "id", .type = BLOBMSG_TYPE_STRING},
+    [AP_OFF] = {.name = "startOffset", .type = BLOBMSG_TYPE_INT32},
+    [AP_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { C_CMD, C_DIALOG, C_MSGS, __C_MAX };
+static const struct blobmsg_policy pol_command[] = {
+    [C_CMD] = {.name = "command", .type = BLOBMSG_TYPE_STRING},
+    [C_DIALOG] = {.name = "dialogid", .type = BLOBMSG_TYPE_STRING},
+    [C_MSGS] = {.name = "messages", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { MC_PLAYER, MC_ACTION, MC_VOLUME, __MC_MAX };
+static const struct blobmsg_policy pol_media_control[] = {
+    [MC_PLAYER] = {.name = "player", .type = BLOBMSG_TYPE_STRING},
+    [MC_ACTION] = {.name = "action", .type = BLOBMSG_TYPE_STRING},
+    [MC_VOLUME] = {.name = "volume", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { S_ACTION, S_HOUR, S_MIN, S_SEC, S_MEDIA, __S_MAX };
+static const struct blobmsg_policy pol_shutdown[] = {
+    [S_ACTION] = {.name = "action", .type = BLOBMSG_TYPE_STRING},
+    [S_HOUR] = {.name = "hour", .type = BLOBMSG_TYPE_INT32},
+    [S_MIN] = {.name = "minute", .type = BLOBMSG_TYPE_INT32},
+    [S_SEC] = {.name = "second", .type = BLOBMSG_TYPE_INT32},
+    [S_MEDIA] = {.name = "media", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { VOIP_STATUS, __VOIP_MAX };
+static const struct blobmsg_policy pol_voip[] = {
+    [VOIP_STATUS] = {.name = "voip_status", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { Q_QUIET, __Q_MAX };
+static const struct blobmsg_policy pol_quiet[] = {
+    [Q_QUIET] = {.name = "quiet", .type = BLOBMSG_TYPE_BOOL},
+};
+
+enum { PR_RATE, __PR_MAX };
+static const struct blobmsg_policy pol_rate[] = {
+    [PR_RATE] = {.name = "rate", .type = BLOBMSG_TYPE_STRING},
+};
+
+enum { AX_OP, AX_TIP, __AX_MAX };
+static const struct blobmsg_policy pol_aux[] = {
+    [AX_OP] = {.name = "aux_operation", .type = BLOBMSG_TYPE_STRING},
+    [AX_TIP] = {.name = "aux_tip", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { NM_STATUS, NM_TYPE, __NM_MAX };
+static const struct blobmsg_policy pol_notify_mdplay[] = {
+    [NM_STATUS] = {.name = "status", .type = BLOBMSG_TYPE_INT32},
+    [NM_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_INT32},
+};
+
+enum { MI_VOLUME, MI_PLAY, MI_LOOP, MI_MEDIA, MI_AID, MI_POS, MI_LEN, MI_CPNAME, MI_CPID, __MI_MAX };
+static const struct blobmsg_policy pol_mdplay_info[] = {
+    [MI_VOLUME] = {.name = "volume", .type = BLOBMSG_TYPE_INT32},
+    [MI_PLAY] = {.name = "play_status", .type = BLOBMSG_TYPE_INT32},
+    [MI_LOOP] = {.name = "loop_type", .type = BLOBMSG_TYPE_INT32},
+    [MI_MEDIA] = {.name = "media_type", .type = BLOBMSG_TYPE_INT32},
+    [MI_AID] = {.name = "audio_id", .type = BLOBMSG_TYPE_STRING},
+    [MI_POS] = {.name = "audio_pos", .type = BLOBMSG_TYPE_INT32},
+    [MI_LEN] = {.name = "audio_length", .type = BLOBMSG_TYPE_INT32},
+    [MI_CPNAME] = {.name = "cp_name", .type = BLOBMSG_TYPE_STRING},
+    [MI_CPID] = {.name = "cp_id", .type = BLOBMSG_TYPE_STRING},
+};
+
+/* ---------------- JSON 输出 ---------------- */
+static char g_info[2048];
+
+static const char *status_json(void) {
+    snprintf(g_info, sizeof(g_info),
+             "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d }",
+             st.status, st.volume, st.loop_type);
+    return g_info;
+}
+
+static const char *play_status_json(void) {
+    int status = effective_status(engine_get_status());
+    int pos = engine_get_time_ms();
+    int dur = engine_get_length_ms();
+    st.status = status;
+    st.position_ms = pos;
+    st.duration_ms = dur;
+    if (status == 1 || status == 2) {
+        char tl[512] = "";
+        if (g_q.count > 0) {
+            int off = snprintf(tl, sizeof(tl), ", \"track_list\": [");
+            for (int i = 0; i < g_q.count && i < 20 && off < (int)sizeof(tl) - 80; i++)
+                off += snprintf(tl + off, sizeof(tl) - off, "%s\"%s\"",
+                                i ? ", " : "", g_q.items[i].audio_id);
+            snprintf(tl + off, sizeof(tl) - off, "]");
+        }
+        snprintf(g_info, sizeof(g_info),
+                 "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d, \"media_type\": %d, "
+                 "\"play_song_detail\": { \"audio_id\": \"%s\", \"position\": %d, \"duration\": %d }%s }",
+                 status, st.volume, st.loop_type, st.media_type,
+                 st.audio_id, pos, dur, tl);
+    } else {
+        snprintf(g_info, sizeof(g_info),
+                 "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d }",
+                 status, st.volume, st.loop_type);
+    }
+    return g_info;
+}
+
+static const char *context_json(void) {
+    snprintf(g_info, sizeof(g_info),
+             "{ \"status\": %d, \"volume\": %d, \"origin_volume\": %d, "
+             "\"device_player_status\": { \"player_volume\": %d }, "
+             "\"player_mode\": %d, \"timed_shutoff\": %d, \"is_alarm\": %d, "
+             "\"mdplay_type\": %d, \"mdplay_status\": %d }",
+             st.status, st.volume, st.origin_volume, st.volume,
+             st.player_mode, st.timed_shutoff, st.is_alarm,
+             st.mdplay_type, st.mdplay_status);
+    return g_info;
+}
+
+static void start_current(void) {
+    const char *url = queue_current_url(&g_q);
+    if (!url) return;
+    snprintf(st.audio_id, sizeof(st.audio_id), "%s", g_q.items[g_q.index].audio_id);
+    st.media_type = g_q.items[g_q.index].media_type;
+    g_direct = 0;
+    g_live_paused = 0;
+    engine_play_url(url);
+    snprintf(g_cur_url, sizeof(g_cur_url), "%s", url);
+    st.status = 1;
+    reset_edge();
+    gap_hold();
+}
+
+/* 单 stash 槽：覆盖层（TTS/闹钟）期间保存主播放器，结束后原位置恢复。
+ * 与契约 §10 对齐：不叠加，后覆盖前。 */
+struct stash_state {
+    int valid;
+    char url[QT_URL_MAX];
+    char audio_id[QT_ID_MAX];
+    int position_ms;
+    int status;
+    int media_type;
+};
+static struct stash_state g_stash;
+static int g_overlay;
+static int g_resume_seek_ms = -1;
+static int g_resume_pause;
+static int g_alarm;
+static char g_alarm_url[QT_URL_MAX];
+/* 闹钟响铃用独立的闹钟音量档位，结束后恢复媒体音量（原厂行为）。 */
+static int g_alarm_vol_active;
+static int g_alarm_prev_vol;
+
+static void alarm_volume_apply(void) {
+    if (g_alarm_vol_active || st.alarm_volume <= 0) return;
+    g_alarm_prev_vol = st.volume;
+    volume_set_alarm_percent(st.alarm_volume);
+    g_alarm_vol_active = 1;
+}
+
+static void overlay_start(const char *url, int media_type, const char *audio_id) {
+    if (!url || !*url) return;
+    if (!g_stash.valid) {
+        const char *cur = queue_current_url(&g_q);
+        if (cur && *cur) {
+            snprintf(g_stash.url, sizeof(g_stash.url), "%s", cur);
+            snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
+            g_stash.position_ms = engine_get_time_ms();
+            g_stash.status = engine_get_status();
+            g_stash.media_type = st.media_type;
+            g_stash.valid = 1;
+        } else if (g_direct && g_cur_url[0]) {
+            /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
+            snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
+            snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
+            g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
+            g_stash.status = engine_get_status();
+            g_stash.media_type = st.media_type;
+            g_stash.valid = 1;
+        }
+    }
+    g_direct = 0;
+    g_live_paused = 0;
+    engine_stop();
+    engine_play_url(url);
+    snprintf(st.audio_id, sizeof(st.audio_id), "%s", audio_id ? audio_id : "");
+    st.media_type = media_type;
+    st.status = 1;
+    g_overlay = 1;
+    reset_edge();
+}
+
+static void overlay_finish(void) {
+    g_overlay = 0;
+    engine_stop();
+    if (g_alarm_vol_active) {
+        volume_set_percent(g_alarm_prev_vol);
+        g_alarm_vol_active = 0;
+    }
+    if (!g_stash.valid) return;
+    engine_play_url(g_stash.url);
+    g_resume_seek_ms = g_stash.position_ms; /* 0 = 不 seek（直播追边缘） */
+    g_resume_pause = (g_stash.status == 2);
+    snprintf(st.audio_id, sizeof(st.audio_id), "%s", g_stash.audio_id);
+    snprintf(g_cur_url, sizeof(g_cur_url), "%s", g_stash.url);
+    st.media_type = g_stash.media_type;
+    g_stash.valid = 0;
+    reset_edge();
+    gap_hold();
+}
+
+/* ---------------- 只读 handler ---------------- */
+static int h_test(struct ubus_context *ctx, struct ubus_object *obj,
+                  struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_get_play_status(struct ubus_context *ctx, struct ubus_object *obj,
+                             struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code_info(ctx, req, 0, play_status_json());
+    return 0;
+}
+
+static int h_play_status(struct ubus_context *ctx, struct ubus_object *obj,
+                         struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code_info(ctx, req, 0, status_json());
+    return 0;
+}
+
+static int h_mdc_status(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "code", 0);
+    blobmsg_add_u8(&g_buf, "status", 0);
+    reply_finish(ctx, req);
+    return 0;
+}
+
+static int h_latest_playlist(struct ubus_context *ctx, struct ubus_object *obj,
+                             struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code_info(ctx, req, 0, "");
+    return 0;
+}
+
+static int h_led_status(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "code", 0);
+    blobmsg_add_u32(&g_buf, "info", (uint32_t)st.led_status);
+    reply_finish(ctx, req);
+    return 0;
+}
+
+static int h_dlna_status(struct ubus_context *ctx, struct ubus_object *obj,
+                         struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    int v = read_cfg_int(DLNA_SWITCH_CFG);
+    if (v >= 0) st.dlna_status = (v == 1);
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "code", 0);
+    blobmsg_add_u8(&g_buf, "info", (uint8_t)(st.dlna_status ? 1 : 0));
+    reply_finish(ctx, req);
+    return 0;
+}
+
+static int h_context(struct ubus_context *ctx, struct ubus_object *obj,
+                     struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code_info(ctx, req, 0, context_json());
+    return 0;
+}
+
+static int h_shutdown_timer(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code_info(ctx, req, 0, "{ \"type\": 0 }");
+    return 0;
+}
+
+static int h_media_volume(struct ubus_context *ctx, struct ubus_object *obj,
+                          struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    int v = volume_get_alsa();
+    if (v < 0) v = read_cfg_int(VOLUME_CFG);
+    if (v < 0) v = 0;
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "volume", (uint32_t)v);
+    reply_finish(ctx, req);
+    return 0;
+}
+
+static int h_alarm_volume(struct ubus_context *ctx, struct ubus_object *obj,
+                          struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    int v = read_cfg_int(ALARM_VOLUME_CFG);
+    if (v < 0) v = st.alarm_volume;
+    reply_reset();
+    blobmsg_add_u32(&g_buf, "volume", (uint32_t)v);
+    reply_finish(ctx, req);
+    return 0;
+}
+
+static int h_private_fm(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_reset(struct ubus_context *ctx, struct ubus_object *obj,
+                   struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    st.status = 0;
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+/* ---------------- 写 handler（片 1 只更新内存） ---------------- */
+#define PARSE(pol, maxn) \
+    struct blob_attr *tb[maxn] = {0}; \
+    if (msg) blobmsg_parse(pol, maxn, tb, blob_data(msg), blob_len(msg))
+
+static int h_wakeup(struct ubus_context *ctx, struct ubus_object *obj,
+                    struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_wakeup, __W_MAX);
+    if (!tb[W_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_operation, __O_MAX);
+    if (!tb[O_MEDIA] || !tb[O_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    const char *act = blobmsg_get_string(tb[O_ACTION]);
+    if (!act || !*act) { reply_code(ctx, req, 2); return 0; }
+    if (!strcasecmp(act, "pause")) {
+        if (g_direct && url_is_live(g_cur_url)) {
+            /* 直播暂停 = 停拉流（不是把流冻在缓冲位置） */
+            engine_stop();
+            g_live_paused = 1;
+        } else if (engine_get_status() == 1) {
+            engine_pause();
+        }
+    } else if (!strcasecmp(act, "play") || !strcasecmp(act, "continueplaying")) {
+        if (g_live_paused && g_cur_url[0]) {
+            engine_play_url(g_cur_url); /* 重发同一 m3u8，HLS 滑到最新边缘 */
+            g_live_paused = 0;
+        } else if (engine_get_status() == 2) {
+            engine_resume();
+        }
+    } else if (!strcasecmp(act, "stop")) {
+        g_live_paused = 0;
+        g_gap_until = 0; /* 主动停止：过渡窗口作废，如实报 0 */
+        if (g_alarm) {
+            g_alarm = 0;
+            overlay_finish();
+        } else {
+            g_direct = 0;
+            g_overlay = 0;
+            g_stash.valid = 0;
+            g_resume_seek_ms = -1;
+            engine_stop();
+        }
+    } else if (!strcasecmp(act, "next")) {
+        if (queue_next(&g_q) == 0) start_current();
+    } else if (!strcasecmp(act, "prev")) {
+        if (queue_prev(&g_q) == 0) start_current();
+    } else if (!strcasecmp(act, "startover")) {
+        engine_seek_ms(0);
+        engine_pause();
+    }
+    st.status = engine_get_status();
+    reset_edge();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
+                      struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_play_url, __U_MAX);
+    if (!tb[U_URL] || !tb[U_TYPE]) { reply_code(ctx, req, 1); return 0; }
+    int type = (int)blobmsg_get_u32(tb[U_TYPE]);
+    if (type > 19) type = 1;
+    const char *url = blobmsg_get_string(tb[U_URL]);
+    if (!url || !*url) { reply_code(ctx, req, 120); return 0; }
+    const char *aid = tb[U_ID] ? blobmsg_get_string(tb[U_ID]) : "";
+    const char *media = tb[U_MEDIA] ? blobmsg_get_string(tb[U_MEDIA]) : "";
+
+    int is_overlay = (type == 1 || type == 11 ||
+                      !strcmp(media, "alarm") || !strcmp(media, "chimehourly"));
+    if (is_overlay) {
+        overlay_start(url, type, aid);
+        if (!strcmp(media, "alarm")) {
+            g_alarm = 1;
+            snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
+            alarm_volume_apply();
+        } else {
+            g_alarm = 0;
+        }
+    } else {
+        g_stash.valid = 0;
+        g_overlay = 0;
+        g_resume_seek_ms = -1;
+        snprintf(st.audio_id, sizeof(st.audio_id), "%s", aid ? aid : "");
+        st.media_type = type;
+        g_direct = 1;
+        g_live_paused = 0;
+        snprintf(g_cur_url, sizeof(g_cur_url), "%s", url);
+        int rc = engine_play_url(url);
+        st.status = rc == 0 ? 1 : 0;
+        reset_edge();
+        if (rc != 0) { reply_code(ctx, req, 120); return 0; }
+    }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_led_status(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_status, __L_MAX);
+    if (!tb[L_STATUS]) { reply_code(ctx, req, 1); return 0; }
+    st.led_status = (int)blobmsg_get_u32(tb[L_STATUS]);
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_led_action(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_action, __LA_MAX);
+    if (!tb[LA_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_dlna_status(struct ubus_context *ctx, struct ubus_object *obj,
+                             struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_status, __L_MAX);
+    if (!tb[L_STATUS]) { reply_code(ctx, req, 1); return 0; }
+    st.dlna_status = (int)blobmsg_get_u32(tb[L_STATUS]);
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_position(struct ubus_context *ctx, struct ubus_object *obj,
+                          struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_position, __P_MAX);
+    if (!tb[P_POS]) { reply_code(ctx, req, 1); return 0; }
+    st.position_ms = (int)blobmsg_get_u32(tb[P_POS]);
+    engine_seek_ms(st.position_ms);
+    reset_edge();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_loop(struct ubus_context *ctx, struct ubus_object *obj,
+                      struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_loop, __LP_MAX);
+    if (!tb[LP_TYPE]) { reply_code(ctx, req, 1); return 0; }
+    st.loop_type = (int)blobmsg_get_u32(tb[LP_TYPE]);
+    g_q.loop_type = st.loop_type;
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_play_music, __M_MAX);
+    if (!tb[M_MUSIC]) { reply_code(ctx, req, 1); return 0; }
+    const char *music = blobmsg_get_string(tb[M_MUSIC]);
+
+    int was_playing = (engine_get_status() == 1 || engine_get_status() == 2);
+    char old_id[QT_ID_MAX] = "";
+    if (g_q.count > 0 && g_q.index >= 0 && g_q.index < g_q.count)
+        snprintf(old_id, sizeof(old_id), "%s", g_q.items[g_q.index].audio_id);
+
+    int n = queue_apply_payload(&g_q, music, NULL);
+    if (n < 0) { reply_code(ctx, req, 1); return 0; }
+    st.loop_type = g_q.loop_type;
+
+    int same = old_id[0] && g_q.index < g_q.count &&
+               !strcmp(g_q.items[g_q.index].audio_id, old_id);
+    if (!was_playing || !same) start_current();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_volume(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_set_volume, __V_MAX);
+    if (!tb[V_VOLUME]) { reply_code(ctx, req, 1); return 0; }
+    int v = (int)blobmsg_get_u32(tb[V_VOLUME]);
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    const char *media = tb[V_MEDIA] ? blobmsg_get_string(tb[V_MEDIA]) : "";
+    if (!strcmp(media, "alarm")) {
+        /* 闹钟音量是独立档位（0-100 百分比），只在响铃/预览时套用 */
+        st.alarm_volume = v;
+        write_cfg_int(ALARM_VOLUME_CFG, v);
+        reply_code(ctx, req, 0);
+        return 0;
+    }
+    st.volume = v;
+    if (night_volume_active())
+        volume_set_night_percent(v);
+    else
+        volume_set_percent(v);
+    schedule_persist_volume();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_cont_volume(struct ubus_context *ctx, struct ubus_object *obj,
+                             struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_cont_volume, __CV_MAX);
+    if (!tb[CV_VOLUME]) { reply_code(ctx, req, 1); return 0; }
+    st.volume = (int)blobmsg_get_u32(tb[CV_VOLUME]);
+    if (night_volume_active())
+        volume_set_night_percent(st.volume);
+    else
+        volume_set_percent(st.volume);
+    schedule_persist_volume();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_modify_volume(struct ubus_context *ctx, struct ubus_object *obj,
+                           struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_modify_volume, __MV_MAX);
+    if (!tb[MV_UP] || !tb[MV_VALUE]) { reply_code(ctx, req, 1); return 0; }
+    int val = (int)blobmsg_get_u32(tb[MV_VALUE]);
+    if (val < 0) { reply_code(ctx, req, 1); return 0; }
+    int up = (int)blobmsg_get_u32(tb[MV_UP]);
+    const char *type = tb[MV_TYPE] ? blobmsg_get_string(tb[MV_TYPE]) : "";
+    if (!strcmp(type, "alarm")) {
+        st.alarm_volume += up ? val : -val;
+        if (st.alarm_volume < 0) st.alarm_volume = 0;
+        if (st.alarm_volume > 100) st.alarm_volume = 100;
+        write_cfg_int(ALARM_VOLUME_CFG, st.alarm_volume);
+        reply_code(ctx, req, 0);
+        return 0;
+    }
+    st.volume += up ? val : -val;
+    if (st.volume < 0) st.volume = 0;
+    if (st.volume > 100) st.volume = 100;
+    if (night_volume_active())
+        volume_set_night_percent(st.volume);
+    else
+        volume_set_percent(st.volume);
+    schedule_persist_volume();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+/* player_retore_last_volume：ledserver 在开机后调用一次，按日夜方向恢复音量。
+ *
+ * 与原厂 restore_last_volume 的取舍一致：白天只调高、夜间只调低，避免任何
+ * 方向上的「突然变响」；当前值已经满足就不动。 */
+static int h_restore_volume(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    int night = night_volume_active();
+    int saved = read_cfg_int(night ? NIGHT_VOLUME_CFG : VOLUME_CFG);
+    int cur = volume_get_alsa();
+    if (saved >= 0 && cur >= 0) {
+        int apply = night ? (saved < cur) : (saved > cur);
+        if (apply) {
+            volume_set_alsa(saved);
+            st.volume = volume_get_percent();
+        }
+    }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_play_index(struct ubus_context *ctx, struct ubus_object *obj,
+                        struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_index, __I_MAX);
+    if (!tb[I_INDEX]) { reply_code(ctx, req, 1); return 0; }
+    int idx = (int)blobmsg_get_u32(tb[I_INDEX]);
+    if (queue_set_index(&g_q, idx) != 0) { reply_code(ctx, req, 141); return 0; }
+    start_current();
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_alarm_reminder(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code(ctx, req, 0); /* 原厂是空实现 */
+    return 0;
+}
+
+static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
+                           struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_resource, __R_MAX);
+    if (!tb[R_MESSAGE]) { reply_code(ctx, req, 134); return 0; }
+    const char *message = blobmsg_get_string(tb[R_MESSAGE]);
+    const char *src = tb[R_SRC] ? blobmsg_get_string(tb[R_SRC]) : "";
+
+    cJSON *root = cJSON_Parse(message);
+    if (!root) { reply_code(ctx, req, 134); return 0; }
+    cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "command");
+    if (!cJSON_IsArray(cmd)) { cJSON_Delete(root); reply_code(ctx, req, 135); return 0; }
+
+    int handled = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, cmd) {
+        const cJSON *name = cJSON_GetObjectItemCaseSensitive(it, "name");
+        const cJSON *dialog = cJSON_GetObjectItemCaseSensitive(it, "dialog_id");
+        const cJSON *res = cJSON_GetObjectItemCaseSensitive(it, "resource");
+        const char *n = cJSON_IsString(name) ? name->valuestring : "";
+        const char *did = cJSON_IsString(dialog) ? dialog->valuestring : "";
+        const char *url = NULL;
+        if (cJSON_IsObject(res)) {
+            const cJSON *u = cJSON_GetObjectItemCaseSensitive(res, "url");
+            if (cJSON_IsString(u)) url = u->valuestring;
+        }
+        if (!url) continue;
+        if (!strcmp(n, "speak")) {
+            overlay_start(url, 1, did);
+            g_alarm = 0;
+            handled = 1;
+        } else if (!strcmp(n, "audio_player")) {
+            overlay_start(url, 0, did);
+            if (!strcmp(src, "alarm")) {
+                g_alarm = 1;
+                snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
+                alarm_volume_apply();
+            } else {
+                g_alarm = 0;
+            }
+            handled = 1;
+        }
+    }
+    cJSON_Delete(root);
+    reply_code(ctx, req, handled ? 0 : 1);
+    return 0;
+}
+
+static int h_album_playlist(struct ubus_context *ctx, struct ubus_object *obj,
+                            struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_album, __AP_MAX);
+    int bad = (!tb[AP_TYPE] || !tb[AP_ID] || !tb[AP_OFF]);
+    reply_code(ctx, req, bad ? 1 : 0);
+    return 0;
+}
+
+static int h_play_command(struct ubus_context *ctx, struct ubus_object *obj,
+                          struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method; (void)msg;
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_media_control(struct ubus_context *ctx, struct ubus_object *obj,
+                           struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_media_control, __MC_MAX);
+    if (!tb[MC_PLAYER] || !tb[MC_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_shutdown(struct ubus_context *ctx, struct ubus_object *obj,
+                          struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_shutdown, __S_MAX);
+    if (!tb[S_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_voip(struct ubus_context *ctx, struct ubus_object *obj,
+                      struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_voip, __VOIP_MAX);
+    if (!tb[VOIP_STATUS]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_quiet(struct ubus_context *ctx, struct ubus_object *obj,
+                       struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_quiet, __Q_MAX);
+    if (!tb[Q_QUIET]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_playrate(struct ubus_context *ctx, struct ubus_object *obj,
+                          struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_rate, __PR_MAX);
+    if (!tb[PR_RATE]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_aux(struct ubus_context *ctx, struct ubus_object *obj,
+                 struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_aux, __AX_MAX);
+    if (!tb[AX_OP]) { reply_code(ctx, req, 1); return 0; }
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_notify_mdplay(struct ubus_context *ctx, struct ubus_object *obj,
+                           struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_notify_mdplay, __NM_MAX);
+    if (!tb[NM_STATUS]) { reply_code(ctx, req, 1); return 0; }
+    st.mdplay_status = (int)blobmsg_get_u32(tb[NM_STATUS]);
+    if (tb[NM_TYPE]) st.mdplay_type = (int)blobmsg_get_u32(tb[NM_TYPE]);
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+static int h_set_mdplay_info(struct ubus_context *ctx, struct ubus_object *obj,
+                             struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
+    (void)obj; (void)method;
+    PARSE(pol_mdplay_info, __MI_MAX);
+    reply_code(ctx, req, 0);
+    return 0;
+}
+
+/* ---------------- 方法表 ---------------- */
+static const struct ubus_method mp_methods[] = {
+    UBUS_METHOD("player_wakeup", h_wakeup, pol_wakeup),
+    UBUS_METHOD("player_play_operation", h_play_operation, pol_operation),
+    UBUS_METHOD("player_play_url", h_play_url, pol_play_url),
+    UBUS_METHOD("set_playled_status", h_set_led_status, pol_status),
+    UBUS_METHOD("set_playled_action", h_set_led_action, pol_action),
+    UBUS_METHOD("set_dlna_status", h_set_dlna_status, pol_status),
+    UBUS_METHOD_NOARG("player_get_play_status", h_get_play_status),
+    UBUS_METHOD_NOARG("player_play_status", h_play_status),
+    UBUS_METHOD_NOARG("media_control_play_status", h_mdc_status),
+    UBUS_METHOD_NOARG("player_play_private_fm", h_private_fm),
+    UBUS_METHOD_NOARG("player_get_latest_playlist", h_latest_playlist),
+    UBUS_METHOD_NOARG("get_playled_status", h_led_status),
+    UBUS_METHOD_NOARG("get_dlna_status", h_dlna_status),
+    UBUS_METHOD("player_set_positon", h_set_position, pol_position),
+    UBUS_METHOD("player_set_loop", h_set_loop, pol_loop),
+    UBUS_METHOD("player_play_music", h_play_music, pol_play_music),
+    UBUS_METHOD("player_set_volume", h_set_volume, pol_set_volume),
+    UBUS_METHOD("player_set_continuous_volume", h_set_cont_volume, pol_cont_volume),
+    UBUS_METHOD("player_modify_volume", h_modify_volume, pol_modify_volume),
+    UBUS_METHOD_NOARG("player_get_context", h_context),
+    UBUS_METHOD("player_play_index", h_play_index, pol_index),
+    UBUS_METHOD("player_play_alarm_reminder", h_alarm_reminder, pol_alarm_reminder),
+    UBUS_METHOD("player_play_resource", h_play_resource, pol_resource),
+    UBUS_METHOD("player_play_album_playlist", h_album_playlist, pol_album),
+    UBUS_METHOD("player_play_commad", h_play_command, pol_command),
+    UBUS_METHOD("media_control", h_media_control, pol_media_control),
+    UBUS_METHOD("player_set_shutdown_timer", h_set_shutdown, pol_shutdown),
+    UBUS_METHOD_NOARG("test", h_test),
+    UBUS_METHOD_NOARG("get_shutdown_timer", h_shutdown_timer),
+    UBUS_METHOD_NOARG("get_media_volume", h_media_volume),
+    UBUS_METHOD_NOARG("get_alarm_volume", h_alarm_volume),
+    UBUS_METHOD_NOARG("player_reset", h_reset),
+    UBUS_METHOD_NOARG("player_retore_last_volume", h_restore_volume),
+    UBUS_METHOD("set_voip_status", h_set_voip, pol_voip),
+    UBUS_METHOD("set_player_quiet", h_set_quiet, pol_quiet),
+    UBUS_METHOD("set_playrate", h_set_playrate, pol_rate),
+    UBUS_METHOD("player_aux_operation", h_aux, pol_aux),
+    UBUS_METHOD("notify_mdplay_status", h_notify_mdplay, pol_notify_mdplay),
+    UBUS_METHOD("set_mdplay_info", h_set_mdplay_info, pol_mdplay_info),
+};
+
+static struct ubus_object_type mp_obj_type =
+    UBUS_OBJECT_TYPE(MP_OBJECT_NAME, mp_methods);
+
+static struct ubus_object mp_obj = {
+    .name = MP_OBJECT_NAME,
+    .type = &mp_obj_type,
+    .methods = mp_methods,
+    .n_methods = ARRAY_SIZE(mp_methods),
+};
+
+static struct uloop_timeout g_poll;
+
+/* 上报体 = {"code":0,"info":"<player_get_play_status 的 info>"}，
+ * 与 state_reporter.sh POST 的原始 ubus 回复同形，服务端 ParseStatus 直接吃。 */
+static const char *report_body(void) {
+    static char out[6144];
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return "";
+    cJSON_AddNumberToObject(o, "code", 0);
+    cJSON_AddStringToObject(o, "info", play_status_json());
+    char *s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    if (!s) return "";
+    snprintf(out, sizeof(out), "%s", s);
+    free(s);
+    return out;
+}
+
+static void status_poll(struct uloop_timeout *t) {
+    int raw = engine_get_raw_state();
+
+    /* 自然播完：EndReached 事件（若厂商库发）或 Playing(3)→Stopped/Ended/Error 边沿 */
+    int ended = engine_take_ended() ||
+                (g_prev_raw == 3 && (raw == 5 || raw == 6 || raw == 7));
+    g_prev_raw = raw;
+
+    if (ended) {
+        if (g_overlay) {
+            if (g_alarm && g_alarm_url[0]) {
+                engine_play_url(g_alarm_url); /* 闹钟循环响铃 */
+                reset_edge();
+                gap_hold();
+            } else {
+                overlay_finish(); /* TTS 结束 → 恢复主播放器 */
+            }
+        } else if (g_direct) {
+            if (!g_live_paused) {
+                /* 直连/直播流断或播完：标停，服务端 liveSync 兜底 */
+                g_direct = 0;
+                g_cur_url[0] = 0;
+            }
+        } else if (g_q.count > 0) {
+            if (queue_next(&g_q) == 0) start_current();
+        }
+        g_prev_raw = -1;
+        raw = engine_get_raw_state();
+    }
+
+    if (g_resume_seek_ms > 0 && (raw == 3 || raw == 4)) {
+        engine_seek_ms(g_resume_seek_ms);
+        g_resume_seek_ms = -1;
+        if (g_resume_pause) {
+            engine_pause();
+            g_resume_pause = 0;
+        }
+    }
+
+    st.status = effective_status(engine_get_status());
+    st.position_ms = engine_get_time_ms();
+    st.duration_ms = engine_get_length_ms();
+
+    if (report_active())
+        report_check(st.status, st.volume, st.audio_id, st.position_ms, report_body);
+
+    uloop_timeout_set(t, 200);
+}
+
+int main(int argc, char **argv) {
+    const char *conf = "/data/etc/mediaplayer_shell.conf";
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-c") && i + 1 < argc) conf = argv[++i];
+        /* 其余参数（procd 传的空选项等）忽略 */
+    }
+    signal(SIGPIPE, SIG_IGN);
+
+    uloop_init();
+
+    struct ubus_context *ctx = ubus_connect(NULL);
+    if (!ctx) {
+        fprintf(stderr, "ubus connect failed\n");
+        return 1;
+    }
+    ubus_add_uloop(ctx);
+
+    if (ubus_add_object(ctx, &mp_obj) != 0) {
+        fprintf(stderr, "ubus_add_object(%s) failed\n", MP_OBJECT_NAME);
+        return 1;
+    }
+
+    queue_init(&g_q);
+    if (volume_init() == 0) {
+        st.volume = volume_get_percent();
+        st.origin_volume = st.volume;
+    }
+    st.alarm_volume = read_cfg_int(ALARM_VOLUME_CFG);
+    if (st.alarm_volume < 0) st.alarm_volume = 0;
+    g_vol_persist.cb = persist_volume_cb;
+    if (report_init(conf) == 0)
+        fprintf(stderr, "report: enabled -> %s\n", conf);
+    else
+        fprintf(stderr, "report: disabled\n");
+    if (engine_init() == 0) {
+        g_poll.cb = status_poll;
+        uloop_timeout_set(&g_poll, 200);
+    } else {
+        fprintf(stderr, "mediaplayer-shell: engine unavailable, read-only mode\n");
+    }
+
+    fprintf(stderr, "mediaplayer-shell ready as '%s' (%d methods)\n",
+            MP_OBJECT_NAME, (int)ARRAY_SIZE(mp_methods));
+    uloop_run();
+    engine_shutdown();
+    return 0;
+}

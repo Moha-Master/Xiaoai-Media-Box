@@ -53,12 +53,12 @@ type PlayerConfig struct {
 
 // SpeakerConfig 描述“一台音箱以及怎么操控它”。
 //
-// control 不填默认 cloud（云端 MiNA）；填 ssh 时必须给 ssh_host。
+// control 不填默认 cloud（云端 MiNA）；填 ssh 或 custom 时必须给 ssh_host。
 type SpeakerConfig struct {
 	ID         string `json:"id"`                    // 稳定标识，默认按序号生成
 	Name       string `json:"name"`                  // 显示名
-	Control    string `json:"control"`               // cloud（默认）| ssh | noop
-	StatusMode string `json:"status_mode,omitempty"` // 状态感知：cloud（默认）| push（推荐给刷机设备）| ssh | none
+	Control    string `json:"control"`               // cloud（默认）| ssh | custom | noop
+	StatusMode string `json:"status_mode,omitempty"` // 状态感知：cloud（默认）| push（推荐给刷机设备/custom）| ssh | none
 	DeviceID   string `json:"device_id"`             // 云端：MiNA 设备 deviceID（UUID）
 	SSHHost    string `json:"ssh_host"`              // ssh：root@192.168.1.20
 	SSHUser    string `json:"ssh_user,omitempty"`    // ssh：登录用户（默认 root；地址里带 user@ 时以地址为准）
@@ -283,6 +283,9 @@ func NormalizeSpeakers(cfg *Config) error {
 		sp.Control = strings.ToLower(sp.Control)
 		if sp.StatusMode == "" {
 			switch sp.Control {
+			case "custom":
+				// 定制播放器默认走设备内置推送（毫秒级感知，免轮询）
+				sp.StatusMode = "push"
 			case "ssh":
 				if sp.StatusPoll == -1 {
 					sp.StatusMode = "none"
@@ -316,6 +319,8 @@ func NormalizeSpeakers(cfg *Config) error {
 		}
 		if sp.StatusPoll == 0 {
 			switch sp.Control {
+			case "custom":
+				sp.StatusPoll = -1
 			case "ssh":
 				// 稳态统一 60s（和云端一致）：外部变更靠 5s×3 的 burst，
 				// 以及 SSE 推送（xiaoai-mb 有真值，变化才推，不需要靠轮询抢）
@@ -332,9 +337,9 @@ func NormalizeSpeakers(cfg *Config) error {
 			sp.UseWindow = &w
 		}
 		switch sp.Control {
-		case "ssh":
+		case "ssh", "custom":
 			if sp.SSHHost == "" {
-				return fmt.Errorf("speaker %q 选择 ssh，但缺少 ssh_host", sp.Name)
+				return fmt.Errorf("speaker %q 选择 %s，但缺少 ssh_host", sp.Name, sp.Control)
 			}
 			if sp.SSHUser == "" {
 				sp.SSHUser = "root"
@@ -355,7 +360,7 @@ func NormalizeSpeakers(cfg *Config) error {
 				sp.Media = "common"
 			}
 		default:
-			return fmt.Errorf("speaker %q 的 control=%q 不支持（cloud / ssh / noop）", sp.Name, sp.Control)
+			return fmt.Errorf("speaker %q 的 control=%q 不支持（cloud / ssh / custom / noop）", sp.Name, sp.Control)
 		}
 	}
 

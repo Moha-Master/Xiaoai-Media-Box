@@ -20,7 +20,7 @@ import (
 // 还会把假播放写回网易云——2026-12-02 就是这样误报了 75 条。
 func newPlayer(sp config.SpeakerConfig, x config.XiaomiConfig, creds sshcred.File) (player.Player, error) {
 	switch strings.ToLower(sp.Control) {
-	case "ssh":
+	case "ssh", "custom":
 		cred, ok := creds[sp.ID]
 		if !ok || cred.Type == "" {
 			return nil, fmt.Errorf("没有 SSH 凭据（私钥/密码）：请在「设置 → 音箱 → %s」上传后重启，或把 control 改成 cloud", sp.Name)
@@ -31,6 +31,6 @@ func newPlayer(sp config.SpeakerConfig, x config.XiaomiConfig, creds sshcred.Fil
 	case "noop":
 		return player.NewNoop(), nil
 	default:
-		return nil, fmt.Errorf("control=%q 不支持（可选 cloud / ssh / noop；noop 只允许在配置里显式设置）", sp.Control)
+		return nil, fmt.Errorf("control=%q 不支持（可选 cloud / ssh / custom / noop；noop 只允许在配置里显式设置）", sp.Control)
 	}
 }

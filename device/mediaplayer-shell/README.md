@@ -1,0 +1,170 @@
+# mediaplayer-shell
+
+用厂商 `libxiaomimediaplayerlite.so`（静态 VLC 2.2 + FFmpeg）做引擎，
+重写 `mediaplayer` 的业务壳。目标是在镜像里替换 `/usr/bin/mediaplayer`，
+同时保持原厂 39 个 ubus 方法的契约不变。
+
+> 契约文档：`xiaoai-lx05/docs/MEDIAPLAYER-CONTRACT.md`
+> 反向工程脚本：`xiaoai-lx05/tools/ghidra/`
+
+## 目录
+
+```
+device/mediaplayer-shell/
+├── src/
+│   ├── shell.c           # 39 个 ubus 方法 + 状态 + 参数解析（片 1）
+│   └── compat_time64.c   # musl 1.2 → 1.1.16 的 __clock_gettime64 兼容
+├── probe/
+│   ├── probe_a.c         # 验证 libvlc_new + 单 URL 播放
+│   └── probe_b.c         # 验证双播放器同时输出
+├── third_party/
+│   ├── libubox/          # 与固件匹配的头文件（2016-02-26）
+│   ├── ubus/             # 与固件匹配的头文件（2016-01-26）
+│   ├── prebuilt/         # 由上述源码编译的静态库（见下）
+│   └── README.md         # 版本来源
+└── Makefile
+```
+
+## 构建
+
+```bash
+make          # 产出 mediaplayer-shell（ARM32, musl 动态, ~64KB）
+```
+
+- 交叉工具链：`xiaoai-lx05/firmware/arm-linux-musleabihf-cross`
+- `libubox/libubus` 静态链入（设备上的 `.so` 被 strip 掉 section header，`ld` 不能直接链接）
+- 运行时仍通过 `/var/run/ubus.sock` 与 ubusd 通信
+
+### 重建 third_party/prebuilt
+
+```bash
+# 1. 拉对应 commit 的源码
+git clone https://github.com/openwrt/libubox.git
+git -C libubox checkout 5326ce1046425154ab715387949728cfb09f4083
+git clone https://github.com/openwrt/ubus.git
+git -C ubus checkout 619f3a160de4f417226b69039538882787b3811c
+
+# 2. 编译 libubox 静态库
+TC=.../arm-linux-musleabihf-gcc
+for f in blob blobmsg uloop usock utils avl avl-cmp kvlist md5 base64 \
+         runqueue safe_list vlist ulog ustream; do
+  $TC -c -Os -fPIC -Ilibubox -o $f.o libubox/$f.c
+done
+ar rcs libubox.a *.o
+
+# 3. 编译 libubus 静态库
+for f in libubus libubus-obj libubus-req libubus-io libubus-sub; do
+  $TC -c -Os -fPIC -DUBUS_MAX_MSGLEN=1048576 \
+      '-DUBUS_UNIX_SOCKET="/var/run/ubus.sock"' \
+      -I. -Iubus -o u_$f.o ubus/$f.c
+done
+ar rcs libubus.a u_*.o
+```
+
+## 上机测试（不替换原厂）
+
+壳默认对象名是 `mediaplayer_shell`，可以和原厂 `mediaplayer` 并存：
+
+```bash
+scp mediaplayer-shell root@<speaker>:/tmp/
+ssh root@<speaker> '
+  start-stop-daemon -S -b -m -p /tmp/mps.pid -x /tmp/mediaplayer-shell
+  sleep 1
+  ubus list | grep mediaplayer
+  ubus call mediaplayer_shell player_get_play_status
+  ubus call mediaplayer_shell get_media_volume
+'
+```
+
+正式镜像里用 `-DMP_OBJECT_NAME='"mediaplayer"'` 编译，替换原厂二进制。
+
+## 当前进度
+
+- [x] 片 0：libVLC 初始化、单 URL 播放、双播放器同时输出（probe_a/probe_b 实测通过）
+- [x] 片 1：39 个 ubus 方法注册、只读状态、音量/循环读写、参数校验（实测通过）
+- [x] 片 2：引擎接入（play/pause/seek/stop）、状态回读（实测通过；seek 需用 int64 的 libvlc_time_t）
+- [x] 片 3：`play_music` payload 解析、索引/循环（实测通过）
+- [x] 片 4：列表热替换（APPEND/INSERT/REPLACE_ALL 均不打断当前播放，实测通过）
+- [x] 片 5a：TTS stash/restore（单播放器 + 单 stash 槽，实测通过）
+- [x] 片 5b：音量链（逐点实测 101 项映射表，ALSA 原始值落盘 / 恢复）、闹钟独立音量、audio_type 映射（实测通过）
+- [x] 片 6：直播暂停=停拉流/重发追边缘、内置非阻塞 HTTP 上报（事件/心跳/位置异常）
+- [x] 片 6d：引擎层重构为厂商 wrapper（`miplayer_create` 19 槽函数表）实测通过
+- [x] 片 7：兼容回归、`make release` 产出目标名 `mediaplayer`、镜像替换与回滚方案、NAS 端 `control: "custom"` 支持
+
+## 片 7：镜像替换与部署指南
+
+### 构建
+
+```bash
+# 开发测试用：产物 mediaplayer-shell，ubus 对象名 mediaplayer_shell
+make
+
+# 正式发布用：产物 mediaplayer，ubus 对象名 mediaplayer（与原厂完全一致）
+make release
+```
+
+### 写入固件镜像
+
+1. 把编译产物 `mediaplayer` 拷贝到固件工程的 rootfs：
+   ```bash
+   # 备份原厂二进制
+   cp /path/to/rootfs/usr/bin/mediaplayer /path/to/rootfs/usr/bin/mediaplayer.orig
+   # 放入壳
+   cp device/mediaplayer-shell/mediaplayer /path/to/rootfs/usr/bin/mediaplayer
+   chmod +x /path/to/rootfs/usr/bin/mediaplayer
+   ```
+2. 重新打包 squashfs 并刷机。
+
+### 回滚方案
+
+若需回滚到原厂播放器：
+- **镜像级**：恢复 `mediaplayer.orig` 为 `mediaplayer`，重新打包 squashfs 刷机；
+- **运行时热回滚（调试用）**：若在测试期间通过 bind mount 或 tmpfs 覆盖，直接 `umount /usr/bin/mediaplayer` 并 `/etc/init.d/mediaplayer restart` 即可。
+
+### 设备侧可选配置（内置状态上报）
+
+若使用内置推送上报（替代 `state_reporter.sh`）：
+在 `/data/etc/mediaplayer_shell.conf` 写入：
+
+```ini
+report_url=http://192.168.1.122:8907/api/device/state?speaker=living
+report_token=1First~Strike
+hb_play=15
+hb_idle=30
+seek_tol=3000
+```
+
+不写此文件时内置上报自动静默关闭，不影响播放功能。
+
+### NAS 服务端配置（`control: "custom"`）
+
+在 `~/.config/xiaoai-mb/config.json` 或 WebUI 设置页中：
+
+```json
+{
+  "id": "living",
+  "name": "客厅小爱",
+  "control": "custom",
+  "status_mode": "push",
+  "ssh_host": "192.168.1.201",
+  "ssh_user": "root"
+}
+```
+
+- `control: "custom"` 走 SSH 通道，默认 `status_mode: "push"`，并解锁壳的高级队列能力；
+- 校验要求同 `ssh`（必须配置 `ssh_host` 且有 SSH 凭据）。
+
+## 电视直播 OOM 结论（与原厂等价）
+
+- **现象**：播放高清视频 HLS 流（如供应商 CCTV relay 约 4Mbps h264，单 TS 分片 ~2.4MB/5s）时，进程在 VLC `prepare` 阶段 RSS 达 9.5–10.9MB，被 Linux 内核 OOM Killer 杀掉（SIGKILL 137）。
+- **对照证实**：原厂 `mediaplayer` 在播放同一流时同样在 RSS ~10.5MB 被 OOM Killer 终止；设备总内存 58MB，用户空间在稳态仅剩 ~2MB 物理空闲。
+- **结论**：这是**硬件与供应商高清流的物理上限**，非壳的缺陷；纯音频流（如本地 audio-only HLS，RSS 仅 6.0MB）可长时间稳定播放。
+- **推荐方案**：若需恢复电视直播功能，建议在 NAS 端用 ffmpeg 对电视流做纯音频（audio-only）转码中继后再送音箱。
+
+## 已知环境差异
+
+- **设备 musl 是 1.1.16**，工具链是 1.2（time64）：`compat_time64.c` 提供
+  `__clock_gettime64`，内部用设备 32 位 `clock_gettime` 转换。
+- 设备 `/lib/libubox.so`、`/lib/libubus.so` 被 strip 掉 section header，
+  无法作为链接输入；因此静态链入自己编译的同版本库。
+- 固件版本：1.82.10；ubus socket：`/var/run/ubus.sock`。

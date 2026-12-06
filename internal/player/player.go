@@ -62,7 +62,20 @@ type LoopSetter interface {
 	SetLoop(ctx context.Context) error
 }
 
-// WindowPayload 把一窗曲目编成 AIVS 标准 payload。
+// WindowAppender 是可选能力：把曲目以增量方式追加到现有设备窗口，不打断正在播放的曲目。
+// 仅定制 mediaplayer 壳支持（原厂播放器收到 APPEND 会跳到新加的第一首）。
+type WindowAppender interface {
+	AppendWindow(ctx context.Context, items []WindowTrack) error
+	InsertFrontWindow(ctx context.Context, items []WindowTrack) error
+}
+
+// WindowPayload 把一窗曲目编成 AIVS 标准 payload（默认 REPLACE_ALL 替换列表）。
+func WindowPayload(items []WindowTrack) string {
+	return WindowPayloadWithBehavior(items, "REPLACE_ALL")
+}
+
+// WindowPayloadWithBehavior 把曲目编成 AIVS 标准 payload，并支持指定 play_behavior
+// （REPLACE_ALL / APPEND / INSERT_FRONT）。
 //
 // 三个字段是实测出来的硬要求（详见 docs/MEDIA-ARCH.md §7.1.2）：
 //   - `audio_type` 必须是**顶层字符串 "MUSIC"**：不给/给错会被当 TTS，设备就不做
@@ -70,7 +83,10 @@ type LoopSetter interface {
 //   - `needs_loadmore` 必须 0：否则设备播完这批会去小米云端 loadmore，
 //     把小米自己的内容续进我们的队列；
 //   - `stream.url` 用我们自己的 locator，`authentication` 保持 false。
-func WindowPayload(items []WindowTrack) string {
+func WindowPayloadWithBehavior(items []WindowTrack, behavior string) string {
+	if behavior == "" {
+		behavior = "REPLACE_ALL"
+	}
 	list := make([]map[string]any, 0, len(items))
 	for i, it := range items {
 		list = append(list, map[string]any{
@@ -92,7 +108,7 @@ func WindowPayload(items []WindowTrack) string {
 	// 找不到就 "failed by no payload field" 直接返回（实测踩过）。
 	return mustJSON(map[string]any{
 		"payload": map[string]any{
-			"play_behavior":  "REPLACE_ALL",
+			"play_behavior":  behavior,
 			"audio_type":     "MUSIC",
 			"needs_loadmore": 0,
 			"audio_items":    list,
@@ -331,6 +347,41 @@ func (p *ubusSSHPlayer) SetLoop(ctx context.Context) error {
 	return p.run(ctx, fmt.Sprintf(
 		"ubus -t %d call mediaplayer player_set_loop '{\"type\":1,\"media\":\"%s\"}'",
 		p.timeout, p.media))
+}
+
+// AppendWindow 增量追加曲目到设备窗口末尾（play_behavior: APPEND）。
+// 仅定制 mediaplayer 壳生效；原厂播放器收到 APPEND 会跳转打断。
+func (p *ubusSSHPlayer) AppendWindow(ctx context.Context, items []WindowTrack) error {
+	return p.pushDelta(ctx, items, "APPEND")
+}
+
+// InsertFrontWindow 插入曲目到当前曲之后（play_behavior: INSERT_FRONT，添加到下一首播放）。
+func (p *ubusSSHPlayer) InsertFrontWindow(ctx context.Context, items []WindowTrack) error {
+	return p.pushDelta(ctx, items, "INSERT_FRONT")
+}
+
+func (p *ubusSSHPlayer) pushDelta(ctx context.Context, items []WindowTrack, behavior string) error {
+	if len(items) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(map[string]any{
+		"music": WindowPayloadWithBehavior(items, behavior),
+		"media": p.media,
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	if len(raw) < 6000 {
+		return p.run(ctx, fmt.Sprintf("ubus -t %d call mediaplayer player_play_music '%s'", p.timeout, raw))
+	}
+	remote := fmt.Sprintf(
+		`f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT INT TERM; cat > "$f" && ubus -t %d call mediaplayer player_play_music "$(cat "$f")"`,
+		p.timeout)
+	_, err = p.runOutInput(ctx, remote, raw)
+	return err
 }
 
 func (p *ubusSSHPlayer) Pause(ctx context.Context) error  { return p.operation("pause") }

@@ -1,0 +1,4 @@
+mediaplayer
+mediaplayer-shell
+*.o
+*.log

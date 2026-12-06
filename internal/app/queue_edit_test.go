@@ -22,6 +22,7 @@ type editPlayer struct {
 	resumes    int
 	stops      int
 	seeks      []int
+	nexts      int
 	wantWindow bool
 }
 
@@ -34,7 +35,10 @@ func (p *editPlayer) Resume(ctx context.Context) error {
 	p.resumes++
 	return nil
 }
-func (p *editPlayer) Next(ctx context.Context) error { return nil }
+func (p *editPlayer) Next(ctx context.Context) error {
+	p.nexts++
+	return nil
+}
 func (p *editPlayer) Prev(ctx context.Context) error { return nil }
 func (p *editPlayer) Stop(ctx context.Context) error {
 	p.stops++
@@ -98,8 +102,11 @@ func post(t *testing.T, h http.Handler, path string, body any) (int, map[string]
 	return w.Code, out
 }
 
-func TestQueueRemoveWhilePlayingRepushesWindow(t *testing.T) {
+// 播放中删除“后面的歌”：只标脏，不再立即重推整窗（否则当前曲会被打断）。
+// 推送模式在曲尾前换窗，新窗从下一首开始。
+func TestQueueRemoveUpcomingDefersRepush(t *testing.T) {
 	a, s, p := editSession(t, 6, true)
+	s.speaker.StatusMode = "push"
 	s.q.Jump(2)
 	s.q.MarkPlaying()
 	s.q.SyncPosition(30000, true)
@@ -108,8 +115,11 @@ func TestQueueRemoveWhilePlayingRepushesWindow(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("HTTP %d：%v", code, resp)
 	}
-	if len(p.pushes) != 1 {
-		t.Fatalf("播放中删队列后面的歌也应重推整窗，pushes=%d", len(p.pushes))
+	if len(p.pushes) != 0 {
+		t.Fatalf("删除后面的歌不该立即重推：pushes=%d", len(p.pushes))
+	}
+	if !s.windowDirtyState() {
+		t.Fatal("应标脏，等曲尾换窗")
 	}
 	if got := resp["index"]; got != float64(2) {
 		t.Fatalf("当前下标不该变：%v", got)
@@ -117,12 +127,49 @@ func TestQueueRemoveWhilePlayingRepushesWindow(t *testing.T) {
 	if got := resp["total"]; got != float64(5) {
 		t.Fatalf("总数应为 5：%v", got)
 	}
-	// 进度恢复：pushWindow 先归零，再 seek 回 30s（posBefore 是处理请求那一刻测的，允许毫秒误差）
-	if len(p.seeks) != 1 || p.seeks[0] < 29_000 || p.seeks[0] > 31_000 {
-		t.Fatalf("应 seek 回原进度，得到 %v", p.seeks)
+	if s.q.PositionMs() < 29000 {
+		t.Fatalf("编辑不该动进度：%d", s.q.PositionMs())
+	}
+
+	// 曲尾：换窗应从下一首开始（102 → 103），而不是重播当前曲。
+	s.q.SyncPosition(199_700, true)
+	s.windowEditTick(context.Background())
+	if len(p.pushes) != 1 {
+		t.Fatalf("曲尾应换窗一次，pushes=%d", len(p.pushes))
+	}
+	if got := p.pushes[0][0].SongID; got != 103 {
+		t.Fatalf("新窗应从下一首 103 开始，得到 %d", got)
+	}
+	if s.windowDirtyState() {
+		t.Fatal("换窗后脏标记应清掉")
+	}
+	if len(p.seeks) != 0 {
+		t.Fatalf("曲尾换窗不该再 seek：%v", p.seeks)
+	}
+}
+
+// 删除已播部分不影响设备未来要播的序列，连脏标记都不该有。
+func TestQueueRemovePlayedPartDoesNotDirty(t *testing.T) {
+	a, s, p := editSession(t, 5, true)
+	s.q.Jump(2)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(30000, true)
+
+	code, resp := post(t, a.Routes(), "/api/queue/remove?speaker=living", map[string]any{"index": 0})
+	if code != 200 {
+		t.Fatalf("HTTP %d：%v", code, resp)
+	}
+	if len(p.pushes) != 0 {
+		t.Fatalf("不该推窗：%d", len(p.pushes))
+	}
+	if s.windowDirtyState() {
+		t.Fatal("删已播部分不该标脏")
+	}
+	if got := resp["index"]; got != float64(1) {
+		t.Fatalf("当前下标应左移：%v", got)
 	}
 	if s.q.PositionMs() < 29000 {
-		t.Fatalf("队列位置没跟上：%d", s.q.PositionMs())
+		t.Fatalf("进度不该被重置：%d", s.q.PositionMs())
 	}
 }
 
@@ -258,11 +305,36 @@ func TestQueueMoveKeepsCurrentTrack(t *testing.T) {
 	if got := resp["index"]; got != float64(1) {
 		t.Fatalf("当前下标应左移一位：%v", got)
 	}
-	if len(p.pushes) != 1 || len(p.pushes[0]) != 4 {
-		t.Fatalf("应重推一窗 4 首：%v", p.pushes)
+	if len(p.pushes) != 0 {
+		t.Fatalf("排序不该立即重推：%v", p.pushes)
 	}
-	if len(p.seeks) != 1 || p.seeks[0] < 7_900 || p.seeks[0] > 8_200 {
-		t.Fatalf("应 seek 回 8s：%v", p.seeks)
+	if !s.windowDirtyState() {
+		t.Fatal("动到当前曲之后的顺序应标脏")
+	}
+	if s.q.PositionMs() < 7_000 {
+		t.Fatalf("进度不该被重置：%d", s.q.PositionMs())
+	}
+}
+
+// 只在已播部分内部重排：设备未来序列不变，不标脏。
+func TestQueueMovePlayedPartDoesNotDirty(t *testing.T) {
+	a, s, p := editSession(t, 5, true)
+	s.q.Jump(3)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(5000, true)
+
+	code, resp := post(t, a.Routes(), "/api/queue/move?speaker=living", map[string]any{"from": 0, "to": 1})
+	if code != 200 {
+		t.Fatalf("HTTP %d：%v", code, resp)
+	}
+	if len(p.pushes) != 0 {
+		t.Fatalf("不该推窗：%v", p.pushes)
+	}
+	if s.windowDirtyState() {
+		t.Fatal("只动已播部分不该标脏")
+	}
+	if got := resp["index"]; got != float64(3) {
+		t.Fatalf("当前下标不变：%v", got)
 	}
 }
 
@@ -316,5 +388,163 @@ func TestSeekWhilePausedKeepsPaused(t *testing.T) {
 	}
 	if v.PositionMs < 59_000 {
 		t.Fatalf("位置没落到目标：%d", v.PositionMs)
+	}
+}
+
+// 播放中“添加到下一首”：立即生效的是权威队列，设备窗口等曲尾再换。
+func TestEnqueueNextDefersAndAppliesAtBoundary(t *testing.T) {
+	_, s, p := editSession(t, 4, true)
+	s.speaker.StatusMode = "push"
+	s.q.Jump(0)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(10_000, true)
+
+	added := netease.Track{ID: 900, Name: "新下一首", Duration: 200_000}
+	if err := s.Enqueue(context.Background(), []netease.Track{added}, true); err != nil {
+		t.Fatalf("入队失败：%v", err)
+	}
+	if len(p.pushes) != 0 {
+		t.Fatalf("入队不该立即重推：%d", len(p.pushes))
+	}
+	if cur, idx, _ := s.q.Current(); cur.ID != 100 || idx != 0 {
+		t.Fatalf("当前曲不该变：id=%d idx=%d", cur.ID, idx)
+	}
+	if next, ok := s.q.At(1); !ok || next.ID != 900 {
+		t.Fatalf("队列里下一首应为 900，得到 %+v", next)
+	}
+	if !s.windowDirtyState() {
+		t.Fatal("入队应标脏")
+	}
+
+	// 曲尾换窗：新窗第一首就是刚加的歌，当前曲不重播。
+	s.q.SyncPosition(199_700, true)
+	s.windowEditTick(context.Background())
+	if len(p.pushes) != 1 {
+		t.Fatalf("曲尾应换窗一次：%d", len(p.pushes))
+	}
+	if got := p.pushes[0][0].SongID; got != 900 {
+		t.Fatalf("新窗第一首应为 900，得到 %d", got)
+	}
+	if s.windowDirtyState() {
+		t.Fatal("换窗后应清脏")
+	}
+}
+
+// 轮询模式：不按本地估算截曲尾，等设备自己换歌后再重推。
+func TestQueueEditPollModeWaitsForTrackChange(t *testing.T) {
+	_, s, p := editSession(t, 4, true)
+	s.q.Jump(0)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(10_000, true)
+
+	added := netease.Track{ID: 900, Name: "新下一首", Duration: 200_000}
+	if err := s.Enqueue(context.Background(), []netease.Track{added}, true); err != nil {
+		t.Fatalf("入队失败：%v", err)
+	}
+	// 位置已经到曲尾，但轮询模式不主动换窗
+	s.q.SyncPosition(199_700, true)
+	s.windowEditTick(context.Background())
+	if len(p.pushes) != 0 {
+		t.Fatalf("轮询模式不该按本地估算推窗：%d", len(p.pushes))
+	}
+
+	// 设备走进了旧窗口的下一首（101）：应以队列为准重推，从 900 开始，
+	// 不能把 101 认领成当前曲（那样 900 就被跳过了）。
+	s.syncWithDevice(context.Background(), player.DeviceStatus{Status: 1, AudioID: "101", Position: 500})
+	if len(p.pushes) != 1 {
+		t.Fatalf("设备换歌后应重推：%d", len(p.pushes))
+	}
+	if got := p.pushes[0][0].SongID; got != 900 {
+		t.Fatalf("应重推到新下一首 900，得到 %d", got)
+	}
+	if cur, _, _ := s.q.Current(); cur.ID != 900 {
+		t.Fatalf("当前曲应切到 900，得到 %d", cur.ID)
+	}
+	if s.windowDirtyState() {
+		t.Fatal("重推后应清脏")
+	}
+}
+
+// 脏状态下点“下一首”：不能用设备 next（会掉进旧窗口），要按新队列重推。
+func TestNextWithDirtyRepushesInsteadOfDeviceNext(t *testing.T) {
+	_, s, p := editSession(t, 4, true)
+	s.q.Jump(0)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(10_000, true)
+	if err := s.Enqueue(context.Background(), []netease.Track{{ID: 900, Name: "新下一首", Duration: 200_000}}, true); err != nil {
+		t.Fatalf("入队失败：%v", err)
+	}
+
+	if err := s.next(context.Background()); err != nil {
+		t.Fatalf("next 失败：%v", err)
+	}
+	if p.nexts != 0 {
+		t.Fatalf("脏窗口下不该走设备 next：%d 次", p.nexts)
+	}
+	if len(p.pushes) != 1 {
+		t.Fatalf("应重推新窗：%d", len(p.pushes))
+	}
+	if got := p.pushes[0][0].SongID; got != 900 {
+		t.Fatalf("应从 900 开始，得到 %d", got)
+	}
+	if cur, _, _ := s.q.Current(); cur.ID != 900 {
+		t.Fatalf("当前曲应为 900，得到 %d", cur.ID)
+	}
+}
+
+// 暂停中入队 + 恢复：重推窗口并跳回原进度，不能在暂停时就出声。
+func TestEnqueueWhilePausedRepushesOnResume(t *testing.T) {
+	a, s, p := editSession(t, 3, true)
+	s.q.Jump(1)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(20_000, true)
+	s.q.MarkPaused()
+
+	if err := s.Enqueue(context.Background(), []netease.Track{{ID: 900, Name: "新歌", Duration: 200_000}}, true); err != nil {
+		t.Fatalf("入队失败：%v", err)
+	}
+	if len(p.pushes) != 0 {
+		t.Fatalf("暂停中不该推窗：%d", len(p.pushes))
+	}
+	code, resp := post(t, a.Routes(), "/api/resume?speaker=living", nil)
+	if code != 200 {
+		t.Fatalf("resume HTTP %d：%v", code, resp)
+	}
+	if len(p.pushes) != 1 {
+		t.Fatalf("恢复时应重推：%d", len(p.pushes))
+	}
+	if len(p.seeks) != 1 || p.seeks[0] != 20_000 {
+		t.Fatalf("应跳回 20s：%v", p.seeks)
+	}
+	if p.resumes != 0 {
+		t.Fatal("窗口变了不该走 player.Resume")
+	}
+}
+
+// 编辑只影响更后面的顺序时，设备恰好走到“正确的下一首”，不该为了重建窗口
+// 把它打断（poll 模式更明显：重推会让这首歌从头再放一遍）。
+func TestDirtyWindowDefersWhenDeviceOnQueueNext(t *testing.T) {
+	a, s, p := editSession(t, 5, true)
+	s.q.Jump(0)
+	s.q.MarkPlaying()
+	s.q.SyncPosition(10_000, true)
+	// 把 103 挪到 104 后面：下一首仍是 101，只有更后面变了。
+	code, resp := post(t, a.Routes(), "/api/queue/move?speaker=living", map[string]any{"from": 3, "to": 4})
+	if code != 200 {
+		t.Fatalf("HTTP %d：%v", code, resp)
+	}
+	if !s.windowDirtyState() {
+		t.Fatal("应标脏")
+	}
+
+	s.syncWithDevice(context.Background(), player.DeviceStatus{Status: 1, AudioID: "101", Position: 300})
+	if len(p.pushes) != 0 {
+		t.Fatalf("设备走到的正是下一首，不该重推：%d", len(p.pushes))
+	}
+	if cur, _, _ := s.q.Current(); cur.ID != 101 {
+		t.Fatalf("应正常认领 101，得到 %d", cur.ID)
+	}
+	if !s.windowDirtyState() {
+		t.Fatal("脏标记应保留到下一次换歌")
 	}
 }

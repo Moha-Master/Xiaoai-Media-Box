@@ -105,3 +105,27 @@ docs/                  设备侧协议调研记录
    建议 `chmod 600 /data/etc/state_reporter.conf`（里面现在有密码）；
 3. **开机自启**：将仓库内 `scripts/state_reporter.initd` 放置到音箱的文件系统中 `/etc/init.d/state_reporter`，
    再 `ln -s ../init.d/state_reporter /etc/rc.d/S78state_reporter`。
+
+### 使用增强版 mediaplayer
+
+项目在 `device/mediaplayer-shell/` 中提供了一个完全兼容原厂的自研业务壳，用于替换固件镜像内的 `/usr/bin/mediaplayer`。
+
+它复用厂商底层解码库 `libxiaomimediaplayerlite.so`，具有以下增强特性：
+- **无感动态加歌与插播**：支持列表 `APPEND` 追加和 `INSERT_FRONT` 插播，在不打断当前播放曲目的前提下即时更新播放列表；
+- **纯净低开销**：不主动干预系统级麦克风与指示灯服务，完美适配已接入 Home Assistant 语音卫星（如 `ha-agent`）的定制固件，常驻内存仅约 7.5MB；
+- **内置轻量上报**：自带非阻塞 HTTP 状态推送（心跳、切歌、按键感知），可直接替代外部的 `state_reporter.sh` 脚本。
+
+#### 启用步骤
+
+1. **编译产物**：
+   在 `device/mediaplayer-shell/` 下执行 `make release`，生成面向生产镜像的二进制产物 `mediaplayer`（ubus 对象名保持与原厂一致的 `mediaplayer`）。
+2. **刷入固件**：
+   将编译产物替换固件 rootfs 中的 `/usr/bin/mediaplayer`，重新打包 squashfs 并刷入音箱系统（详见 `device/mediaplayer-shell/README.md`）。
+3. **（可选）配置内置状态上报**：
+   若希望免去常驻 shell 脚本直接由播放器推送状态，在音箱 `/data/etc/mediaplayer_shell.conf` 写入：
+   ```ini
+   report_url=http://<服务端IP>:<端口>/api/device/state?speaker=<音箱ID>
+   report_token=<访问密码>
+   ```
+4. **服务端设置**：
+   在 WebUI 设置页（或 `config.json`）中，将该音箱的控制方式设为 `control: "custom"`（自动启用 `push` 上报与动态推窗快路径）。

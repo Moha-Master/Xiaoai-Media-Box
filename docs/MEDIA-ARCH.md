@@ -572,6 +572,7 @@ http://m702.music.126.net/20261120223305/<32字节签名>/...mp3
 | 静音 | 设备没有独立 mute 接口 | 用 `player_set_volume 0` + 服务端记住原值。台账 §5.1 里的 `set_player_quiet{quiet}` 语义没验证（更像“安静模式”，会连提示音/播报一起管），不敢拿来做播放静音 |
 | 整窗续播 | `player_play_music` 的 `startOffset` | ❌ **被忽略**（45000 / 45 都无效，一律从 0 开始） |
 | 重推后 seek | `player_set_positon` 紧跟 `player_play_music` | ⚠ 会被**静默忽略**（ubus 照样回 code 0），所以要回读位置、没到位就重试（`seekVerified`） |
+| TTS 打断后的续播 | 设备内部通道 stash/restore（`media=mibrain` 压住 `media=common`） | ⚠ **固件内部行为，不是可调用接口**：只能观察到 TTS 结束后 `common` 通道被恢复；文档没有“带位置起播”的协议，`startOffset` 也实测无效，所以服务端无法指定回到第几秒。直播 URL 没有暂停态可恢复，TTS 过后一般停在 `status=0`，需要用户重播（见 `docs/LIVE-FAULT.md`） |
 | 收藏 | 网易云 `/api/radio/like`（`os=pc` cookie） | ✅ 加/取消都生效；`/weapi/song/like/get` 拿全量喜欢列表（2 分钟 TTL，异步刷新） |
 | 歌词 | 网易云 `/api/song/lyric`（linuxapi） | ✅ LRC 解析；一行多时间戳、逗号毫秒都吃；无词的歌安静返回空 |
 
@@ -585,8 +586,10 @@ http://m702.music.126.net/20261120223305/<32字节签名>/...mp3
   `text`（那是“可写输入框”语义），state 就是当前这一行。时间轴在 `musicd` 算
   （它本来就有进度，探针每 `status_poll` 秒纠偏），HA 每 3 秒取一次当前行，
   不参与时间推算，避免两边时钟漂移。
-- **入队不能打断当前曲**：所以 `/api/enqueue` 在整窗模式下是
-  “改队列 → 重推整窗 → 带确认的 seek 补回位置”。
+- **入队不能打断当前曲**：设备又没有“不打断当前曲地改列表”的接口
+  （`APPEND` 实测也会跳到新追加的第一首），所以 `/api/enqueue` 与队列增删改
+  一律**不立即推窗**：只改权威队列并标脏，推送模式在曲尾前换窗（新窗从下一首
+  开始）、轮询模式等设备换歌后再推，详见 `internal/app/queue_edit.go`。
 
 ### 8.4.3 原厂同步策略实测（2026-11-20，客厅机 + 米家 app 实机操作）
 

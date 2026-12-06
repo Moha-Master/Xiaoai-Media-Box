@@ -1,0 +1,43 @@
+#ifndef MP_QUEUE_H
+#define MP_QUEUE_H
+
+#define QT_MAX 200
+#define QT_URL_MAX 512
+#define QT_ID_MAX 96
+#define QT_NAME_MAX 96
+
+struct qtrack {
+    char audio_id[QT_ID_MAX];
+    char url[QT_URL_MAX];
+    char name[QT_NAME_MAX];
+    char album_id[64];
+    int duration_ms;
+    int media_type;
+};
+
+struct queue {
+    struct qtrack items[QT_MAX];
+    int count;
+    int index;
+    int loop_type; /* 0 SINGLE / 1 LIST / 2 SEQUENCE / 3 RANDOM */
+};
+
+void queue_init(struct queue *q);
+
+/* 解析 player_play_music 的 music JSON，按 behavior 更新队列。
+ * behavior: REPLACE_ALL / APPEND / INSERT_FRONT（缺省按 REPLACE_ALL）。
+ * 返回解析到的曲目数；<0 失败。 */
+int queue_apply_payload(struct queue *q, const char *music, const char *behavior);
+
+/* 当前曲的 URL；没有返回 NULL。 */
+const char *queue_current_url(struct queue *q);
+
+/* 移动索引。返回 0 成功，-1 无下一首（SEQUENCE 到末尾）。 */
+int queue_next(struct queue *q);
+int queue_prev(struct queue *q);
+int queue_set_index(struct queue *q, int idx);
+
+/* REPLACE_ALL 时按 audio_id 找回当前曲的新位置；找不到返回 -1。 */
+int queue_find_audio_id(struct queue *q, const char *audio_id);
+
+#endif

@@ -32,7 +32,8 @@ func MigrateSSHKeys(cfg *config.Config) {
 	changed := 0
 	for i := range cfg.Speakers {
 		sp := &cfg.Speakers[i]
-		if strings.ToLower(sp.Control) != "ssh" || sp.SSHKey == "" {
+		ctl := strings.ToLower(sp.Control)
+		if (ctl != "ssh" && ctl != "custom") || sp.SSHKey == "" {
 			continue
 		}
 		keyPath := sp.SSHKey

@@ -6,7 +6,7 @@
 | GET | `/healthz` | 存活 + `version`/`api` + 登录状态 + 播放器类型 |
 | GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段；设备推送静默超时时 `unreachable=true`；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
 | GET | `/api/queue` | **完整队列**（`tracks[]` + 当前下标），WebUI / HA 浏览用 |
-| POST | `/api/queue/remove` | 删除第 N 首：`{"index":5}`；`{"all":true}` = 清空并停止。播放中会重推整窗并 seek 回原进度，暂停中只记标记、等 `/api/resume` 再同步（**不会突然出声**） |
+| POST | `/api/queue/remove` | 删除第 N 首：`{"index":5}`；`{"all":true}` = 清空并停止。播放中**不打断当前曲**：只标脏，推送模式在曲尾换窗、轮询模式等设备换歌后同步；暂停中只记标记、等 `/api/resume` 再同步（**不会突然出声**） |
 | POST | `/api/queue/move` | 重排：`{"from":8,"to":2}`（`to` 是移动后的下标）。当前曲身份不变，设备侧同步规则同上 |
 | GET | `/api/device` | 设备真相 + 队列摘要（`probe` / `audio_id` / `position_ms` / `last_error`） |
 | GET | `/api/search?q=&limit=&type=` | 搜索（不建队列）。`type=song`（默认，响应与旧版逐字节兼容）/ `playlist` / `artist` / `album` |
@@ -22,7 +22,7 @@
 | GET | `/api/user/playlists` | 我的歌单列表（只读，WebUI 侧栏 / HA 浏览树用） |
 | GET | `/api/account` | 账号信息 |
 | POST | `/api/play` | 建队列并播放，body 五选一：`{"query"}` `{"playlist_id"}` `{"album_id"}` `{"song_ids":[]}` `{"daily":true}` |
-| POST | `/api/enqueue` | 加歌但**不打断当前曲**：body 同 `/api/play`，`"next":true` 插到当前曲后面，否则加到队尾 |
+| POST | `/api/enqueue` | 加歌但**不打断当前曲**：body 同 `/api/play`，`"next":true` 插到当前曲后面，否则加到队尾。队列立即生效，设备侧窗口在曲尾（推送模式）或设备换歌（轮询模式）时重建 |
 | POST | `/api/hotmode` | **心动模式**：`{"seed":"current"\|"liked"\|<歌曲id>}`，拉一批推荐**替换**当前队列并从种子开始播；之后无限续杯（见下） |
 | POST | `/api/hotmode/stop` | 退出心动模式（回到普通列表播放）；停止原因会写进 `/api/state` 的 `hotmode.stop_reason` |
 | POST | `/api/jump` | 跳到队列第 N 首：`{"index":0}` |

@@ -17,7 +17,7 @@ var (
 	}
 	validLoop       = map[string]bool{"none": true, "list": true, "single": true, "shuffle": true}
 	validStreamMode = map[string]bool{"redirect": true, "proxy": true}
-	validControl    = map[string]bool{"ssh": true, "cloud": true, "noop": true}
+	validControl    = map[string]bool{"ssh": true, "cloud": true, "custom": true, "noop": true}
 	validStatusMode = map[string]bool{"cloud": true, "push": true, "ssh": true, "none": true}
 )
 
@@ -98,8 +98,8 @@ func (c Config) Validate() error {
 		if sp.StatusMode != "" && !validStatusMode[sp.StatusMode] {
 			add("%s（%s）的 status_mode=%q 不支持（cloud / push / ssh / none）", where, sp.Name, sp.StatusMode)
 		}
-		if sp.Control == "ssh" && strings.TrimSpace(sp.SSHHost) == "" {
-			add("%s（%s）选择 ssh 但缺少 ssh_host", where, sp.Name)
+		if (sp.Control == "ssh" || sp.Control == "custom") && strings.TrimSpace(sp.SSHHost) == "" {
+			add("%s（%s）选择 %s 但缺少 ssh_host", where, sp.Name, sp.Control)
 		}
 		if sp.StatusPoll < -1 {
 			add("%s（%s）的 status_poll=%d 不合法（-1 关闭，0 按默认，其余为秒）", where, sp.Name, sp.StatusPoll)

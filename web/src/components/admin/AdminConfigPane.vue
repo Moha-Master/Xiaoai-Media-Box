@@ -115,6 +115,7 @@ const streamModeOptions = [
 const controlOptions = [
   { title: '小米云端控制 (cloud - 官方通道，免 SSH/免破解固件)', value: 'cloud' },
   { title: '局域网 SSH 控制 (ssh - ubus 指令，需音箱 root)', value: 'ssh' },
+  { title: '定制播放器 (custom - 替换了原厂 mediaplayer 的固件，免轮询/增强队列)', value: 'custom' },
 ]
 
 const statusModeOptions = [
@@ -170,7 +171,7 @@ function openEditSpeaker(idx: number) {
   const target = form.value.speakers[idx]
   speakerForm.value = {
     ...target,
-    status_mode: target.status_mode || (target.control === 'ssh' ? 'ssh' : 'cloud'),
+    status_mode: target.status_mode || (target.control === 'custom' ? 'push' : target.control === 'ssh' ? 'ssh' : 'cloud'),
     use_window: target.use_window ?? true,
     status_poll: target.status_poll ?? 0,
     poll_burst: target.poll_burst ?? 0,
@@ -185,7 +186,7 @@ function saveSpeaker() {
   const sp = { ...speakerForm.value }
   sp.id = sp.id.trim()
   sp.name = sp.name.trim() || sp.id
-  if (sp.control === 'ssh') {
+  if (sp.control === 'ssh' || sp.control === 'custom') {
     sp.media = sp.media || 'common'
   } else if (sp.control === 'cloud') {
     sp.media = sp.media || 'app_ios'
@@ -231,8 +232,8 @@ async function submitConfig() {
       return
     }
     seenIds.add(sp.id)
-    if (sp.control === 'ssh' && !sp.ssh_host?.trim()) {
-      player.error = `音箱 ${sp.name} 选择了 SSH 控制，但未填写 SSH 目标主机`
+    if ((sp.control === 'ssh' || sp.control === 'custom') && !sp.ssh_host?.trim()) {
+      player.error = `音箱 ${sp.name} 选择了 ${sp.control === 'custom' ? '定制' : 'SSH'} 控制，但未填写 SSH 目标主机`
       return
     }
   }
@@ -426,8 +427,8 @@ async function submitConfig() {
           >
             <div class="d-flex align-center justify-space-between flex-wrap ga-2">
               <div class="d-flex align-center ga-2 min-w-0">
-                <v-avatar size="28" :color="sp.control === 'ssh' ? 'accent' : sp.control === 'cloud' ? 'primary' : 'surface-variant'">
-                  <v-icon size="16" :icon="sp.control === 'ssh' ? '$device' : sp.control === 'cloud' ? '$phone' : '$musicNote'" />
+                <v-avatar size="28" :color="sp.control === 'custom' ? 'secondary' : sp.control === 'ssh' ? 'accent' : sp.control === 'cloud' ? 'primary' : 'surface-variant'">
+                  <v-icon size="16" :icon="sp.control === 'custom' ? '$laptop' : sp.control === 'ssh' ? '$device' : sp.control === 'cloud' ? '$phone' : '$musicNote'" />
                 </v-avatar>
                 <div>
                   <div class="text-body-medium font-weight-medium">
@@ -437,6 +438,9 @@ async function submitConfig() {
                   <div class="text-caption mb-dim d-flex align-center flex-wrap ga-1 mt-0-5">
                     <span v-if="sp.control === 'cloud'">
                       云端通道 · {{ sp.device_id || '（自动匹配在线音箱）' }} · 通道: {{ sp.media || 'app_ios' }}
+                    </span>
+                    <span v-else-if="sp.control === 'custom'">
+                      定制固件 · 目标: {{ sp.ssh_host || '—' }} · 通道: {{ sp.media || 'common' }}
                     </span>
                     <span v-else-if="sp.control === 'ssh'">
                       SSH 局域网 · 目标: {{ sp.ssh_host || '—' }} · 通道: {{ sp.media || 'common' }}
@@ -578,8 +582,8 @@ async function submitConfig() {
               </v-col>
             </template>
 
-            <!-- SSH 专属配置 -->
-            <template v-if="speakerForm.control === 'ssh'">
+            <!-- SSH / 定制固件 专属配置 -->
+            <template v-if="speakerForm.control === 'ssh' || speakerForm.control === 'custom'">
               <v-col cols="12" md="6">
                 <v-text-field
                   v-model="speakerForm.ssh_host"

@@ -348,7 +348,7 @@ export interface Account {
 export interface SpeakerConfig {
   id: string
   name: string
-  control: 'cloud' | 'ssh' | 'noop' | string
+  control: 'cloud' | 'ssh' | 'custom' | 'noop' | string
   status_mode?: 'cloud' | 'push' | 'ssh' | 'none' | string
   device_id?: string
   ssh_host?: string
