@@ -657,7 +657,17 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
     PARSE(pol_operation, __O_MAX);
     if (!tb[O_MEDIA] || !tb[O_ACTION]) { reply_code(ctx, req, 1); return 0; }
     const char *act = blobmsg_get_string(tb[O_ACTION]);
+    const char *media = blobmsg_get_string(tb[O_MEDIA]);
     if (!act || !*act) { reply_code(ctx, req, 2); return 0; }
+
+    /* 原厂契约（MEDIAPLAYER-CONTRACT.md §4）：
+     * AIVS 或语音 Agent 发起多轮连续追问对话时，通知麦克风阵列开麦。 */
+    if (!strcmp(media, "expectSpeech") || !strcmp(act, "expectSpeech")) {
+        system("ubus -t 1 call pnshelper event_notify '{\"src\":0,\"event\":0}' >/dev/null 2>&1 &");
+        reply_code(ctx, req, 0);
+        return 0;
+    }
+
     if (!strcasecmp(act, "pause")) {
         if (g_direct && url_is_live(g_cur_url)) {
             /* 直播暂停 = 停拉流（不是把流冻在缓冲位置） */
@@ -816,6 +826,43 @@ static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
     return 0;
 }
 
+static void play_volume_tts(int pct) {
+    char text[128];
+    snprintf(text, sizeof(text), "好的，音量调到百分之%d", pct);
+    char cmd[256];
+    snprintf(cmd, sizeof(cmd), "ubus -t 2 call mibrain text_to_speech '{\"text\":\"%s\"}' 2>/dev/null", text);
+    FILE *p = popen(cmd, "r");
+    if (!p) return;
+    char buf[512] = "";
+    size_t n = fread(buf, 1, sizeof(buf) - 1, p);
+    pclose(p);
+    buf[n] = 0;
+
+    char *p1 = strstr(buf, "\\\"path\\\":");
+    if (!p1) p1 = strstr(buf, "\"path\":");
+    if (!p1) return;
+    char *u1 = strchr(p1, 'h');
+    if (!u1) return;
+    char url[256] = "";
+    int ui = 0;
+    while (*u1 && *u1 != '\"' && *u1 != '\\' && ui < (int)sizeof(url) - 1) {
+        url[ui++] = *u1++;
+    }
+    url[ui] = 0;
+    if (url[0]) {
+        overlay_start(url, 0, "volume_tts");
+    }
+}
+
+static void trigger_volume_feedback(int silence) {
+    /* 亮起单灯音量光效（LX05 是单灯硬件，原厂单灯型号按键/音量灯效为 12，1 秒自动消隐） */
+    system("export LED_PARENT=player; /bin/show_led 12 >/dev/null 2>&1 &");
+    /* 播放音量短提示音（独立 qplayer 通道，notifyvol 随媒体音量同值联动） */
+    if (!silence) {
+        system("ubus -t 1 call qplayer play '{\"play\":\"/usr/share/common_sound/volume.opus\"}' >/dev/null 2>&1 &");
+    }
+}
+
 static int h_set_volume(struct ubus_context *ctx, struct ubus_object *obj,
                         struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
     (void)obj; (void)method;
@@ -840,6 +887,16 @@ static int h_set_volume(struct ubus_context *ctx, struct ubus_object *obj,
         volume_set_night_percent(v);
     else
         volume_set_percent(v);
+    int silence = tb[V_SILENCE] ? blobmsg_get_bool(tb[V_SILENCE]) : 0;
+    if (!strcmp(media, "mibrain") && !silence) {
+        /* 原厂契约（MEDIAPLAYER-CONTRACT.md §8.1）：
+         * 语音控制来源（media="mibrain"）调音时，通过 TTS 人声播报档位词 */
+        play_volume_tts(v);
+        system("export LED_PARENT=player; /bin/show_led 12 >/dev/null 2>&1 &");
+    } else {
+        /* 常规按键 / 远程调音：提示音（跟随媒体音量同值）+ 单灯音量光弧 */
+        trigger_volume_feedback(silence);
+    }
     schedule_persist_volume();
     reply_code(ctx, req, 0);
     return 0;
@@ -865,6 +922,7 @@ static int h_set_cont_volume(struct ubus_context *ctx, struct ubus_object *obj,
         volume_set_night_percent(st.volume);
     else
         volume_set_percent(st.volume);
+    trigger_volume_feedback(0);
     schedule_persist_volume();
     reply_code(ctx, req, 0);
     return 0;
@@ -894,6 +952,8 @@ static int h_modify_volume(struct ubus_context *ctx, struct ubus_object *obj,
         volume_set_night_percent(st.volume);
     else
         volume_set_percent(st.volume);
+    int silence = tb[MV_SILENCE] ? blobmsg_get_bool(tb[MV_SILENCE]) : 0;
+    trigger_volume_feedback(silence);
     schedule_persist_volume();
     reply_code(ctx, req, 0);
     return 0;

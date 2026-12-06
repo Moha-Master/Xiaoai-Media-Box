@@ -66,9 +66,18 @@ static int read_mixer_value(const char *name) {
 static void set_mixer_raw(const char *name, int raw) {
     if (raw < 0) raw = 0;
     if (raw > 255) raw = 255;
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd),
-             "amixer -c %s cset name=%s %d >/dev/null 2>&1", CARD, name, raw);
+    char cmd[256];
+    if (!strcmp(name, MIXER)) {
+        /* 原厂契约（MEDIA-ARCH.md §8.4.9）：notifyvol 同步跟随 mysoftvol，
+         * 确保提示音/TTS 的音量随当前媒体音量同值联动变化 */
+        snprintf(cmd, sizeof(cmd),
+                 "amixer -c %s cset name=mysoftvol %d >/dev/null 2>&1; "
+                 "amixer -c %s cset name=notifyvol %d >/dev/null 2>&1",
+                 CARD, raw, CARD, raw);
+    } else {
+        snprintf(cmd, sizeof(cmd),
+                 "amixer -c %s cset name=%s %d >/dev/null 2>&1", CARD, name, raw);
+    }
     system(cmd);
 }
 
