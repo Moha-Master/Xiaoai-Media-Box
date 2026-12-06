@@ -116,12 +116,15 @@ func (s *Session) stateSig() string {
 			}
 		}
 	}
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d",
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
 		playErrSong, playErr,
 		liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveNowTitle, liveDisplay,
-		s.intentApplied.Load())
+		s.intentApplied.Load(),
+		// 当前曲重放序号：单曲循环/单曲队列绕回时 id、index、playing 全都不变，
+		// 只有它会变——少了它 HA 收不到「从头开始」这一帧，进度条会加过曲尾。
+		s.q.Epoch())
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。

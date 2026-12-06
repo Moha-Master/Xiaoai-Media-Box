@@ -42,7 +42,20 @@ type Queue struct {
 	playing bool
 	started time.Time // 当前曲开始时间（playing 时有效）
 	basePos int       // 进入当前曲前已累计的毫秒（暂停/切歌用）
+	// epoch 是「当前曲重放序号」：进度大幅倒退（设备侧绕回/单曲循环重放/
+	// 用户往回拖）或自然播完原地重放时 +1。
+	//
+	// 这些场景里 id / index / total / playing 全都不变，而 stateSig 只认这些字段，
+	// 于是 SSE 一帧都不推；HA 的 media_position 是「锚点 + 本地墙上时间插值」，
+	// 没有新帧就永远不重新锚定 → 3 分钟的歌循环 3 遍，进度条显示 9:00/3:00
+	// （2026-12-06 实测，WebUI 因为没有新帧同样只能靠猜）。带上 epoch 就能在
+	// 每次重放时推一帧新位置。
+	epoch uint64
 }
+
+// 判定「进度倒退」的容差：设备回读有采样延迟、播放又有小幅缓冲抖动，
+// 3 秒以内的倒退视为噪声；再大就只可能是绕回/重放/手动往回拖。
+const restartBackToleranceMs = 3000
 
 func NewQueue(loop LoopMode) *Queue {
 	return &Queue{loop: loop}
@@ -156,6 +169,7 @@ func (q *Queue) Move(delta int, natural bool) (netease.Track, int, bool) {
 	if len(q.tracks) == 0 {
 		return netease.Track{}, -1, false
 	}
+	prevIndex := q.index
 	switch {
 	case natural && q.loop == LoopSingle:
 		// 单曲循环：原地重放（手动 next/prev 不受影响）
@@ -188,6 +202,11 @@ func (q *Queue) Move(delta int, natural bool) (netease.Track, int, bool) {
 		q.index = next
 	default:
 		q.index = Wrap(q.index+delta, len(q.tracks))
+	}
+	if natural && q.index == prevIndex {
+		// 播完又落回同一首（单曲循环、随机但只有一首、列表循环且只有一首）：
+		// 换个 epoch，签名才会变，HA/WebUI 才收得到「进度已归零」这一帧。
+		q.epoch++
 	}
 	q.playing = false
 	q.basePos = 0
@@ -262,13 +281,20 @@ func (q *Queue) MoveAt(from, to int) (int, bool) {
 }
 
 // Jump 直接跳到某首。
+//
+// 跳到**当前这首**等于从头重放：id/index 都不变，只有 epoch 能表达这次重启
+// （别的地方靠它把新位置推给 HA/WebUI）。
 func (q *Queue) Jump(index int) (netease.Track, int, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.tracks) == 0 {
 		return netease.Track{}, -1, false
 	}
+	prevIndex := q.index
 	q.index = Wrap(index, len(q.tracks))
+	if q.index == prevIndex {
+		q.epoch++
+	}
 	q.playing = false
 	q.basePos = 0
 	q.started = time.Time{}
@@ -316,11 +342,22 @@ func (q *Queue) PositionMs() int {
 
 // SyncPosition 用设备回报的位置纠偏。设备的 position 是权威值，
 // 我们只是把它变成“从这个位置开始以本地时钟继续走”。
+//
+// 大幅倒退 = 这首歌从头开始了（设备侧绕回、单曲循环重放、用户往回拖）：
+// 队列指针没动，id/index/playing 都不会变，只有 epoch 能把这个事件带进
+// SSE 签名，否则 HA 的进度条会一路加过曲尾（见 epoch 字段注释）。
 func (q *Queue) SyncPosition(posMs int, playing bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if posMs < 0 {
 		posMs = 0
+	}
+	prev := q.basePos
+	if q.playing && !q.started.IsZero() {
+		prev += int(time.Since(q.started).Milliseconds())
+	}
+	if posMs+restartBackToleranceMs < prev {
+		q.epoch++
 	}
 	q.basePos = posMs
 	q.playing = playing
@@ -329,6 +366,13 @@ func (q *Queue) SyncPosition(posMs int, playing bool) {
 	} else {
 		q.started = time.Time{}
 	}
+}
+
+// Epoch 返回当前曲的重放序号（见字段注释），只用于状态变化签名。
+func (q *Queue) Epoch() uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.epoch
 }
 
 // FindByID 按曲目 id 找下标：设备回报的 audio_id 就是它。

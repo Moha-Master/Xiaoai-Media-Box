@@ -84,6 +84,39 @@ func TestNoDuplicateFrames(t *testing.T) {
 	}
 }
 
+func TestWrapEmitsStateFrame(t *testing.T) {
+	a, s := newEventSession()
+	// 单曲队列：列表循环时设备会自己绕回同一首
+	s.q.Replace([]netease.Track{{ID: 1, Name: "a", Duration: 200000}}, "test", 0)
+	s.q.SyncPosition(10_000, true)
+	s.q.MarkPlaying()
+	s.emitStateIfChanged() // 记下基线签名（首帧不推）
+	ch, cancel := a.hub.subscribe()
+	defer cancel()
+
+	// 正常前进：位置变化不算状态变化，不该推帧
+	s.q.SyncPosition(120_000, true)
+	s.emitStateIfChanged()
+	select {
+	case ev := <-ch:
+		t.Fatalf("正常前进不该触发推送：%+v", ev)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// 设备侧绕回同一首：id/index/playing 全都不变，必须靠 epoch 推一帧，
+	// 否则 HA 的进度条会一路加过曲尾（2026-12-06）。
+	s.q.SyncPosition(2_000, true)
+	s.emitStateIfChanged()
+	ev := waitFor(t, ch, "state")
+	q, ok := ev.Payload["queue"].(queue.QueueView)
+	if !ok {
+		t.Fatalf("payload 里没有队列：%+v", ev.Payload)
+	}
+	if q.PositionMs > 10_000 {
+		t.Fatalf("绕回帧应带归零后的位置，得到 %d", q.PositionMs)
+	}
+}
+
 func TestLyricFrameOnLineChange(t *testing.T) {
 	a, s := newEventSession()
 	ch, cancel := a.hub.subscribe()

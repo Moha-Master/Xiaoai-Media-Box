@@ -108,6 +108,41 @@ func TestJumpAndReplace(t *testing.T) {
 	}
 }
 
+func TestEpochBumpsOnWrapAndReplay(t *testing.T) {
+	q := mkQueue(1)
+	q.SyncPosition(60_000, true)
+	if got := q.Epoch(); got != 0 {
+		t.Fatalf("首次锚定不该算重放，epoch=%d", got)
+	}
+	// 正常前进、以及小幅回退抖动，都不算重放
+	q.SyncPosition(75_000, true)
+	q.SyncPosition(73_500, true)
+	if got := q.Epoch(); got != 0 {
+		t.Fatalf("正常前进/小幅抖动不该算重放，epoch=%d", got)
+	}
+	// 设备侧绕回：同一首歌位置掉回 2s
+	q.SyncPosition(2_000, true)
+	if got := q.Epoch(); got != 1 {
+		t.Fatalf("绕回应让 epoch+1，得到 %d", got)
+	}
+	// 由服务端自己判定的“自然播完原地重放”（单曲队列列表循环）同样 +1
+	if _, _, ok := q.Move(1, true); !ok {
+		t.Fatal("单曲队列列表循环自然播完应能重放")
+	}
+	if got := q.Epoch(); got != 2 {
+		t.Fatalf("原地重放应让 epoch+1，得到 %d", got)
+	}
+	// 换到另一首：id/index 已经进签名了，不需要额外加 epoch
+	q.Replace([]netease.Track{{ID: 1, Duration: 1000}, {ID: 2, Duration: 1000}}, "test", 0)
+	q.SyncPosition(500, true)
+	if _, _, ok := q.Move(1, true); !ok {
+		t.Fatal("两首歌自然播完应前进")
+	}
+	if got := q.Epoch(); got != 2 {
+		t.Fatalf("换歌不该动 epoch，得到 %d", got)
+	}
+}
+
 func TestPositionTracksPlaying(t *testing.T) {
 	q := mkQueue(1)
 	q.MarkPlaying()
