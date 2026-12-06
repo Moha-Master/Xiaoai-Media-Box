@@ -825,8 +825,11 @@ static int h_set_volume(struct ubus_context *ctx, struct ubus_object *obj,
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     const char *media = tb[V_MEDIA] ? blobmsg_get_string(tb[V_MEDIA]) : "";
-    if (!strcmp(media, "alarm")) {
-        /* 闹钟音量是独立档位（0-100 百分比），只在响铃/预览时套用 */
+    const char *type = tb[V_TYPE] ? blobmsg_get_string(tb[V_TYPE]) : "";
+    if (!strcmp(media, "alarm") || !strcmp(type, "alarm")) {
+        /* 闹钟音量是独立档位（0-100 百分比），只在响铃/预览时套用。
+         * alarmd 发来的是 media="no_need", type="alarm"，必须同时判定 type，
+         * 否则后台闹钟同步会把媒体音量误杀成 0。 */
         st.alarm_volume = v;
         write_cfg_int(ALARM_VOLUME_CFG, v);
         reply_code(ctx, req, 0);
@@ -847,7 +850,17 @@ static int h_set_cont_volume(struct ubus_context *ctx, struct ubus_object *obj,
     (void)obj; (void)method;
     PARSE(pol_cont_volume, __CV_MAX);
     if (!tb[CV_VOLUME]) { reply_code(ctx, req, 1); return 0; }
-    st.volume = (int)blobmsg_get_u32(tb[CV_VOLUME]);
+    int v = (int)blobmsg_get_u32(tb[CV_VOLUME]);
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    const char *media = tb[CV_MEDIA] ? blobmsg_get_string(tb[CV_MEDIA]) : "";
+    if (!strcmp(media, "alarm")) {
+        st.alarm_volume = v;
+        write_cfg_int(ALARM_VOLUME_CFG, v);
+        reply_code(ctx, req, 0);
+        return 0;
+    }
+    st.volume = v;
     if (night_volume_active())
         volume_set_night_percent(st.volume);
     else
