@@ -170,7 +170,7 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 		auth:      authStore,
 	}
 	a.liveKnobs.Store(newLiveKnobs(cfg.Live))
-	if cfg.ScrobbleEnabled() && ne != nil {
+	if ne != nil {
 		a.scrobbleCh = make(chan netease.PlayReport, 32)
 	}
 	// 只要有一台音箱配了云端 device_id（cloud 控制或 ssh 控制都可能配），
@@ -1204,6 +1204,11 @@ func (a *App) applyConfig(in config.Config) error {
 	// 3. 音箱列表
 	if err := a.applySpeakersLocked(in.Speakers); err != nil {
 		log.Printf("热更新音箱时部分失败：%v", err)
+	}
+
+	// 4. 同步更新所有已有 Session 的写回上报状态
+	for _, s := range a.sessions {
+		s.updateTrackerConfig(a.cfg)
 	}
 
 	log.Printf("⚙️ 服务端配置已就地热重载完成（音箱 %d 台）", len(a.sessions))

@@ -143,6 +143,65 @@ func TestAdminConfigPutPersistsAndReports(t *testing.T) {
 	}
 }
 
+func TestAdminConfigPutScrobbleToggle(t *testing.T) {
+	a, path := adminApp(t)
+	// 初始状态下 scrobble 默认为 true
+	cfgBefore, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfgBefore.ScrobbleEnabled() {
+		t.Fatalf("初始 scrobble 应当为开启")
+	}
+
+	// 翻转为 false：验证正确感知并落盘，且不需要重启
+	code, resp := doJSON(t, a.Routes(), "PUT", "/api/admin/config", `{"scrobble": false}`)
+	if code != 200 {
+		t.Fatalf("PUT 返回 %d: %v", code, resp)
+	}
+	if resp["requires_restart"] != false {
+		t.Fatalf("改 scrobble 开关应热生效，不要求重启: %v", resp)
+	}
+	changed, _ := resp["changed"].([]any)
+	hasScrobble := false
+	for _, k := range changed {
+		if k == "scrobble" {
+			hasScrobble = true
+			break
+		}
+	}
+	if !hasScrobble {
+		t.Fatalf("changed 应包含 scrobble: %v", changed)
+	}
+
+	// 检查磁盘落盘
+	cfgAfter, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load after: %v", err)
+	}
+	if cfgAfter.ScrobbleEnabled() {
+		t.Fatalf("磁盘配置落盘失败：scrobble 仍为开启")
+	}
+
+	// 检查内存状态
+	if a.cfg.ScrobbleEnabled() {
+		t.Fatalf("内存运行态热更新失败：a.cfg.ScrobbleEnabled() 仍为 true")
+	}
+
+	// 再次翻转回 true
+	code2, resp2 := doJSON(t, a.Routes(), "PUT", "/api/admin/config", `{"scrobble": true}`)
+	if code2 != 200 || resp2["requires_restart"] != false {
+		t.Fatalf("PUT 2 返回失败: %v", resp2)
+	}
+	cfgReopen, _ := config.Load(path)
+	if !cfgReopen.ScrobbleEnabled() {
+		t.Fatalf("重新开启失败：scrobble 仍为 false")
+	}
+	if !a.cfg.ScrobbleEnabled() {
+		t.Fatalf("重新开启内存更新失败")
+	}
+}
+
 func TestAdminConfigPutRejectsBadInput(t *testing.T) {
 	a, _ := adminApp(t)
 

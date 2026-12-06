@@ -111,8 +111,21 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	// 注意 Speakers 切片必须深拷贝，否则 json.Decode 覆写底层数组时会把 cur 一起改掉，
 	// 导致 ChangedKeys(cur, in) 永远查不出 speakers 变动。
 	in := cur
+	// Scrobble 是顶层 *bool 字段：解码是「写进指针指向的值」，结构体浅拷贝会让
+	// cur.Scrobble 原地被改，ChangedKeys 查不出变动导致保存静默跳过。必须换新指针目标。
+	if cur.Scrobble != nil {
+		v := *cur.Scrobble
+		in.Scrobble = &v
+	}
 	if cur.Speakers != nil {
-		in.Speakers = append([]config.SpeakerConfig(nil), cur.Speakers...)
+		in.Speakers = make([]config.SpeakerConfig, len(cur.Speakers))
+		for i, sp := range cur.Speakers {
+			in.Speakers[i] = sp
+			if sp.UseWindow != nil {
+				v := *sp.UseWindow
+				in.Speakers[i].UseWindow = &v
+			}
+		}
 	}
 	// Live 是 *LiveConfig，坑与 Speakers 同源：json.Decode 对非 nil 指针是「原地复用」，
 	// 浅拷贝会让 cur.Live 跟着被改，ChangedKeys 就查不出变动、热更新也不触发。

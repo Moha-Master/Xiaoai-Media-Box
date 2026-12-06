@@ -239,6 +239,24 @@ func (s *Session) stop() {
 	}
 }
 
+// updateTrackerConfig 动态更新写回上报开关与门槛。
+func (s *Session) updateTrackerConfig(cfg config.Config) {
+	if player.IsNoop(s.player) {
+		s.tracker.enabled = false
+		return
+	}
+	minSec := cfg.ScrobbleMinSeconds
+	if minSec <= 0 {
+		minSec = config.DefaultScrobbleMinSeconds
+	}
+	s.tracker.minMs = minSec * 1000
+	s.tracker.quality = cfg.Quality
+	s.tracker.enabled = cfg.ScrobbleEnabled() && s.tracker.report != nil
+	if !s.tracker.enabled && s.tracker.cur != nil {
+		s.tracker.cur = nil // 关闭时清空当前播放片刻，避免打开后误报旧片刻
+	}
+}
+
 // speakerNeedsSessionRecreate 比较新老配置，判断音箱是否需要重建底层播放器与通道。
 func speakerNeedsSessionRecreate(oldSp, newSp config.SpeakerConfig) bool {
 	if !strings.EqualFold(oldSp.Control, newSp.Control) {
