@@ -70,6 +70,10 @@ type Session struct {
 	lastSig   string
 	lastLyric string
 
+	// 生命周期控制
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	// 整窗模式（窗口边界字段挪到 hotMu 那组里，见下面）
 	windowMode bool
 
@@ -215,6 +219,55 @@ func newSession(a *App, sp config.SpeakerConfig) (*Session, error) {
 	// 上次的队列/进度/心动/音量从这里回来（此时还没有任何 goroutine，改状态是安全的）
 	s.loadState()
 	return s, nil
+}
+
+// start 启动 Session 的后台调度、探针与闹钟轮询任务。
+func (s *Session) start(parent context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	s.ctx, s.cancel = context.WithCancel(parent)
+	go s.runPoll(s.ctx)
+	go s.runScheduler(s.ctx)
+	go s.runAlarmPoll(s.ctx)
+}
+
+// stop 优雅关闭 Session（取消 context，触发队列快照落盘与播放记录结算）。
+func (s *Session) stop() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+// speakerNeedsSessionRecreate 比较新老配置，判断音箱是否需要重建底层播放器与通道。
+func speakerNeedsSessionRecreate(oldSp, newSp config.SpeakerConfig) bool {
+	if !strings.EqualFold(oldSp.Control, newSp.Control) {
+		return true
+	}
+	if !strings.EqualFold(oldSp.StatusMode, newSp.StatusMode) {
+		return true
+	}
+	if oldSp.SSHHost != newSp.SSHHost || oldSp.SSHUser != newSp.SSHUser {
+		return true
+	}
+	if oldSp.DeviceID != newSp.DeviceID {
+		return true
+	}
+	if oldSp.Media != newSp.Media {
+		return true
+	}
+	if (oldSp.UseWindow == nil) != (newSp.UseWindow == nil) ||
+		(oldSp.UseWindow != nil && newSp.UseWindow != nil && *oldSp.UseWindow != *newSp.UseWindow) {
+		return true
+	}
+	if oldSp.StatusPoll != newSp.StatusPoll || oldSp.PollBurst != newSp.PollBurst || oldSp.PollRounds != newSp.PollRounds {
+		return true
+	}
+	if oldSp.ReportInterval != newSp.ReportInterval || oldSp.ReportHBPlay != newSp.ReportHBPlay ||
+		oldSp.ReportHBIdle != newSp.ReportHBIdle || oldSp.ReportSeekToleranceMs != newSp.ReportSeekToleranceMs {
+		return true
+	}
+	return false
 }
 
 // ---------- 播放控制 ----------

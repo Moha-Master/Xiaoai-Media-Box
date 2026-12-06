@@ -26,6 +26,7 @@ const form = adminDraft
 // SSH 凭据（脱敏列表，按 speaker id）；私钥/密码不进配置文件
 const sshCreds = ref<Record<string, SSHCredentialPublic>>({})
 const sshDialogOpen = ref(false)
+const speakerDialogError = ref('')
 
 async function loadSSHCreds() {
   try {
@@ -45,13 +46,14 @@ function sshCredLabel() {
 
 function openSSHDialog() {
   if (!speakerForm.value.ssh_host?.trim()) {
+    speakerDialogError.value = '先填设备地址（ssh_host），再设置 SSH 凭据'
     player.error = '先填设备地址（ssh_host），再设置 SSH 凭据'
     return
   }
   if (!speakerForm.value.id) {
-    player.error = '先给音箱一个 ID（保存后会生成）再设置凭据'
-    return
+    speakerForm.value.id = randomId()
   }
+  speakerDialogError.value = ''
   sshDialogOpen.value = true
 }
 
@@ -145,6 +147,7 @@ async function loadCloudDevices() {
 
 function openAddSpeaker() {
   editingIndex.value = -1
+  speakerDialogError.value = ''
   const nextIdx = form.value.speakers.length + 1
   speakerForm.value = {
     id: randomId(),
@@ -168,6 +171,7 @@ function openAddSpeaker() {
 
 function openEditSpeaker(idx: number) {
   editingIndex.value = idx
+  speakerDialogError.value = ''
   const target = form.value.speakers[idx]
   speakerForm.value = {
     ...target,
@@ -183,11 +187,38 @@ function openEditSpeaker(idx: number) {
 }
 
 function saveSpeaker() {
+  speakerDialogError.value = ''
   const sp = { ...speakerForm.value }
   sp.id = sp.id.trim()
-  sp.name = sp.name.trim() || sp.id
+  sp.name = sp.name.trim()
+
+  if (!sp.name) {
+    speakerDialogError.value = '必须填写音箱显示名称'
+    return
+  }
+  if (!sp.id) {
+    sp.id = randomId()
+  }
+
+  // 检查 ID 重复
+  const duplicate = form.value.speakers.some((item, i) => i !== editingIndex.value && item.id === sp.id)
+  if (duplicate) {
+    speakerDialogError.value = `音箱内部 ID 重复: ${sp.id}`
+    return
+  }
+
   if (sp.control === 'ssh' || sp.control === 'custom') {
     sp.media = sp.media || 'common'
+    if (!sp.ssh_host?.trim()) {
+      speakerDialogError.value = `音箱选择了 ${sp.control === 'custom' ? '定制播放器' : 'SSH'} 控制，但未填写设备地址 (ssh_host)`
+      return
+    }
+    // 凭据状态严格门禁：缺凭据绝对不允许退出音箱配置
+    const cred = sshCreds.value[sp.id]
+    if (!cred || !cred.type) {
+      speakerDialogError.value = '当前音箱未设置 SSH 凭据（私钥或密码）。请点击下方「设置 SSH 凭据」完成设置后方可确定退出。'
+      return
+    }
   } else if (sp.control === 'cloud') {
     sp.media = sp.media || 'app_ios'
   }
@@ -232,9 +263,16 @@ async function submitConfig() {
       return
     }
     seenIds.add(sp.id)
-    if ((sp.control === 'ssh' || sp.control === 'custom') && !sp.ssh_host?.trim()) {
-      player.error = `音箱 ${sp.name} 选择了 ${sp.control === 'custom' ? '定制' : 'SSH'} 控制，但未填写 SSH 目标主机`
-      return
+    if (sp.control === 'ssh' || sp.control === 'custom') {
+      if (!sp.ssh_host?.trim()) {
+        player.error = `音箱 ${sp.name} 选择了 ${sp.control === 'custom' ? '定制播放器' : 'SSH'} 控制，但未填写 SSH 目标主机`
+        return
+      }
+      const cred = sshCreds.value[sp.id]
+      if (!cred || !cred.type) {
+        player.error = `音箱 ${sp.name} 未设置 SSH 凭据，请点击卡片上的「设置 SSH 凭据」设置后再保存`
+        return
+      }
     }
   }
 
@@ -491,7 +529,7 @@ async function submitConfig() {
       <span v-if="adminDraftDirty" class="text-caption" style="color: rgb(var(--v-theme-warning))">
         有未保存的改动
       </span>
-      <span class="text-caption mb-dim">保存会写入全部分栏；除电视直播外都需要重启生效</span>
+      <span class="text-caption mb-dim">保存会写入全部分栏；除修改监听地址外均即时热生效</span>
       <v-btn color="primary" variant="flat" size="large" prepend-icon="$ok" :loading="saving" @click="submitConfig">
         保存配置
       </v-btn>
@@ -501,6 +539,17 @@ async function submitConfig() {
     <v-dialog v-model="speakerDialog" max-width="600" persistent>
       <v-card :title="editingIndex >= 0 ? `编辑音箱: ${speakerForm.name}` : '添加新音箱'" variant="flat" color="surface">
         <v-card-text>
+          <v-alert
+            v-if="speakerDialogError"
+            type="error"
+            variant="tonal"
+            density="compact"
+            class="mb-3"
+            closable
+            @click:close="speakerDialogError = ''"
+          >
+            {{ speakerDialogError }}
+          </v-alert>
           <v-row dense>
             <v-col cols="12" md="6">
               <v-text-field

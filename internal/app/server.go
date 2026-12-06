@@ -39,8 +39,9 @@ type App struct {
 	cloud *xiaomi.Client
 
 	// 一台音箱一个 Session，各自独立队列/播放器/探针/音量
-	sessions map[string]*Session
-	order    []string
+	sessionMu sync.RWMutex
+	sessions  map[string]*Session
+	order     []string
 
 	urls sync.Map // songID(int64) -> urlEntry
 
@@ -224,15 +225,18 @@ func (a *App) Start(ctx context.Context) {
 		}
 		a.liveSvc.Run(ctx, interval)
 	}
+	a.sessionMu.RLock()
 	for _, id := range a.order {
-		s := a.sessions[id]
-		go s.runPoll(ctx)
-		go s.runScheduler(ctx)
-		go s.runAlarmPoll(ctx)
+		if s := a.sessions[id]; s != nil {
+			s.start(ctx)
+		}
 	}
+	a.sessionMu.RUnlock()
 }
 
 func (a *App) describe() string {
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 	parts := make([]string, 0, len(a.order))
 	for _, id := range a.order {
 		parts = append(parts, a.sessions[id].player.Describe())
@@ -241,10 +245,16 @@ func (a *App) describe() string {
 }
 
 // SessionCount 返回成功初始化的音箱数量。
-func (a *App) SessionCount() int { return len(a.sessions) }
+func (a *App) SessionCount() int {
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
+	return len(a.sessions)
+}
 
 // SessionDescriptions 返回每台音箱的一行启动描述（给 cmd 打日志用）。
 func (a *App) SessionDescriptions() []string {
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 	out := make([]string, 0, len(a.order))
 	for _, id := range a.order {
 		s := a.sessions[id]
@@ -271,6 +281,8 @@ func (a *App) pickSession(r *http.Request, bodySpeaker string) (*Session, error)
 			id = r.Header.Get("X-Device")
 		}
 	}
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 	if id != "" {
 		s, ok := a.sessions[id]
 		if !ok {
@@ -684,6 +696,8 @@ func (a *App) hAlbum(w http.ResponseWriter, r *http.Request) {
 
 // hSpeakers 给 WebUI / HA 配置流用：列出所有 session 及其状态。
 func (a *App) hSpeakers(w http.ResponseWriter, r *http.Request) {
+	a.sessionMu.RLock()
+	defer a.sessionMu.RUnlock()
 	list := make([]map[string]any, 0, len(a.order))
 	for _, id := range a.order {
 		s := a.sessions[id]
@@ -1162,6 +1176,103 @@ func (a *App) hPrev(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	a.writeIntent(w, s.intents.submit(ctx, it))
+}
+
+// applyConfig 进程内热重载配置（除 listen 外的全局参数、电视直播与音箱拓扑）。
+func (a *App) applyConfig(in config.Config) error {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+
+	// 1. 全局与播放参数
+	a.cfg.Quality = in.Quality
+	if a.ne != nil {
+		a.ne.Quality = in.Quality
+	}
+	a.cfg.Window = in.Window
+	a.cfg.Loop = in.Loop
+	a.cfg.PublicBase = in.PublicBase
+	a.cfg.StreamMode = in.StreamMode
+	a.cfg.HotmodeExtendBelow = in.HotmodeExtendBelow
+	a.cfg.HotmodeExtendMaxFail = in.HotmodeExtendMaxFail
+	a.cfg.QueuePersist = in.QueuePersist
+	a.cfg.Scrobble = in.Scrobble
+	a.cfg.ScrobbleMinSeconds = in.ScrobbleMinSeconds
+
+	// 2. 电视直播
+	a.applyLiveConfig(in.Live)
+
+	// 3. 音箱列表
+	if err := a.applySpeakersLocked(in.Speakers); err != nil {
+		log.Printf("热更新音箱时部分失败：%v", err)
+	}
+
+	log.Printf("⚙️ 服务端配置已就地热重载完成（音箱 %d 台）", len(a.sessions))
+	return nil
+}
+
+// applySpeakersLocked 在持有 sessionMu 写锁的前提下热更新音箱拓扑。
+func (a *App) applySpeakersLocked(newSpeakers []config.SpeakerConfig) error {
+	newMap := make(map[string]config.SpeakerConfig, len(newSpeakers))
+	for _, sp := range newSpeakers {
+		newMap[sp.ID] = sp
+	}
+
+	// 1. 移除被删掉的音箱
+	for id, s := range a.sessions {
+		if _, exists := newMap[id]; !exists {
+			log.Printf("🗑️ [热更新] 移除音箱：%s (%s)", s.speaker.Name, id)
+			s.stop()
+			delete(a.sessions, id)
+		}
+	}
+
+	// 2. 更新或新建音箱
+	for _, newSp := range newSpeakers {
+		oldS, exists := a.sessions[newSp.ID]
+		if !exists {
+			// 新增
+			log.Printf("➕ [热更新] 新增音箱：%s (%s)", newSp.Name, newSp.ID)
+			s, err := newSession(a, newSp)
+			if err != nil {
+				log.Printf("新增音箱 %s 初始化失败：%v", newSp.Name, err)
+				continue
+			}
+			if a.bootCtx != nil {
+				s.start(a.bootCtx)
+			}
+			a.sessions[newSp.ID] = s
+			continue
+		}
+
+		// 已存在：若无需重建底层通道，只热更名字
+		if !speakerNeedsSessionRecreate(oldS.speaker, newSp) {
+			oldS.speaker.Name = newSp.Name
+			continue
+		}
+
+		// 需要重建通道
+		log.Printf("🔄 [热更新] 重建音箱通道：%s (%s)", newSp.Name, newSp.ID)
+		oldS.stop()
+		newS, err := newSession(a, newSp)
+		if err != nil {
+			log.Printf("重建音箱 %s 失败：%v", newSp.Name, err)
+			continue
+		}
+		if a.bootCtx != nil {
+			newS.start(a.bootCtx)
+		}
+		a.sessions[newSp.ID] = newS
+	}
+
+	// 3. 重排 order
+	a.order = make([]string, 0, len(newSpeakers))
+	for _, sp := range newSpeakers {
+		if _, ok := a.sessions[sp.ID]; ok {
+			a.order = append(a.order, sp.ID)
+		}
+	}
+	a.cfg.Speakers = newSpeakers
+	return nil
 }
 
 func (a *App) hPause(w http.ResponseWriter, r *http.Request) {

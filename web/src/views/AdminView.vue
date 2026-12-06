@@ -70,6 +70,11 @@ function onConfigSaved(reply: AdminPutReply) {
   missingCreds.value = reply.missing_ssh_credentials || []
   if (reply.requires_restart) {
     confirmRestart.value = true
+  } else {
+    restartSuccessNote.value = '配置已保存并即时热生效，服务未中断！'
+    setTimeout(() => {
+      restartSuccessNote.value = ''
+    }, 3500)
   }
 }
 
@@ -171,7 +176,7 @@ load()
             「设置 SSH 凭据」后再重启。
           </v-alert>
           <p class="mb-2">
-            音箱拓扑、监听地址、通道绑定与认证路径在服务启动期装配完成，需要重启服务生效。
+            监听地址（端口）需要在服务启动期完成 TCP 绑定，需要重启服务以监听新地址。
           </p>
           <p class="text-caption mb-dim mb-0">
             重启走 <code>syscall.Exec</code> 原地替换：PID 不变，systemd 无感，根 context 会先取消并完整刷写播放队列快照。

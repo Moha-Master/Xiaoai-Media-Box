@@ -259,14 +259,30 @@ func (a *App) hEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	// 连上先给每台一帧当前态，客户端不用等第一次变化
+	type initEv struct {
+		topic   string
+		speaker string
+		payload map[string]any
+	}
+	var inits []initEv
+	a.sessionMu.RLock()
 	for _, id := range a.order {
 		if want != "all" && want != id {
 			continue
 		}
 		s := a.sessions[id]
-		writeSSE(w, flusher, sseEvent{Topic: "state", Speaker: id, Payload: s.statePayload(context.Background(), false)})
-		writeSSE(w, flusher, sseEvent{Topic: "lyric", Speaker: id,
-			Payload: map[string]any{"ok": true, "speaker": id, "lyric": s.lyricSnapshot()}})
+		if s == nil {
+			continue
+		}
+		inits = append(inits,
+			initEv{topic: "state", speaker: id, payload: s.statePayload(context.Background(), false)},
+			initEv{topic: "lyric", speaker: id, payload: map[string]any{"ok": true, "speaker": id, "lyric": s.lyricSnapshot()}},
+		)
+	}
+	a.sessionMu.RUnlock()
+
+	for _, ev := range inits {
+		writeSSE(w, flusher, sseEvent{Topic: ev.topic, Speaker: ev.speaker, Payload: ev.payload})
 	}
 
 	ticker := time.NewTicker(sseHeartbeat)

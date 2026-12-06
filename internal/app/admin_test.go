@@ -99,8 +99,8 @@ func TestAdminConfigPutPersistsAndReports(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("PUT 返回 %d：%v", code, resp)
 	}
-	if resp["requires_restart"] != true {
-		t.Fatalf("改了配置就必须提示重启：%v", resp)
+	if resp["requires_restart"] != false {
+		t.Fatalf("未修改 listen 时应就地热重载，不需要重启：%v", resp)
 	}
 	changed, _ := resp["changed"].([]any)
 	want := map[string]bool{"window": false, "speakers": false}
@@ -134,6 +134,12 @@ func TestAdminConfigPutPersistsAndReports(t *testing.T) {
 	}
 	if !back.QueuePersist {
 		t.Fatal("没提交的 queue_persist 应保持原值")
+	}
+
+	// 改了 listen 端口时必须提示重启
+	code2, resp2 := doJSON(t, a.Routes(), "PUT", "/api/admin/config", `{"listen": "0.0.0.0:9999"}`)
+	if code2 != 200 || resp2["requires_restart"] != true {
+		t.Fatalf("改了 listen 端口必须提示重启：%v", resp2)
 	}
 }
 

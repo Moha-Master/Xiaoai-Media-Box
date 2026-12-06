@@ -44,6 +44,7 @@ func (a *App) hAdminConfigGet(w http.ResponseWriter, r *http.Request) {
 	// 磁盘上已经改过、但还在跑的进程里没生效的项
 	pending := config.ChangedKeys(a.cfg, cfg)
 	backups, _ := config.ListBackups(cfg)
+	listenChanged := a.cfg.Listen != cfg.Listen
 	writeJSON(w, 200, map[string]any{
 		"ok":               true,
 		"path":             cfg.ConfigPath,
@@ -51,7 +52,7 @@ func (a *App) hAdminConfigGet(w http.ResponseWriter, r *http.Request) {
 		"config":           redacted,
 		"secrets_set":      emptyIfNil(secrets),
 		"pending_changes":  emptyIfNil(pending),
-		"requires_restart": len(pending) > 0,
+		"requires_restart": listenChanged,
 		"backups":          backupsOrEmpty(backups),
 		"runtime": map[string]any{
 			"version":     version,
@@ -181,22 +182,24 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("⚙️ 配置已保存（%v）：备份 %s", changed, backup)
-	// 电视直播订阅支持热生效（不碰 Session/拓扑）：其余字段仍要重启。
+	// 只有监听地址（host:port）改变时才需要重启服务！其余配置一律在进程内就地热重载。
 	requiresRestart := false
 	liveHot := false
 	for _, k := range changed {
-		if k == "live" {
-			liveHot = true
-		} else {
+		if k == "listen" {
 			requiresRestart = true
+		} else if k == "live" {
+			liveHot = true
 		}
 	}
-	if liveHot {
-		a.applyLiveConfig(in.Live)
+	if !requiresRestart {
+		if err := a.applyConfig(in); err != nil {
+			log.Printf("热更新配置失败：%v", err)
+		}
 	}
-	note := "音箱拓扑、监听地址、认证文件路径这些在启动时就定下来了，需要重启才生效"
-	if !requiresRestart && liveHot {
-		note = "电视直播订阅已热生效，无需重启"
+	note := "配置已保存并即时热生效，无需重启服务"
+	if requiresRestart {
+		note = "监听地址已修改，需要重启服务以重新绑定端口"
 	}
 	writeJSON(w, 200, map[string]any{
 		"ok":      true,

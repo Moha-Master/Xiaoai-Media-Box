@@ -1,40 +1,42 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { adminPutConfig } from '../../api/client'
 import type { AdminConfigReply, AdminPutReply } from '../../api/client'
 import type { AppConfig } from '../../api/types'
+import { adminDraft, markAdminDraftSaved } from '../../composables/useAdminDraft'
 import { player } from '../../stores/player'
 
 type LiveSubscription = NonNullable<NonNullable<AppConfig['live']>['subscriptions']>[number]
 type LiveCfg = NonNullable<AppConfig['live']>
 
-const props = defineProps<{ cfg: AdminConfigReply | null; loading: boolean }>()
+defineProps<{ cfg: AdminConfigReply | null; loading: boolean }>()
 const emit = defineEmits<{ saved: [reply: AdminPutReply] }>()
 
-const form = ref<LiveCfg>({ subscriptions: [], refresh_minutes: 360, auto_line_switch: true, probe_seconds: 20, display: 'channel' })
+// 电视直播表单直接接入全页共享的全局草稿 adminDraft
+const form = computed<LiveCfg>({
+  get() {
+    if (!adminDraft.value.live) {
+      adminDraft.value.live = {
+        subscriptions: [],
+        refresh_minutes: 360,
+        auto_line_switch: true,
+        probe_seconds: 20,
+        display: 'channel',
+      }
+    }
+    return adminDraft.value.live
+  },
+  set(v) {
+    adminDraft.value.live = v
+  },
+})
+
 const liveSubs = computed<LiveSubscription[]>(() => form.value.subscriptions || [])
 const saving = ref(false)
 const savedNote = ref('')
 // 注意：不要把这个 URL 写成模板里的静态属性值（如 placeholder="https://…"）。
 // vue-tsc 解析含「://」的静态属性值时会丢掉 v-for 作用域，从而报一堆假错误。
 const m3uHint = 'https://example.com/xxx/interface.m3u'
-
-watch(
-  () => props.cfg,
-  (c) => {
-    const live = (c?.config.live || {}) as LiveCfg
-    form.value = {
-      subscriptions: (live.subscriptions || []).map((x) => ({ ...x })),
-      refresh_minutes: live.refresh_minutes ?? 360,
-      // 老配置没这两个键：与服务端 Normalize 的语义对齐（缺省 = 开 / 20 秒）
-      auto_line_switch: live.auto_line_switch ?? true,
-      probe_seconds: live.probe_seconds && live.probe_seconds > 0 ? live.probe_seconds : 20,
-      // 缺省 = 频道优先；这个值现在存在服务端，WebUI 与 HA 共用
-      display: live.display === 'program' ? 'program' : 'channel',
-    }
-  },
-  { immediate: true },
-)
 
 function addSub() {
   if (!form.value.subscriptions) form.value.subscriptions = []
@@ -62,24 +64,21 @@ async function save() {
   savedNote.value = ''
   try {
     const list = (form.value.subscriptions || []).filter((x) => x.url.trim())
-    const res = await adminPutConfig({
-      live: {
-        subscriptions: list.map((x) => ({ name: x.name.trim() || '订阅', url: x.url.trim() })),
-        refresh_minutes: form.value.refresh_minutes,
-        auto_line_switch: form.value.auto_line_switch ?? true,
-        probe_seconds: form.value.probe_seconds ?? 20,
-        display: form.value.display === 'program' ? 'program' : 'channel',
-      },
-    })
+    if (adminDraft.value.live) {
+      adminDraft.value.live.subscriptions = list.map((x) => ({
+        name: x.name.trim() || '订阅',
+        url: x.url.trim(),
+      }))
+    }
+    const res = await adminPutConfig(adminDraft.value as unknown as Record<string, unknown>)
+    markAdminDraftSaved()
     emit('saved', res)
     savedNote.value = res.unchanged
-      ? '订阅没有改动。'
-      : res.live_reloaded
-        ? '已保存并热生效（电视直播不需要重启）。'
-        : res.requires_restart
-          ? '已保存，需要重启后生效。'
-          : '已保存。'
-    if (res.live_reloaded) void player.actions.loadLive()
+      ? '配置没有改动。'
+      : res.requires_restart
+        ? '已保存，需重启服务以监听新端口。'
+        : '已保存并即时热生效！'
+    if (res.live_reloaded || !res.requires_restart) void player.actions.loadLive()
   } catch (e) {
     player.error = (e as Error).message
   } finally {
@@ -191,7 +190,7 @@ onMounted(() => {
     </div>
 
     <div class="d-flex align-center ga-3 mt-5">
-      <v-btn color="primary" variant="flat" prepend-icon="$save" :loading="saving" @click="save">保存订阅</v-btn>
+      <v-btn color="primary" variant="flat" prepend-icon="$save" :loading="saving" @click="save">保存配置</v-btn>
       <v-btn variant="tonal" prepend-icon="$refresh" :loading="player.liveLoading" @click="refreshNow">立即拉取</v-btn>
       <span v-if="savedNote" class="text-caption text-success">{{ savedNote }}</span>
     </div>
