@@ -110,6 +110,7 @@ static int night_volume_active(void) {
 static struct queue g_q;
 
 static void start_current(void);
+static void overlay_cancel(void);
 
 /* 音量落盘：原厂 set_persist_volume_times(2) = 最后一次改音量后 2 秒写
  * /data/player/volume.cfg（夜间写 nightvolume.cfg），存的是 ALSA 原始值。
@@ -435,6 +436,9 @@ static const char *context_json(void) {
 static void start_current(void) {
     const char *url = queue_current_url(&g_q);
     if (!url) return;
+    /* 正常曲目起播前先作废覆盖层：否则旧的 TTS/闹钟结束事件会把 stale stash
+     * 恢复回来，或把新内容当成“播完”推进队列。 */
+    overlay_cancel();
     snprintf(st.audio_id, sizeof(st.audio_id), "%s", g_q.items[g_q.index].audio_id);
     st.media_type = g_q.items[g_q.index].media_type;
     g_direct = 0;
@@ -473,26 +477,52 @@ static void alarm_volume_apply(void) {
     g_alarm_vol_active = 1;
 }
 
+/* 新内容起播时作废覆盖层状态，但**不恢复** stash。
+ * 与 overlay_finish 的区别：finish 是“覆盖层正常结束 → 回到原内容”，
+ * cancel 是“原内容已被替换/用户另起了内容 → 旧 stash 作废”。 */
+static void overlay_cancel(void) {
+    if (!g_overlay && !g_stash.valid && !g_alarm) return;
+    g_overlay = 0;
+    g_stash.valid = 0;
+    g_resume_seek_ms = -1;
+    g_alarm = 0;
+    if (g_alarm_vol_active) {
+        volume_set_percent(g_alarm_prev_vol);
+        g_alarm_vol_active = 0;
+    }
+}
+
 static void overlay_start(const char *url, int media_type, const char *audio_id) {
     if (!url || !*url) return;
+    int cur_status = engine_get_status();
+    /* 只有主播放器真的在播/暂停时才值得 stash。
+     * 空闲（0）时队列里还留着上一首的 URL（stop 不清队列），若照样 stash，
+     * TTS/提示音结束后 overlay_finish 会把它“恢复”成正在播放——表现为
+     * 空队列下语音调音量/播报时凭空放起音乐（2026-12-06 实机复现）。
+     * 3 = 已经处于覆盖层/过渡态：保留最早的 stash，绝不把 TTS 自己当原内容。 */
     if (!g_stash.valid) {
-        const char *cur = queue_current_url(&g_q);
-        if (cur && *cur) {
-            snprintf(g_stash.url, sizeof(g_stash.url), "%s", cur);
-            snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
-            g_stash.position_ms = engine_get_time_ms();
-            g_stash.status = engine_get_status();
-            g_stash.media_type = st.media_type;
-            g_stash.valid = 1;
-        } else if (g_direct && g_cur_url[0]) {
-            /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
-            snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
-            snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
-            g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
-            g_stash.status = engine_get_status();
-            g_stash.media_type = st.media_type;
-            g_stash.valid = 1;
+        if (cur_status == 1 || cur_status == 2) {
+            const char *cur = queue_current_url(&g_q);
+            if (cur && *cur) {
+                snprintf(g_stash.url, sizeof(g_stash.url), "%s", cur);
+                snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
+                g_stash.position_ms = engine_get_time_ms();
+                g_stash.status = engine_get_status();
+                g_stash.media_type = st.media_type;
+                g_stash.valid = 1;
+            } else if (g_direct && g_cur_url[0]) {
+                /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
+                snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
+                snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
+                g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
+                g_stash.status = engine_get_status();
+                g_stash.media_type = st.media_type;
+                g_stash.valid = 1;
+            }
         }
+    } else if (cur_status == 0) {
+        /* 引擎已经停了，旧 stash 不再有意义（别在 TTS 结束后复活它）。 */
+        g_stash.valid = 0;
     }
     g_direct = 0;
     g_live_paused = 0;
@@ -682,6 +712,33 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
             g_live_paused = 0;
         } else if (engine_get_status() == 2) {
             engine_resume();
+        } else if (engine_get_status() == 0 && !g_overlay && g_q.count > 0) {
+            /* 契约：play 的语义是“2/3 恢复，否则 play()”。
+             * 设备被停成 0（TTS 收尾、外部 stop）时，用户点播放必须能重新起播，
+             * 否则按钮看起来完全没反应（2026-12-06 实机复现）。 */
+            start_current();
+        }
+    } else if (!strcasecmp(act, "toggle")) {
+        /* 原厂契约 §4：toggle = 1→暂停、2→恢复、3→恢复（我们这里 3 是过渡态，
+         * 不去打断；0 且队列非空时按“重新播放当前曲”处理）。
+         * 机身按键（mphelper play_toggle）走的就是 action=toggle，缺了它按键
+         * 会被静默忽略（2026-12-06 实机复现）。直播要按“停拉流/重发 m3u8”处理，
+         * 否则会把 HLS 冻在缓冲区位置。 */
+        int stt = engine_get_status();
+        if (g_direct && url_is_live(g_cur_url) && !g_overlay) {
+            if (stt == 1) {
+                engine_stop();
+                g_live_paused = 1;
+            } else if (g_live_paused) {
+                engine_play_url(g_cur_url);
+                g_live_paused = 0;
+            }
+        } else if (stt == 1) {
+            engine_pause();
+        } else if (stt == 2) {
+            engine_resume();
+        } else if (stt == 0 && g_q.count > 0) {
+            start_current();
         }
     } else if (!strcasecmp(act, "stop")) {
         g_live_paused = 0;
@@ -734,9 +791,7 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
             g_alarm = 0;
         }
     } else {
-        g_stash.valid = 0;
-        g_overlay = 0;
-        g_resume_seek_ms = -1;
+        overlay_cancel();
         snprintf(st.audio_id, sizeof(st.audio_id), "%s", aid ? aid : "");
         st.media_type = type;
         g_direct = 1;

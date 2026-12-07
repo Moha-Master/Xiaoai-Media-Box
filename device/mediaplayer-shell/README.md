@@ -89,7 +89,7 @@ ssh root@<speaker> '
 - [x] 片 5b：音量链（逐点实测 101 项映射表，ALSA 原始值落盘 / 恢复）、闹钟独立音量、audio_type 映射（实测通过）
 - [x] 片 6：直播暂停=停拉流/重发追边缘、内置非阻塞 HTTP 上报（事件/心跳/位置异常）
 - [x] 片 6d：引擎层重构为厂商 wrapper（`miplayer_create` 19 槽函数表）实测通过
-- [x] 片 7：兼容回归、`make release` 产出目标名 `mediaplayer`、镜像替换与回滚方案、NAS 端 `control: "custom"` 支持
+- [x] 片 7：兼容回归、`make release` 产出目标名 `mediaplayer`、镜像替换与回滚方案、NAS 端 `runtime: "enhanced"` 支持
 
 ## 片 7：镜像替换与部署指南
 
@@ -136,7 +136,7 @@ seek_tol=3000
 
 不写此文件时内置上报自动静默关闭，不影响播放功能。
 
-### NAS 服务端配置（`control: "custom"`）
+### NAS 服务端配置（`runtime: "enhanced"`）
 
 在 `~/.config/xiaoai-mb/config.json` 或 WebUI 设置页中：
 
@@ -144,15 +144,18 @@ seek_tol=3000
 {
   "id": "living",
   "name": "客厅小爱",
-  "control": "custom",
+  "runtime": "enhanced",
+  "control": "ssh",
   "status_mode": "push",
   "ssh_host": "192.168.1.201",
   "ssh_user": "root"
 }
 ```
 
-- `control: "custom"` 走 SSH 通道，默认 `status_mode: "push"`，并解锁壳的高级队列能力；
-- 校验要求同 `ssh`（必须配置 `ssh_host` 且有 SSH 凭据）。
+- `runtime: "enhanced"` 表示设备上跑的是本项目替换后的壳，解锁增量加歌等能力；
+- `control: "ssh"` 表示指令走 SSH（也可以选 `cloud`，固件与传输层是两根独立的轴）；
+- `status_mode` 留空时增强固件默认 `push`；用内置上报时保持 `push` 即可；
+- 校验要求：`control` 或 `status_mode` 任一是 `ssh`，都必须配置 `ssh_host` 且有 SSH 凭据。
 
 ## 电视直播 OOM 结论（与原厂等价）
 
