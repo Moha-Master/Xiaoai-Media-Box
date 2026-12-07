@@ -73,6 +73,7 @@ const editingIndex = ref(-1)
 const speakerForm = ref<SpeakerConfig>({
   id: '',
   name: '',
+  runtime: 'stock',
   control: 'cloud',
   status_mode: 'cloud',
   device_id: '',
@@ -116,12 +117,16 @@ const streamModeOptions = [
 
 const controlOptions = [
   { title: '小米云端控制 (cloud - 官方通道，免 SSH/免破解固件)', value: 'cloud' },
-  { title: '局域网 SSH 控制 (ssh - ubus 指令，需音箱 root)', value: 'ssh' },
-  { title: '定制播放器 (custom - 替换了原厂 mediaplayer 的固件，免轮询/增强队列)', value: 'custom' },
+  { title: '局域网 SSH 控制 (ssh - 直接 ubus 指令，需音箱 root)', value: 'ssh' },
+]
+
+const runtimeOptions = [
+  { title: '原厂固件 (stock - 官方 mediaplayer)', value: 'stock' },
+  { title: '增强固件 (enhanced - 替换为自研 mediaplayer 壳)', value: 'enhanced' },
 ]
 
 const statusModeOptions = [
-  { title: '设备主动推送 (push - 推荐已 root 音箱，毫秒级感知且零 SSH 轮询)', value: 'push' },
+  { title: '设备主动推送 (push - 需增强固件/上报脚本，毫秒级感知)', value: 'push' },
   { title: '小米云端轮询 (cloud - 官方通道，每 60 秒稳态回读)', value: 'cloud' },
   { title: 'SSH 定时轮询 (ssh - 传统 SSH 轮询通道)', value: 'ssh' },
   { title: '关闭状态感知 (none - 纯本地推算计时)', value: 'none' },
@@ -152,6 +157,7 @@ function openAddSpeaker() {
   speakerForm.value = {
     id: randomId(),
     name: `音箱 ${nextIdx}`,
+    runtime: 'stock',
     control: 'cloud',
     status_mode: 'cloud',
     device_id: '',
@@ -175,7 +181,10 @@ function openEditSpeaker(idx: number) {
   const target = form.value.speakers[idx]
   speakerForm.value = {
     ...target,
-    status_mode: target.status_mode || (target.control === 'custom' ? 'push' : target.control === 'ssh' ? 'ssh' : 'cloud'),
+    runtime: target.runtime || 'stock',
+    status_mode:
+      target.status_mode ||
+      (target.runtime === 'enhanced' ? 'push' : target.control === 'ssh' ? 'ssh' : 'cloud'),
     use_window: target.use_window ?? true,
     status_poll: target.status_poll ?? 0,
     poll_burst: target.poll_burst ?? 0,
@@ -207,10 +216,16 @@ function saveSpeaker() {
     return
   }
 
-  if (sp.control === 'ssh' || sp.control === 'custom') {
+  // 控制通道决定 media；SSH 轮询只是状态通道，不需要改 media。
+  if (sp.control === 'ssh') {
     sp.media = sp.media || 'common'
+  } else if (sp.control === 'cloud') {
+    sp.media = sp.media || 'app_ios'
+  }
+  // 只要有一根轴用到 SSH（控制或状态），就必须有地址和凭据。
+  if (sp.control === 'ssh' || sp.status_mode === 'ssh') {
     if (!sp.ssh_host?.trim()) {
-      speakerDialogError.value = `音箱选择了 ${sp.control === 'custom' ? '定制播放器' : 'SSH'} 控制，但未填写设备地址 (ssh_host)`
+      speakerDialogError.value = '当前音箱的控制或状态通道使用 SSH，但未填写设备地址 (ssh_host)'
       return
     }
     // 凭据状态严格门禁：缺凭据绝对不允许退出音箱配置
@@ -219,8 +234,10 @@ function saveSpeaker() {
       speakerDialogError.value = '当前音箱未设置 SSH 凭据（私钥或密码）。请点击下方「设置 SSH 凭据」完成设置后方可确定退出。'
       return
     }
-  } else if (sp.control === 'cloud') {
-    sp.media = sp.media || 'app_ios'
+  }
+  if (sp.status_mode === 'cloud' && sp.control !== 'cloud' && !sp.device_id?.trim()) {
+    speakerDialogError.value = '状态感知选了「云端轮询」但控制方式不是云端，需要填写小米 Device ID'
+    return
   }
 
   if (editingIndex.value >= 0) {
@@ -263,9 +280,9 @@ async function submitConfig() {
       return
     }
     seenIds.add(sp.id)
-    if (sp.control === 'ssh' || sp.control === 'custom') {
+    if (sp.control === 'ssh' || sp.status_mode === 'ssh') {
       if (!sp.ssh_host?.trim()) {
-        player.error = `音箱 ${sp.name} 选择了 ${sp.control === 'custom' ? '定制播放器' : 'SSH'} 控制，但未填写 SSH 目标主机`
+        player.error = `音箱 ${sp.name} 的控制或状态通道使用 SSH，但未填写 SSH 目标主机`
         return
       }
       const cred = sshCreds.value[sp.id]
@@ -273,6 +290,10 @@ async function submitConfig() {
         player.error = `音箱 ${sp.name} 未设置 SSH 凭据，请点击卡片上的「设置 SSH 凭据」设置后再保存`
         return
       }
+    }
+    if (sp.status_mode === 'cloud' && sp.control !== 'cloud' && !sp.device_id?.trim()) {
+      player.error = `音箱 ${sp.name} 的状态感知选了云端轮询，需要填写小米 Device ID`
+      return
     }
   }
 
@@ -465,8 +486,8 @@ async function submitConfig() {
           >
             <div class="d-flex align-center justify-space-between flex-wrap ga-2">
               <div class="d-flex align-center ga-2 min-w-0">
-                <v-avatar size="28" :color="sp.control === 'custom' ? 'secondary' : sp.control === 'ssh' ? 'accent' : sp.control === 'cloud' ? 'primary' : 'surface-variant'">
-                  <v-icon size="16" :icon="sp.control === 'custom' ? '$laptop' : sp.control === 'ssh' ? '$device' : sp.control === 'cloud' ? '$phone' : '$musicNote'" />
+                <v-avatar size="28" :color="sp.runtime === 'enhanced' ? 'secondary' : sp.control === 'ssh' ? 'accent' : sp.control === 'cloud' ? 'primary' : 'surface-variant'">
+                  <v-icon size="16" :icon="sp.runtime === 'enhanced' ? '$laptop' : sp.control === 'ssh' ? '$device' : sp.control === 'cloud' ? '$phone' : '$musicNote'" />
                 </v-avatar>
                 <div>
                   <div class="text-body-medium font-weight-medium">
@@ -474,11 +495,11 @@ async function submitConfig() {
                     <span class="text-caption mb-dim font-weight-regular ml-1">({{ sp.id }})</span>
                   </div>
                   <div class="text-caption mb-dim d-flex align-center flex-wrap ga-1 mt-0-5">
+                    <v-chip size="x-small" variant="tonal" :color="sp.runtime === 'enhanced' ? 'secondary' : 'surface-variant'">
+                      {{ sp.runtime === 'enhanced' ? '增强固件' : '原厂固件' }}
+                    </v-chip>
                     <span v-if="sp.control === 'cloud'">
                       云端通道 · {{ sp.device_id || '（自动匹配在线音箱）' }} · 通道: {{ sp.media || 'app_ios' }}
-                    </span>
-                    <span v-else-if="sp.control === 'custom'">
-                      定制固件 · 目标: {{ sp.ssh_host || '—' }} · 通道: {{ sp.media || 'common' }}
                     </span>
                     <span v-else-if="sp.control === 'ssh'">
                       SSH 局域网 · 目标: {{ sp.ssh_host || '—' }} · 通道: {{ sp.media || 'common' }}
@@ -570,7 +591,19 @@ async function submitConfig() {
               />
             </v-col>
 
-            <v-col cols="12">
+            <v-col cols="12" md="6">
+              <v-select
+                v-model="speakerForm.runtime"
+                label="运行模式 (runtime)"
+                :items="runtimeOptions"
+                item-title="title"
+                item-value="value"
+                density="compact"
+                hint="设备上跑的是什么固件；增强固件才支持增量加歌"
+                persistent-hint
+              />
+            </v-col>
+            <v-col cols="12" md="6">
               <v-select
                 v-model="speakerForm.control"
                 label="控制方式 (control)"
@@ -578,6 +611,8 @@ async function submitConfig() {
                 item-title="title"
                 item-value="value"
                 density="compact"
+                hint="指令走哪条路：小米云 / 局域网 SSH"
+                persistent-hint
               />
             </v-col>
 
@@ -590,11 +625,11 @@ async function submitConfig() {
                 item-value="value"
                 density="compact"
                 :hint="speakerForm.status_mode === 'push'
-                  ? '推荐：音箱端运行 scripts/state_reporter.sh 推送状态，免除 SSH 轮询开销，机身按键 1~2s 跟手'
+                  ? '音箱端运行 scripts/state_reporter.sh 推送状态，免轮询、机身按键 1~2s 跟手；需增强固件或自行安装脚本'
                   : speakerForm.status_mode === 'cloud'
-                  ? '云端每 60 秒轮询一次状态快照'
+                  ? '通过小米云端回读（每 60 秒稳态；刚操作过会临时加密到 5 秒）'
                   : speakerForm.status_mode === 'ssh'
-                  ? '服务端定时通过 SSH 发起 ubus 轮询'
+                  ? '服务端定时通过 SSH 发起 ubus 轮询（需要 ssh_host 与凭据）'
                   : '彻底关闭状态感知，仅依赖服务端本地计时'"
                 persistent-hint
               />
@@ -631,8 +666,8 @@ async function submitConfig() {
               </v-col>
             </template>
 
-            <!-- SSH / 定制固件 专属配置 -->
-            <template v-if="speakerForm.control === 'ssh' || speakerForm.control === 'custom'">
+            <!-- SSH 相关配置：控制走 SSH 或状态走 SSH 轮询，任一成立都要填 -->
+            <template v-if="speakerForm.control === 'ssh' || speakerForm.status_mode === 'ssh'">
               <v-col cols="12" md="6">
                 <v-text-field
                   v-model="speakerForm.ssh_host"
@@ -674,7 +709,7 @@ async function submitConfig() {
                   persistent-hint
                 />
               </v-col>
-              <v-col cols="12" md="4">
+              <v-col v-if="speakerForm.control === 'ssh'" cols="12" md="4">
                 <v-text-field
                   v-model="speakerForm.media"
                   label="音频通道 (media)"

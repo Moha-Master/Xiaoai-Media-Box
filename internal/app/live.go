@@ -152,7 +152,7 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	s.clearPendingEdit()
 	s.clearStartWait() // 音乐那条起播登记作废，别在直播里触发补发
 	if v := s.q.View(0); v.Current != nil && v.Playing {
-		if err := s.player.Stop(ctx); err != nil {
+		if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 			log.Printf("[%s] 切直播时停音乐失败（继续下发直播）：%v", s.speaker.Name, err)
 		}
 	}
@@ -170,7 +170,7 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 			s.live.probeDue = time.Now().Add(2 * time.Second)
 		}
 		s.liveMu.Unlock()
-		if err := s.player.Stop(ctx); err != nil {
+		if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 			log.Printf("[%s] 换直播前停旧管线失败（继续尝试下发）：%v", s.speaker.Name, err)
 		}
 		select {
@@ -188,7 +188,7 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		Cover:    ch.Logo(),
 		Duration: 0, // 直播没有「总时长」
 	}
-	if err := s.player.Play(ctx, url, t); err != nil {
+	if err := s.dev(func() error { return s.player.Play(ctx, url, t) }); err != nil {
 		return fmt.Errorf("下发直播失败：%w", err)
 	}
 
@@ -215,7 +215,7 @@ func (s *Session) StopLive(ctx context.Context) bool {
 	if !was {
 		return false
 	}
-	if err := s.player.Stop(ctx); err != nil {
+	if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 		log.Printf("[%s] 停直播时 Stop 失败：%v", s.speaker.Name, err)
 	}
 	s.exitLive("用户停止")
@@ -233,7 +233,7 @@ func (s *Session) PauseLive(ctx context.Context) error {
 	if ref == nil {
 		return fmt.Errorf("当前不在直播")
 	}
-	if err := s.player.Pause(ctx); err != nil {
+	if err := s.dev(func() error { return s.player.Pause(ctx) }); err != nil {
 		return err
 	}
 	s.liveMu.Lock()
@@ -275,7 +275,7 @@ func (s *Session) ResumeLive(ctx context.Context) error {
 	} else {
 		log.Printf("[%s] ⚠️ 恢复直播回查频道失败，退回旧地址（可能已过期）", s.speaker.Name)
 	}
-	if err := s.player.Play(ctx, url, t); err != nil {
+	if err := s.dev(func() error { return s.player.Play(ctx, url, t) }); err != nil {
 		return err
 	}
 	s.liveMu.Lock()

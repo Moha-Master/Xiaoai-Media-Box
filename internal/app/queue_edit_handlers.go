@@ -56,7 +56,7 @@ func (a *App) hQueueRemove(w http.ResponseWriter, r *http.Request) {
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
 	if req.All {
-		if err := s.player.Stop(r.Context()); err != nil {
+		if err := s.dev(func() error { return s.player.Stop(r.Context()) }); err != nil {
 			writeErr(w, 502, err)
 			return
 		}

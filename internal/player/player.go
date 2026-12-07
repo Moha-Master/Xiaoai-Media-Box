@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -20,6 +21,11 @@ import (
 )
 
 // Player 是“设备侧执行面”的抽象。设备不在线/正在调试时用 noop，整套逻辑照样能跑。
+//
+// 约定（重要，别加回来）：**下发指令是一锤子买卖**。
+// 传输层失败时不保证命令有没有被执行，因此任何实现都不得自动重发；
+// 「验证确认未生效」的补发只允许出现在上层明确核对过设备真值之后
+// （seek / 起播确认都不再做自动重发，见 internal/app）。
 type Player interface {
 	Play(ctx context.Context, url string, t netease.Track) error
 	Pause(ctx context.Context) error
@@ -30,6 +36,13 @@ type Player interface {
 	Seek(ctx context.Context, positionMs int) error
 	Volume(ctx context.Context, value int) error
 	Describe() string
+}
+
+// TransportMonitor 是长连接播放器的可选能力：传输层断开时向 Down 发一次信号
+// （缓冲 1、非阻塞，重复断开不排队）。服务端据此立即安排一次探测/重连，
+// 判定规则见 internal/app/poll.go 的 liveness。
+type TransportMonitor interface {
+	Down() <-chan struct{}
 }
 
 // WindowTrack 是推给设备的一首。
@@ -203,23 +216,39 @@ type ubusSSHPlayer struct {
 	timeout int
 	media   string
 	playTyp int
-	// opMu 串行化所有远端操作：每次操作都新建一条 SSH 连接，并发握手会被
-	// 设备 sshd 直接 reset（拖音量/进度条、连点切歌都会触发）。只串行、不合并，
-	// 业务层的合并（音量同值、进度松手）仍在上面做。
+	// opMu 串行化所有远端操作：ubus 调用很轻，但媒体操作要按顺序落到设备上；
+	// 连接本身是常驻的，串行不再是为了规避握手（那是老实现的限制）。
 	opMu sync.Mutex
+
+	// 常驻连接。connMu 只保护 client 指针；拨号/关闭都在锁内，避免并发重拨。
+	connMu sync.Mutex
+	client *ssh.Client
+	down   chan struct{} // 断开信号（缓冲 1）
+	done   chan struct{} // Close 时关闭，停止 keepalive
+	closed bool
 }
+
+// sshKeepAlive 是应用层心跳间隔。SSH 本身不保证半开连接会被发现（拔电/WiFi 掉线
+// 不会有 FIN），而内核 TCP keepalive 的探测次数不可控（默认 9 次，最坏 2 分钟级）。
+const sshKeepAlive = 15 * time.Second
+
+// sshOpTimeout 是单次远端命令的硬上限（见 runOutInput 的注释）。
+const sshOpTimeout = 10 * time.Second
 
 // NewUbusSSH 返回通过 SSH 调设备 ubus 的播放器。
 //
 // 认证走 golang.org/x/crypto/ssh（内存里的私钥/密码），不再 fork 一个 `ssh` 进程：
 // 密码认证因此可用，私钥也不必以明文文件形式落盘。
+//
+// 连接是**常驻**的：每条操作只开一个 channel，不再重新握手（实测一次握手
+// 0.3~0.4s，连点下一首/拖音量时还会把设备 sshd 撞到 connection reset）。
 func NewUbusSSH(sp config.SpeakerConfig, cred sshcred.Entry) (Player, error) {
 	user, addr := sshcred.SplitHost(sp.SSHHost, sp.SSHUser)
 	methods, err := sshcred.AuthMethods(cred)
 	if err != nil {
 		return nil, fmt.Errorf("%s 的 SSH 凭据不可用：%w", sp.Name, err)
 	}
-	return &ubusSSHPlayer{
+	p := &ubusSSHPlayer{
 		host:    sp.SSHHost,
 		addr:    addr,
 		user:    user,
@@ -227,54 +256,208 @@ func NewUbusSSH(sp config.SpeakerConfig, cred sshcred.Entry) (Player, error) {
 		timeout: sp.UbusTimeout,
 		media:   sp.Media,
 		playTyp: sp.PlayType,
-	}, nil
+		down:    make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
+	go p.keepaliveLoop()
+	return p, nil
 }
 
 func (p *ubusSSHPlayer) Describe() string {
-	return fmt.Sprintf("ubus-ssh → %s（media=%s）", p.host, p.media)
+	return fmt.Sprintf("ubus-ssh → %s（media=%s，常驻连接）", p.host, p.media)
 }
 
-func (p *ubusSSHPlayer) runOut(ctx context.Context, remote string) ([]byte, error) {
-	return p.runOutInput(ctx, remote, nil)
+// Down 实现 player.TransportMonitor：连接断开时通知服务端安排一次探测/重连。
+func (p *ubusSSHPlayer) Down() <-chan struct{} { return p.down }
+
+// Close 停止心跳并断开常驻连接（Session 停止 / 热重载时调用）。
+func (p *ubusSSHPlayer) Close() error {
+	p.connMu.Lock()
+	if p.closed {
+		p.connMu.Unlock()
+		return nil
+	}
+	p.closed = true
+	c := p.client
+	p.client = nil
+	p.connMu.Unlock()
+	close(p.done)
+	if c != nil {
+		_ = c.Close()
+	}
+	return nil
 }
 
-// runOutInput 和 runOut 一样，但把 stdin 喂给远端 shell。
-//
-// 设备 sshd 对**命令行长度**有约 8KB 的硬限制（实测 8000B 正常、10000B 直接
-// "Connection reset by peer"）。整窗 payload 一旦超过这个量级，就不能再塞进
-// ssh 的 command 参数，只能走 stdin 传到设备临时文件再由远端展开。
-func (p *ubusSSHPlayer) runOutInput(ctx context.Context, remote string, stdin []byte) ([]byte, error) {
-	// 所有远端操作在此串行：并发 SSH 握手会被设备 sshd reset。
-	// 只串行、不合并——需要合并的语义（音量同值、进度松手）在调用方做。
-	p.opMu.Lock()
-	defer p.opMu.Unlock()
-	// 一次操作一条连接（与原来的 `exec ssh` 等价，不做连接池）。
-	// 用一次操作的超时同时约束拨号/握手/读写，避免 device 卡住时挂死。
-	timeout := 15 * time.Second
+// ensureClient 返回可用连接，必要时拨号。调用方持有 opMu 或不与操作并发。
+func (p *ubusSSHPlayer) ensureClient(ctx context.Context) (*ssh.Client, error) {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.closed {
+		return nil, Wrap(ErrTransport, fmt.Errorf("ssh %s：播放器已关闭", p.host))
+	}
+	if p.client != nil {
+		return p.client, nil
+	}
+	timeout := 8 * time.Second
 	if dl, ok := ctx.Deadline(); ok {
-		if d := time.Until(dl); d > 0 {
+		if d := time.Until(dl); d > 0 && d < timeout {
 			timeout = d
 		}
 	}
-	client, err := sshcred.Dial(ctx, p.addr, p.user, p.auth, timeout)
+	client, err := sshcred.DialPersist(ctx, p.addr, p.user, p.auth, timeout)
+	if err != nil {
+		return nil, classifySSHErr(fmt.Errorf("ssh %s：%w", p.host, err))
+	}
+	p.client = client
+	return client, nil
+}
+
+// invalidate 关掉当前连接并通知服务端。只在「连接曾经存在」时发信号，
+// 避免关机/热重载时误报一次离线。
+func (p *ubusSSHPlayer) invalidate() {
+	p.connMu.Lock()
+	c := p.client
+	p.client = nil
+	closed := p.closed
+	p.connMu.Unlock()
+	if c == nil {
+		return
+	}
+	_ = c.Close()
+	if !closed {
+		select {
+		case p.down <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// keepaliveLoop 是半开连接的唯一发现手段。
+//
+// 用 SSH 全局请求而不是 `exec true`：后者每 15s 在设备上 fork 一个进程。
+// wantReply=true 时服务端必须回 REQUEST_SUCCESS/FAILURE（Dropbear 不支持该请求
+// 也会回 failure），所以拿到任何回复都代表链路活着；错误或超时就作废连接。
+func (p *ubusSSHPlayer) keepaliveLoop() {
+	t := time.NewTicker(sshKeepAlive)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-t.C:
+		}
+		p.connMu.Lock()
+		c := p.client
+		p.connMu.Unlock()
+		if c == nil {
+			continue // 还没连上（或已断开待重拨），交给探测路径
+		}
+		// SendRequest 没有 ctx：用 goroutine + 超时兜底，超时就作废连接（Close 会
+		// 让阻塞的调用立刻返回），避免心跳 goroutine 永久卡住。
+		res := make(chan error, 1)
+		go func() {
+			_, _, err := c.SendRequest("keepalive@openssh.com", true, nil)
+			res <- err
+		}()
+		select {
+		case err := <-res:
+			if err != nil {
+				log.Printf("[ssh] %s 心跳失败：%v", p.host, err)
+				p.invalidate()
+			}
+		case <-time.After(10 * time.Second):
+			log.Printf("[ssh] %s 心跳超时 → 作废连接", p.host)
+			p.invalidate()
+		case <-p.done:
+			return
+		}
+	}
+}
+
+// classifySSHErr 把握手/认证错误分成「凭据问题」和「传输问题」。
+func classifySSHErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	// x/crypto 没有导出认证错误类型，只认它固定的文案。
+	if strings.Contains(err.Error(), "unable to authenticate") ||
+		strings.Contains(err.Error(), "no supported methods remain") {
+		return Wrap(ErrAuth, err)
+	}
+	return Wrap(ErrTransport, err)
+}
+
+// runOutInput 在常驻连接上开一个 channel 执行远端命令。
+//
+// 超时/中断会作废整条连接（ssh.Channel 没有 deadline），下一次操作自动重拨。
+// 命令失败**不重发**：见 Player 接口上的约定。
+func (p *ubusSSHPlayer) runOutInput(ctx context.Context, remote string, stdin []byte) ([]byte, error) {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	client, err := p.ensureClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer client.Close()
-
 	sess, err := client.NewSession()
 	if err != nil {
-		return nil, fmt.Errorf("ssh %s 建立会话失败：%w", p.host, err)
+		p.invalidate()
+		return nil, Wrap(ErrTransport, fmt.Errorf("ssh %s 建立会话失败：%w", p.host, err))
 	}
 	defer sess.Close()
 	if stdin != nil {
 		sess.Stdin = bytes.NewReader(stdin)
 	}
-	out, err := sess.CombinedOutput(remote)
-	if err != nil {
-		return out, fmt.Errorf("ssh %s 执行失败: %v: %s", p.host, err, strings.TrimSpace(string(out)))
+
+	// 单次远端命令的硬上限：ubus 调用是毫秒级，窗口推送也在 1~2s 内；10s 还没回
+	// 基本就是设备卡死。**不要**拿 ctx 的 deadline 当这个上限——handler 的 ctx 普遍
+	// 给 15~30s，那样"卡死"会被误判成"调用方取消"（不算设备不可达）。
+	timeout := sshOpTimeout
+	type runRes struct {
+		out []byte
+		err error
 	}
-	return out, nil
+	ch := make(chan runRes, 1)
+	go func() {
+		out, err := sess.CombinedOutput(remote)
+		ch <- runRes{out, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err == nil {
+			return r.out, nil
+		}
+		// ExitError = 命令真的执行了、只是退出码非 0。ubus CLI 把 ubus 状态码
+		// 直接当退出码返回：7=TIMEOUT、10=CONNECTION_FAILED 说明 mediaplayer/ubusd
+		// 没响应（设备可达但服务卡死），要按"不可达"计数；其余（参数错、方法不存在、
+		// 业务拒绝）都只是命令失败。
+		var exitErr *ssh.ExitError
+		if errors.As(r.err, &exitErr) {
+			class := ErrCommand
+			switch exitErr.ExitStatus() {
+			case 7, 10: // UBUS_STATUS_TIMEOUT / UBUS_STATUS_CONNECTION_FAILED
+				class = ErrTransport
+			}
+			return r.out, Wrap(class, fmt.Errorf("ssh %s 执行失败: %v: %s",
+				p.host, r.err, strings.TrimSpace(string(r.out))))
+		}
+		p.invalidate()
+		return r.out, Wrap(ErrTransport, fmt.Errorf("ssh %s 执行中断：%w", p.host, r.err))
+	case <-time.After(timeout):
+		if ctx.Err() != nil {
+			// 调用方自己的 ctx 到点/断开：不是设备的问题（可能是浏览器断开），
+			// 不计入可达性，也不作废连接。
+			return nil, Wrap(ErrCommand, fmt.Errorf("ssh %s 操作被取消：%v", p.host, ctx.Err()))
+		}
+		p.invalidate()
+		return nil, Wrap(ErrTransport, fmt.Errorf("ssh %s 操作超时（%s）", p.host, timeout))
+	case <-ctx.Done():
+		return nil, Wrap(ErrCommand, fmt.Errorf("ssh %s 操作被取消：%w", p.host, ctx.Err()))
+	}
+}
+
+func (p *ubusSSHPlayer) runOut(ctx context.Context, remote string) ([]byte, error) {
+	return p.runOutInput(ctx, remote, nil)
 }
 
 func (p *ubusSSHPlayer) run(ctx context.Context, remote string) error {
@@ -407,7 +590,7 @@ func (p *ubusSSHPlayer) ubusCallChecked(ctx context.Context, method string, payl
 		Code int `json:"code"`
 	}
 	if err := json.Unmarshal(out[i:], &r); err == nil && r.Code != 0 {
-		return fmt.Errorf("ubus %s code=%d", method, r.Code)
+		return Wrap(ErrCommand, fmt.Errorf("ubus %s code=%d", method, r.Code))
 	}
 	return nil
 }
@@ -478,14 +661,17 @@ func asInt64(v any) int64 {
 //
 // 实机踩到的坑：`ssh root@… "ubus call …"` 的 stdout 前面带着**登录 banner**
 // （ROM Type / Ver 那一坨），直接 Unmarshal 必失败。所以先截取第一个 `{` 到最后一个 `}`。
+//
+// 解析失败一律归到 ErrNoData：能拿到输出说明链路是通的，只是没有可用的状态数据
+// （设备刚重启/mediaplayer 还没就绪）。把它算成"离线"会误伤正常待机的设备。
 func ParseStatus(raw []byte) (DeviceStatus, error) {
 	body, err := extractJSON(raw)
 	if err != nil {
-		return DeviceStatus{}, err
+		return DeviceStatus{}, Wrap(ErrNoData, err)
 	}
 	var top map[string]any
 	if err := json.Unmarshal(body, &top); err != nil {
-		return DeviceStatus{}, fmt.Errorf("状态不是合法 JSON：%w: %s", err, util.Snippet(body))
+		return DeviceStatus{}, Wrap(ErrNoData, fmt.Errorf("状态不是合法 JSON：%w: %s", err, util.Snippet(body)))
 	}
 	m := top
 	if info, ok := top["info"]; ok {

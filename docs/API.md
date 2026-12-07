@@ -4,7 +4,7 @@
 |---|---|---|
 | GET | `/` | 内置播放器 WebUI（见上） |
 | GET | `/healthz` | 存活 + `version`/`api` + 登录状态 + 播放器类型 |
-| GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段；设备推送静默超时时 `unreachable=true`；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
+| GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段；设备无法访问时 `unreachable=true`（推送静默超时，或轮询连续 3 次探测失败；此时队列视图冻结、`playing=false`）；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
 | GET | `/api/queue` | **完整队列**（`tracks[]` + 当前下标），WebUI / HA 浏览用 |
 | POST | `/api/queue/remove` | 删除第 N 首：`{"index":5}`；`{"all":true}` = 清空并停止。播放中**不打断当前曲**：只标脏，推送模式在曲尾换窗、轮询模式等设备换歌后同步；暂停中只记标记、等 `/api/resume` 再同步（**不会突然出声**） |
 | POST | `/api/queue/move` | 重排：`{"from":8,"to":2}`（`to` 是移动后的下标）。当前曲身份不变，设备侧同步规则同上 |

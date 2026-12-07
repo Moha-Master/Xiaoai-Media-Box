@@ -325,6 +325,8 @@ export interface SearchAllReply {
 export interface Speaker {
   id: string
   name: string
+  /** 设备固件：stock | enhanced（仅展示用） */
+  runtime?: string
   control: string
   status_mode?: string
   /** 设备不可达（推送静默超时）：此时 playing/current 都是最后已知值 */
@@ -348,7 +350,9 @@ export interface Account {
 export interface SpeakerConfig {
   id: string
   name: string
-  control: 'cloud' | 'ssh' | 'custom' | 'noop' | string
+  /** 设备固件：stock（原厂，默认）| enhanced（增强，自研 mediaplayer） */
+  runtime?: 'stock' | 'enhanced' | string
+  control: 'cloud' | 'ssh' | 'noop' | string
   status_mode?: 'cloud' | 'push' | 'ssh' | 'none' | string
   device_id?: string
   ssh_host?: string

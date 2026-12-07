@@ -146,12 +146,12 @@ func (a *App) hSetupFinish(w http.ResponseWriter, r *http.Request) {
 	// SSH / 定制音箱缺凭据不能保存：新行为是启动直接报错（不再降级 noop），
 	// 别让"看起来配好了"的配置落盘后把服务起不来。
 	for _, sp := range cfg.Speakers {
-		if sp.Control == "ssh" || sp.Control == "custom" {
+		if sp.Control == "ssh" || sp.StatusMode == "ssh" {
 			a.credMu.Lock()
 			_, ok := a.sshCreds[sp.ID]
 			a.credMu.Unlock()
 			if !ok {
-				writeErr(w, 400, fmt.Errorf("音箱 %q 缺少 SSH 凭据，请先上传私钥或密码", sp.Name))
+				writeErr(w, 400, fmt.Errorf("音箱 %q 缺少 SSH 凭据（控制或状态通道用到 SSH），请先上传私钥或密码", sp.Name))
 				return
 			}
 		}

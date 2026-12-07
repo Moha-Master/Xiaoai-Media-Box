@@ -17,7 +17,8 @@ var (
 	}
 	validLoop       = map[string]bool{"none": true, "list": true, "single": true, "shuffle": true}
 	validStreamMode = map[string]bool{"redirect": true, "proxy": true}
-	validControl    = map[string]bool{"ssh": true, "cloud": true, "custom": true, "noop": true}
+	validControl    = map[string]bool{"ssh": true, "cloud": true, "noop": true}
+	validRuntime    = map[string]bool{"stock": true, "enhanced": true}
 	validStatusMode = map[string]bool{"cloud": true, "push": true, "ssh": true, "none": true}
 )
 
@@ -93,13 +94,19 @@ func (c Config) Validate() error {
 			}
 		}
 		if !validControl[sp.Control] {
-			add("%s（%s）的 control=%q 不支持（cloud / ssh / noop）", where, sp.Name, sp.Control)
+			add("%s（%s）的 control=%q 不支持（cloud / ssh）", where, sp.Name, sp.Control)
+		}
+		if !validRuntime[sp.Runtime] {
+			add("%s（%s）的 runtime=%q 不支持（stock / enhanced）", where, sp.Name, sp.Runtime)
 		}
 		if sp.StatusMode != "" && !validStatusMode[sp.StatusMode] {
 			add("%s（%s）的 status_mode=%q 不支持（cloud / push / ssh / none）", where, sp.Name, sp.StatusMode)
 		}
-		if (sp.Control == "ssh" || sp.Control == "custom") && strings.TrimSpace(sp.SSHHost) == "" {
-			add("%s（%s）选择 %s 但缺少 ssh_host", where, sp.Name, sp.Control)
+		if (sp.Control == "ssh" || sp.StatusMode == "ssh") && strings.TrimSpace(sp.SSHHost) == "" {
+			add("%s（%s）选择了 SSH（control 或 status_mode）但缺少 ssh_host", where, sp.Name)
+		}
+		if sp.StatusMode == "cloud" && sp.Control != "cloud" && strings.TrimSpace(sp.DeviceID) == "" {
+			add("%s（%s）的状态感知选了云端轮询，但 control 不是云端且没填 device_id（跨源云端探测需要它）", where, sp.Name)
 		}
 		if sp.StatusPoll < -1 {
 			add("%s（%s）的 status_poll=%d 不合法（-1 关闭，0 按默认，其余为秒）", where, sp.Name, sp.StatusPoll)

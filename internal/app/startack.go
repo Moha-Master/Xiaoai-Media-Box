@@ -18,8 +18,9 @@ package app
 // 设备照样把这首歌写进 audio_id 并报 status=1，而 position/duration 恒为 0——
 // 只认 audio_id 会被这种"设备自己以为在播"骗过去，进度才是真出声的证据。
 //   - 窗口内确认 → 一切照旧；
-//   - 超时未确认 → 先补发一次；补发还不认 → 判**起播失败**：队列停在这首歌
-//     （不推进、不切歌）、这一笔不计播放时长、对外给出 play_error。
+//   - 超时未确认 → 直接判**起播失败**（**不补发**：下发指令一锤子买卖，见
+//     player.Player 的约定）：队列停在这首歌（不推进、不切歌）、这一笔不计播放
+//     时长、对外给出 play_error；
 //   - 之后任何一帧带进度的真值认领了这首歌，失败标记自动解除。
 //
 // 只在拿得到设备真相的通道上判（有探针，或 status_mode=push）。
@@ -31,15 +32,14 @@ import (
 	"time"
 )
 
-// startAckTries 是判失败之前的下发次数：首推 + 一次补发。
-const startAckTries = 2
-
+// pendingStart 是「已下发、等设备认领」的登记。
+//
+// 没有补发：设备没认领就判一次失败（失败标记是暂定的，之后任何一帧带进度的
+// 真值认领了它都会自动解除）。下发指令是一锤子买卖，见 player.Player 的约定。
 type pendingStart struct {
 	songID int64
 	label  string
-	sentAt time.Time
 	due    time.Time
-	tries  int // 已下发次数
 }
 
 type startFault struct {
@@ -74,8 +74,7 @@ func (s *Session) startAckWindow() time.Duration {
 
 // expectStart 登记「刚把这首歌推下去了，等设备认领」。
 //
-// 同一首重复登记（补发）顺延窗口并累加次数，换歌则重新计数——所以补发路径
-// 直接复用 startCurrent，不用额外传状态。
+// 同一首重复登记（用户再点一次播放）顺延窗口；换歌则重新计时。
 func (s *Session) expectStart(id int64, label string) {
 	if id == 0 || !s.hasDeviceTruth() {
 		return
@@ -84,11 +83,9 @@ func (s *Session) expectStart(id int64, label string) {
 	window := s.startAckWindow()
 	s.ackMu.Lock()
 	if p := s.pendStart; p != nil && p.songID == id {
-		p.tries++
-		p.sentAt = now
 		p.due = now.Add(window)
 	} else {
-		s.pendStart = &pendingStart{songID: id, label: label, sentAt: now, due: now.Add(window), tries: 1}
+		s.pendStart = &pendingStart{songID: id, label: label, due: now.Add(window)}
 	}
 	// 重新下发就重新给机会：上一次的失败标记不再挂着
 	s.startFault = nil
@@ -156,38 +153,27 @@ func (s *Session) startFaultInfo() (map[string]any, bool) {
 	}, true
 }
 
-// checkStartAck 由调度器每拍调用。锁的粒度和 syncWithDevice 的约定一致：
-// 判定在锁内、下发在锁外（startCurrent 会回到 expectStart 再拿一次锁）。
+// checkStartAck 由调度器每拍调用。只做判定，**不补发**（一锤子买卖）。
+//
+// 能力闸门：这条通道从来没报过进度（原厂机 + 云端 player_get_play_status 常见如此），
+// "看不见进度"不等于"没在播"，没有判据就不要下结论。
 func (s *Session) checkStartAck(ctx context.Context) {
+	_ = ctx
 	s.ackMu.Lock()
 	if s.pendStart == nil || time.Now().Before(s.pendStart.due) {
 		s.ackMu.Unlock()
 		return
 	}
 	p := *s.pendStart
-	if p.tries < startAckTries {
-		s.pendStart.due = time.Now().Add(s.startAckWindow())
+	s.pendStart = nil
+	if !s.devProgressSeen.Load() {
 		s.ackMu.Unlock()
-		// 能力闸门：这条通道从来没报过进度（原厂机 + 云端 player_get_play_status
-		// 常见如此），"看不见进度"不等于"没在播"，没有判据就不要下结论。
-		if !s.devProgressSeen.Load() {
-			if !s.ackSkipped.Swap(true) {
-				log.Printf("[%s] ℹ️ 状态回读里没有进度信息，起播确认对本机不适用（跳过对账，只提示一次）",
-					s.speaker.Name)
-			}
-			s.ackMu.Lock()
-			s.pendStart = nil
-			s.ackMu.Unlock()
-			return
-		}
-		log.Printf("[%s] ⚠️ 设备在 %v 内没真的播 %s（audio_id 对不上或位置不动）→ 补发一次",
-			s.speaker.Name, s.startAckWindow(), p.label)
-		if err := s.startCurrent(ctx); err != nil {
-			log.Printf("[%s] 补发起播失败：%v", s.speaker.Name, err)
+		if !s.ackSkipped.Swap(true) {
+			log.Printf("[%s] ℹ️ 状态回读里没有进度信息，起播确认对本机不适用（跳过对账，只提示一次）",
+				s.speaker.Name)
 		}
 		return
 	}
-	s.pendStart = nil
 	s.startFault = &startFault{songID: p.songID, label: p.label, at: time.Now()}
 	s.ackMu.Unlock()
 
@@ -195,7 +181,7 @@ func (s *Session) checkStartAck(ctx context.Context) {
 	// 位置归零：这首歌从头到尾没响过，留着本地插值出来的 20 秒只会让人以为"播过"。
 	s.q.SyncPosition(0, false)
 	s.tracker.discard()
-	log.Printf("[%s] ❌ 起播失败：%s 已下发 %d 次，设备始终没有真的播它（既没报出对应 audio_id，位置也一动不动）；"+
+	log.Printf("[%s] ❌ 起播失败：%s 下发后设备始终没有真的播它（既没报出对应 audio_id，位置也一动不动）；"+
 		"队列停在原地，不再自动切歌。检查设备是否在线、这首歌是否有版权/VIP；想继续就再点播放",
-		s.speaker.Name, p.label, startAckTries)
+		s.speaker.Name, p.label)
 }

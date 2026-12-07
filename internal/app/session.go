@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"strings"
@@ -27,7 +28,9 @@ type Session struct {
 
 	// 设备状态回读
 	probe           player.StatusProbe
+	probeCloser     io.Closer // 跨源探测独立建的播放器（SSH）要单独关
 	probeEvery      time.Duration
+	probeTimeout    time.Duration // 单次探测超时（固定值，不随稳态间隔膨胀）
 	device          deviceTracker
 	deviceErrLogged string
 	endedID         atomic.Int64
@@ -41,13 +44,19 @@ type Session struct {
 	endProbeID   int64
 	endProbeAt   time.Time
 
-	// 设备可达性（status_mode=push 专用，见 poll.go 的 push 部分）。
-	// 推送模式没有探针，"设备还在不在"只能靠"多久没收到上报"推断；
+	// 设备可达性。poll 与 push 共用同一套结论：
+	//   - push：静默超过阈值；
+	//   - poll / 长连接：连续 probeFailThreshold 次"拿不到状态"的探测失败。
 	// unreachable 期间整个播放器冻结：进度停在 frozenPosMs，对外一律报"未知"。
 	pushTim     pushTiming   // 由配置推出来的推送节奏与静默阈值
 	lastPushAt  atomic.Int64 // 上次拿到设备数据的 Unix 秒（拉取 / 推送都记）
 	unreachable atomic.Bool
 	frozenPosMs atomic.Int64
+	// 连续探测失败计数（传输类 + 命令类；空状态/鉴权除外）。healthMu 与 poll.mu
+	// 分开，锁序固定 healthMu → poll.mu（noteProbeResult 里先释放 healthMu 再 markUnstable）。
+	healthMu   sync.Mutex
+	failStreak int
+	liveReason string
 
 	// 起播对账的能力位（见 startack.go）：这台设备的状态回读**至少报过一次进度**
 	// （position>0 或 duration>0）。一次都没见过，就说明这条通道给不了判据
@@ -182,16 +191,31 @@ func newSession(a *App, sp config.SpeakerConfig) (*Session, error) {
 	s.intents.s = s
 	s.q.SetShuffle(queue.WantsShuffle(a.cfg.Loop))
 	s.pushTim = pushTimingFromConfig(sp)
+	// 单次探测超时固定：老实现用 probeEvery+4s（稳态 60s → 64s），一次挂起的探测
+	// 会把"连续 3 次失败判离线"拖成几分钟。ssh 常驻后一次状态查询只要几十毫秒。
+	s.probeTimeout = 8 * time.Second
+	if sp.StatusMode == "cloud" {
+		s.probeTimeout = 12 * time.Second
+	} else {
+		s.probeTimeout = 6 * time.Second
+	}
 	if sp.StatusMode == "push" {
 		// 推送模式：不设 probe（永不发起拉取），新鲜度用静默阈值表达，见 deviceFresh
 		s.probeEvery = s.pushTim.offline
-	} else if probe, ok := p.(player.StatusProbe); ok && sp.StatusPoll >= 0 {
-		s.initPoll()
-		s.probe = probe
-		if sp.StatusPoll > 0 {
-			s.probeEvery = time.Duration(sp.StatusPoll) * time.Second
-		} else {
-			s.probeEvery = 5 * time.Second // 0 按 5 秒；要关掉写 -1
+	} else if sp.StatusMode != "" && sp.StatusMode != "none" && sp.StatusPoll >= 0 {
+		probe, closer, err := newProbe(a, sp, p)
+		if err != nil {
+			return nil, err
+		}
+		if probe != nil {
+			s.initPoll()
+			s.probe = probe
+			s.probeCloser = closer
+			if sp.StatusPoll > 0 {
+				s.probeEvery = time.Duration(sp.StatusPoll) * time.Second
+			} else {
+				s.probeEvery = 5 * time.Second // 0 按 5 秒；要关掉写 -1
+			}
 		}
 	}
 	if _, ok := p.(player.WindowPlayer); ok && (sp.UseWindow == nil || *sp.UseWindow) {
@@ -230,12 +254,24 @@ func (s *Session) start(parent context.Context) {
 	go s.runPoll(s.ctx)
 	go s.runScheduler(s.ctx)
 	go s.runAlarmPoll(s.ctx)
+	// 长连接（SSH）断开时立即安排一次探测/重拨；没有这个接口的播放器（cloud/noop）
+	// 走"探测失败计数"那条路。
+	if tm, ok := s.player.(player.TransportMonitor); ok {
+		go s.watchTransport(tm.Down())
+	}
 }
 
 // stop 优雅关闭 Session（取消 context，触发队列快照落盘与播放记录结算）。
 func (s *Session) stop() {
 	if s.cancel != nil {
 		s.cancel()
+	}
+	// 常驻连接必须显式关闭：热重载/热删音箱时否则会漏掉心跳 goroutine 和 fd。
+	if c, ok := s.player.(interface{ Close() error }); ok {
+		_ = c.Close()
+	}
+	if s.probeCloser != nil {
+		_ = s.probeCloser.Close()
 	}
 }
 
@@ -260,6 +296,9 @@ func (s *Session) updateTrackerConfig(cfg config.Config) {
 // speakerNeedsSessionRecreate 比较新老配置，判断音箱是否需要重建底层播放器与通道。
 func speakerNeedsSessionRecreate(oldSp, newSp config.SpeakerConfig) bool {
 	if !strings.EqualFold(oldSp.Control, newSp.Control) {
+		return true
+	}
+	if !strings.EqualFold(oldSp.Runtime, newSp.Runtime) {
 		return true
 	}
 	if !strings.EqualFold(oldSp.StatusMode, newSp.StatusMode) {
@@ -313,7 +352,7 @@ func (s *Session) startCurrent(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := s.player.Play(ctx, s.app.deviceURL(t.ID), t); err != nil {
+		if err := s.dev(func() error { return s.player.Play(ctx, s.app.deviceURL(t.ID), t) }); err != nil {
 			return err
 		}
 		s.q.MarkPlaying()
@@ -349,13 +388,14 @@ func (s *Session) next(ctx context.Context) error {
 			}
 			return s.startCurrent(ctx)
 		}
-		if err := s.player.Next(ctx); err != nil {
+		if err := s.dev(func() error { return s.player.Next(ctx) }); err != nil {
 			return err
 		}
 		if _, _, ok := s.q.Move(1, false); !ok {
 			return s.stopAtEnd()
 		}
 		s.q.MarkPlaying()
+		s.probeSoon("下一首")
 		return nil
 	}
 	if _, _, ok := s.q.Move(1, false); !ok {
@@ -378,11 +418,12 @@ func (s *Session) prev(ctx context.Context) error {
 			s.q.Move(-1, false)
 			return s.startCurrent(ctx)
 		}
-		if err := s.player.Prev(ctx); err != nil {
+		if err := s.dev(func() error { return s.player.Prev(ctx) }); err != nil {
 			return err
 		}
 		s.q.Move(-1, false)
 		s.q.MarkPlaying()
+		s.probeSoon("上一首")
 		return nil
 	}
 	s.q.Move(-1, false)
@@ -393,7 +434,7 @@ func (s *Session) prev(ctx context.Context) error {
 func (s *Session) stopAtEnd() error {
 	log.Printf("[%s] ⏹ 队列已到末尾（不循环），停止播放", s.speaker.Name)
 	if s.player != nil {
-		if err := s.player.Stop(context.Background()); err != nil {
+		if err := s.dev(func() error { return s.player.Stop(context.Background()) }); err != nil {
 			log.Printf("[%s] 停止播放器失败：%v", s.speaker.Name, err)
 		}
 	}
@@ -453,7 +494,7 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 		orderTracks = append(orderTracks, tracks[n])
 	}
 	win := s.makeWindowTracks(orderTracks)
-	if err := wp.PlayWindow(ctx, win, 0); err != nil {
+	if err := s.dev(func() error { return wp.PlayWindow(ctx, win, 0) }); err != nil {
 		return err
 	}
 	// 设备已经拿到权威队列的这一窗，脏标记作废（失败时保留，等下一个时机重试）。
@@ -461,7 +502,7 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 	// payload 建立的列表默认播完即停，每次推窗后都要重设"循环这一窗"，
 	// 否则 queue.LoopNone 的"绕回队首"探测、queue.LoopList 的持续播放都不再成立。
 	if ls, ok := s.player.(player.LoopSetter); ok {
-		if err := ls.SetLoop(ctx); err != nil {
+		if err := s.dev(func() error { return ls.SetLoop(ctx) }); err != nil {
 			log.Printf("[%s] 设置循环模式失败（播完这一窗可能会停）：%v", s.speaker.Name, err)
 		}
 	}
@@ -486,7 +527,9 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 }
 
 func (s *Session) isCustom() bool {
-	return strings.EqualFold(s.speaker.Control, "custom")
+	// 「增强」描述的是设备固件能力（我们刷入的 mediaplayer 壳），不是控制通道。
+	// 旧的 control=custom 会在 Normalize 里升级成 runtime=enhanced + control=ssh。
+	return strings.EqualFold(s.speaker.Runtime, "enhanced")
 }
 
 // makeWindowTracks 把一组 netease.Track 转成下发给设备窗口的 WindowTrack。
@@ -584,8 +627,8 @@ func (s *Session) Seek(ctx context.Context, positionMs int) error {
 	} else {
 		s.clearPendingEdit()
 	}
-	if !s.seekVerified(ctx, positionMs, 2) {
-		return fmt.Errorf("设备没有接受跳转（目标 %dms）", positionMs)
+	if err := s.seekVerified(ctx, positionMs); err != nil {
+		return err
 	}
 	return nil
 }
@@ -593,25 +636,23 @@ func (s *Session) Seek(ctx context.Context, positionMs int) error {
 // pendingSeek 是「seek 已下发、等下一帧真值来确认」的登记。
 //
 // 为什么需要它：设备刚收到新窗口时会**静默忽略** player_set_positon（ubus 照样回
-// code 0，位置没动）。有探针时做法是同步回读、没到位就重试；推送模式没有探针，
-// 只能把目标记下来，等 daemon 下一帧上报时校验，没到位再补发一次。
+// code 0，位置没动）。推送模式没有探针，只能把目标记下来，等 daemon 下一帧上报时
+// 看一眼——**只核对，不补发**（下发指令失败就报错，由用户决定是否重试）。
 type pendingSeek struct {
 	targetMs int   // 期望位置（原曲轴）
-	devMs    int   // 下发给设备的位置（片段轴）
 	songID   int64 // 登记时的当前曲，换歌了就不必再校验
 	at       time.Time
-	tries    int
 }
 
-// seekVerified 带确认的 seek。
+// seekVerified 下发一次 seek，并按通道能力做**一次**核对。
 //
-// 设备刚收到新窗口时（例如入队后重推）会**静默忽略** set_positon：ubus 照样回
-// code 0，但位置没动。所以每次 seek 之后直接回读一次设备位置，没到位就重试。
-// 返回是否已经落在目标位置附近。
+// 设备刚收到新窗口时（例如入队后重推）会静默忽略 set_positon：ubus 照样回 code 0，
+// 但位置没动。这里不再自动重试（一锤子买卖）：有探针就同步回读一次，没到位直接
+// 返回错误让用户重试；推送模式登记 pendingSeek，由下一帧真值核对并锚回真实位置。
 //
 // 轴约定：入参 positionMs 是**原曲轴**；对设备下发时 −TrialStartMs 换算成片段轴，
 // 回读比对后再 +TrialStartMs 换算回原曲轴存队列。
-func (s *Session) seekVerified(ctx context.Context, positionMs, tries int) bool {
+func (s *Session) seekVerified(ctx context.Context, positionMs int) error {
 	// 整段（下发 + 回读确认）串行：只锁单次 player 调用时，两次并发 seek 的
 	// 确认步骤会互相看到对方的位置，导致误判/无谓重试。
 	s.seekApplyMu.Lock()
@@ -624,52 +665,41 @@ func (s *Session) seekVerified(ctx context.Context, positionMs, tries int) bool 
 	if devMs < 0 {
 		devMs = 0
 	}
+	if err := s.dev(func() error { return s.player.Seek(ctx, devMs) }); err != nil {
+		return err
+	}
 	if s.probe == nil {
-		if err := s.player.Seek(ctx, devMs); err != nil {
-			return false
-		}
 		// 保持当前播放态：暂停态 seek 不该被翻成播放（noop/关回读时没有任何
 		// 机制能把这个错误状态纠回来，真实设备靠探针回读自愈）
 		s.q.SyncPosition(positionMs, s.q.View(0).Playing)
 		if s.pushMode() {
-			// 推送模式：把校验挂到下一帧真值上（异步），这里只能报“已下发”
+			// 推送模式：登记一次"下一帧真值核对"（不补发）
 			id, _, _ := s.q.Current()
 			s.seekMu.Lock()
-			s.pendSeek = &pendingSeek{targetMs: positionMs, devMs: devMs, songID: id.ID, at: time.Now()}
+			s.pendSeek = &pendingSeek{targetMs: positionMs, songID: id.ID, at: time.Now()}
 			s.seekMu.Unlock()
 		}
-		return true
+		return nil
 	}
-	for attempt := 0; attempt < tries; attempt++ {
-		if attempt > 0 {
-			time.Sleep(350 * time.Millisecond)
-		}
-		if err := s.player.Seek(ctx, devMs); err != nil {
-			log.Printf("[%s] seek 第 %d 次失败：%v", s.speaker.Name, attempt+1, err)
-			continue
-		}
-		st, err := s.probe.Status(ctx)
-		if err != nil {
-			// 读不到就不纠缠，按“已生效”处理，交给常规探针纠偏
-			s.q.SyncPosition(positionMs, s.q.View(0).Playing)
-			return true
-		}
-		if st.Position >= devMs-2000 {
-			s.device.put(st)
-			s.q.SyncPosition(st.Position+start, st.Playing())
-			return true
-		}
+	st, err := s.probe.Status(ctx)
+	if err != nil {
+		s.noteProbeResult(err)
+		return fmt.Errorf("seek 后回读设备状态失败：%w", err)
 	}
-	return false
+	if st.Position < devMs-2000 {
+		return fmt.Errorf("设备没有采纳这次跳转（目标 %dms，设备报 %dms）", devMs, st.Position)
+	}
+	s.device.put(st)
+	s.q.SyncPosition(st.Position+start, st.Playing())
+	return nil
 }
 
-// verifyPendingSeek 在收到设备真值时复核登记的 seek。origPos 是原曲轴。
+// verifyPendingSeek 在收到设备真值时核对登记的 seek。origPos 是原曲轴。
 //
-// 容差为什么是 2s + 一个采样周期：设备 seek 成功后位置只会**更靠前**（继续播），
-// 但 daemon 报回来的是上一拍的采样值，天然滞后最多一个采样间隔；不给这个余量就会
-// 在每次正常 seek 后都误判成“没生效”而白补一发。
-// 补发上限 2 次：真被静默忽略时（刚推完窗）第二次基本就到位了；再多次就是设备不配合，
-// 交给 syncWithDevice 已经把队列锚回真值了，用户看到的是“拖回去失败了”，而不是假成功。
+// 容差是 2s + 一个采样周期：设备 seek 成功后位置只会**更靠前**（继续播），
+// 但 daemon 报回来的是上一拍的采样值，天然滞后最多一个采样间隔。
+// 这里只做核对：没被采纳就把队列锚回真值并记一条日志，**不补发**（补发属于
+// "操作失败自动重试"，会和用户的下一次操作打架，见 Player 接口上的约定）。
 func (s *Session) verifyPendingSeek(ctx context.Context, songID int64, origPos int) {
 	s.seekMu.Lock()
 	ps := s.pendSeek
@@ -687,26 +717,12 @@ func (s *Session) verifyPendingSeek(ctx context.Context, songID int64, origPos i
 		s.clearPendingSeek(ps) // 生效了
 		return
 	case time.Since(ps.at) > 3*sample:
-		log.Printf("[%s] ⚠️ seek 到 %dms 未被设备采纳（采样 %s 内没等到位置），已按设备真值纠回",
-			s.speaker.Name, ps.targetMs, 3*sample)
-		s.clearPendingSeek(ps)
-		return
-	case ps.tries >= 2:
-		log.Printf("[%s] ⚠️ seek 到 %dms 重试 %d 次仍未生效（设备报 %dms）",
-			s.speaker.Name, ps.targetMs, ps.tries, origPos)
+		log.Printf("[%s] ⚠️ seek 到 %dms 未被设备采纳（一个核对窗口内没等到位置），已按设备真值锚回",
+			s.speaker.Name, ps.targetMs)
 		s.clearPendingSeek(ps)
 		return
 	}
-	// 没到位：补发一次（设备刚收到新窗口时会静默忽略 set_positon，重试是既有结论）
-	ps.tries++
-	s.seekMu.Lock()
-	s.pendSeek = ps
-	s.seekMu.Unlock()
-	c, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := s.player.Seek(c, ps.devMs); err != nil {
-		log.Printf("[%s] seek 补发失败：%v", s.speaker.Name, err)
-	}
+	// 还在核对窗口内：等下一帧真值（syncWithDevice 已经把队列锚到设备位置）。
 }
 
 func (s *Session) clearPendingSeek(ps *pendingSeek) {
@@ -836,7 +852,7 @@ func (s *Session) SetVolume(ctx context.Context, v int) error {
 	if v > 0 && !muted && v == cur {
 		return nil
 	}
-	if err := s.player.Volume(ctx, v); err != nil {
+	if err := s.dev(func() error { return s.player.Volume(ctx, v) }); err != nil {
 		return err
 	}
 	s.volMu.Lock()
@@ -878,7 +894,7 @@ func (s *Session) SetMute(ctx context.Context, on bool) error {
 	}
 	s.volMu.Unlock()
 
-	if err := s.player.Volume(ctx, target); err != nil {
+	if err := s.dev(func() error { return s.player.Volume(ctx, target) }); err != nil {
 		return err
 	}
 	s.volMu.Lock()
@@ -913,15 +929,15 @@ func (s *Session) Enqueue(ctx context.Context, tracks []netease.Track, next bool
 		}
 		return nil
 	}
-	// 定制播放器（custom）：直接增量推入设备窗口，当前播放曲目毫秒无感、不被打断。
+	// 增强固件（runtime=enhanced）：直接增量推入设备窗口，当前播放曲目毫秒无感、不被打断。
 	if s.isCustom() {
 		if wa, ok := s.player.(player.WindowAppender); ok {
 			win := s.makeWindowTracks(tracks)
 			var err error
 			if next {
-				err = wa.InsertFrontWindow(ctx, win)
+				err = s.dev(func() error { return wa.InsertFrontWindow(ctx, win) })
 			} else {
-				err = wa.AppendWindow(ctx, win)
+				err = s.dev(func() error { return wa.AppendWindow(ctx, win) })
 			}
 			if err == nil {
 				log.Printf("[%s] ⚡ 定制播放器即时%s %d 首（当前播放不打断）",
@@ -965,7 +981,10 @@ func (s *Session) updateDeviceStatus(st player.DeviceStatus) {
 }
 
 func (s *Session) pollOnce(ctx context.Context) {
-	timeout := s.probeEvery + 4*time.Second
+	timeout := s.probeTimeout
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
 	c, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	st, err := s.probe.Status(c)

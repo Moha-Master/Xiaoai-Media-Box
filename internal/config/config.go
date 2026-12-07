@@ -53,12 +53,19 @@ type PlayerConfig struct {
 
 // SpeakerConfig 描述“一台音箱以及怎么操控它”。
 //
-// control 不填默认 cloud（云端 MiNA）；填 ssh 或 custom 时必须给 ssh_host。
+// 三根正交的轴（2026-12 拆分，别再混）：
+//   - Runtime    设备上跑的是什么固件：stock（原厂，默认）| enhanced（增强，自研 mediaplayer）
+//   - Control    控制指令走哪条路：cloud（MiNA）| ssh | noop（仅调试，UI 不提供）
+//   - StatusMode 状态事实从哪来：cloud（MiNA 轮询）| ssh（ubus 轮询）| push（设备上报）| none
+//
+// control / status_mode 可以跨源（例如云端控制 + SSH 轮询），凭据齐了就行。
+// 旧值 control=custom 会在 Normalize 里升级成 runtime=enhanced + control=ssh。
 type SpeakerConfig struct {
-	ID         string `json:"id"`                    // 稳定标识，默认按序号生成
+	ID         string `json:"id"`                    // 稳定标识，默认随机生成
 	Name       string `json:"name"`                  // 显示名
-	Control    string `json:"control"`               // cloud（默认）| ssh | custom | noop
-	StatusMode string `json:"status_mode,omitempty"` // 状态感知：cloud（默认）| push（推荐给刷机设备/custom）| ssh | none
+	Runtime    string `json:"runtime,omitempty"`     // stock（默认）| enhanced
+	Control    string `json:"control"`               // cloud（默认）| ssh | noop
+	StatusMode string `json:"status_mode,omitempty"` // 状态感知：cloud | ssh | push | none
 	DeviceID   string `json:"device_id"`             // 云端：MiNA 设备 deviceID（UUID）
 	SSHHost    string `json:"ssh_host"`              // ssh：root@192.168.1.20
 	SSHUser    string `json:"ssh_user,omitempty"`    // ssh：登录用户（默认 root；地址里带 user@ 时以地址为准）
@@ -277,22 +284,31 @@ func NormalizeSpeakers(cfg *Config) error {
 	}
 	for i := range cfg.Speakers {
 		sp := &cfg.Speakers[i]
+		// 旧值：custom 同时表达"增强固件 + SSH 传输"。拆成两根轴之后不再接受 custom。
+		if strings.EqualFold(sp.Control, "custom") {
+			sp.Runtime = "enhanced"
+			sp.Control = "ssh"
+		}
 		if sp.Control == "" {
 			sp.Control = "cloud" // 用户约定：不设置默认走云端
 		}
 		sp.Control = strings.ToLower(sp.Control)
+		sp.Runtime = strings.ToLower(strings.TrimSpace(sp.Runtime))
+		if sp.Runtime == "" {
+			sp.Runtime = "stock"
+		}
 		if sp.StatusMode == "" {
-			switch sp.Control {
-			case "custom":
-				// 定制播放器默认走设备内置推送（毫秒级感知，免轮询）
+			switch {
+			case sp.Runtime == "enhanced":
+				// 增强固件默认让设备自己上报（毫秒级感知、免轮询）
 				sp.StatusMode = "push"
-			case "ssh":
+			case sp.Control == "ssh":
 				if sp.StatusPoll == -1 {
 					sp.StatusMode = "none"
 				} else {
 					sp.StatusMode = "ssh"
 				}
-			case "cloud":
+			case sp.Control == "cloud":
 				if sp.StatusPoll == -1 {
 					sp.StatusMode = "none"
 				} else {
@@ -317,16 +333,11 @@ func NormalizeSpeakers(cfg *Config) error {
 		if sp.PlayType == 0 {
 			sp.PlayType = 1
 		}
+		// 轮询用的稳态间隔只看状态通道，和控制通道无关（跨源时也是这个口径）。
 		if sp.StatusPoll == 0 {
-			switch sp.Control {
-			case "custom":
-				sp.StatusPoll = -1
-			case "ssh":
-				// 稳态统一 60s（和云端一致）：外部变更靠 5s×3 的 burst，
-				// 以及 SSE 推送（xiaoai-mb 有真值，变化才推，不需要靠轮询抢）
-				sp.StatusPoll = 60
-			case "cloud":
-				// 走 MiNA 公网：稳态懒一点，靠不稳定态（5s×3）补跟手
+			switch sp.StatusMode {
+			case "ssh", "cloud":
+				// 稳态统一 60s：外部变更靠 5s×3 的 burst，以及 SSE（变化才推）
 				sp.StatusPoll = 60
 			default:
 				sp.StatusPoll = -1
@@ -336,10 +347,10 @@ func NormalizeSpeakers(cfg *Config) error {
 			w := sp.Control != "noop"
 			sp.UseWindow = &w
 		}
-		switch sp.Control {
-		case "ssh", "custom":
+		// SSH 参数：控制走 SSH 或状态走 SSH 轮询，任一成立就必须有地址。
+		if sp.Control == "ssh" || sp.StatusMode == "ssh" {
 			if sp.SSHHost == "" {
-				return fmt.Errorf("speaker %q 选择 %s，但缺少 ssh_host", sp.Name, sp.Control)
+				return fmt.Errorf("speaker %q 选择了 SSH（control 或 status_mode），但缺少 ssh_host", sp.Name)
 			}
 			if sp.SSHUser == "" {
 				sp.SSHUser = "root"
@@ -347,6 +358,9 @@ func NormalizeSpeakers(cfg *Config) error {
 			if sp.UbusTimeout <= 0 {
 				sp.UbusTimeout = 5
 			}
+		}
+		switch sp.Control {
+		case "ssh":
 			if sp.Media == "" {
 				sp.Media = "common"
 			}
@@ -360,7 +374,11 @@ func NormalizeSpeakers(cfg *Config) error {
 				sp.Media = "common"
 			}
 		default:
-			return fmt.Errorf("speaker %q 的 control=%q 不支持（cloud / ssh / custom / noop）", sp.Name, sp.Control)
+			return fmt.Errorf("speaker %q 的 control=%q 不支持（cloud / ssh / noop）", sp.Name, sp.Control)
+		}
+		// 状态走云端轮询也需要小米凭据（与控制通道无关）。
+		if sp.StatusMode == "cloud" {
+			needCloud = true
 		}
 	}
 
@@ -531,7 +549,8 @@ func Normalize(cfg *Config, path string) error {
 func CheckCloudReady(cfg Config) error {
 	needCloud := false
 	for _, sp := range cfg.Speakers {
-		if sp.Control == "cloud" {
+		// 控制走云端，或状态走云端轮询（跨源）都需要小米凭据。
+		if sp.Control == "cloud" || sp.StatusMode == "cloud" {
 			needCloud = true
 			break
 		}

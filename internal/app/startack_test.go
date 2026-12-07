@@ -91,8 +91,8 @@ func TestStartAckConfirmedThenIdleAdvances(t *testing.T) {
 	}
 }
 
-// 超时先补发一次，补发还不认就判失败：队列停在原地、这一笔不计播放时长。
-func TestStartAckRetryThenFault(t *testing.T) {
+// 超时不再补发：一次判定、直接失败；队列停在原地、这一笔不计播放时长。
+func TestStartAckTimeoutFaultsWithoutResend(t *testing.T) {
 	s, pl := newAckSession(3)
 	s.q.MarkPlaying()
 	s.q.SyncPosition(8000, true)
@@ -102,21 +102,15 @@ func TestStartAckRetryThenFault(t *testing.T) {
 	s.tracker.observe(s.q.View(0), false, time.Now())
 	s.pendStart.due = time.Now().Add(-time.Second)
 	s.checkStartAck(context.Background())
-	if pl.plays != 1 {
-		t.Fatalf("超时应补发一次，实际下发 %d 次", pl.plays)
+	if pl.plays != 0 {
+		t.Fatalf("下发是一锤子买卖，不该补发；实际又下发了 %d 次", pl.plays)
 	}
-	if s.awaitingStart() == false {
-		t.Fatal("补发后应继续待确认")
+	if s.awaitingStart() {
+		t.Fatal("超时后应清掉待确认")
 	}
-	if _, ok := s.startFaultInfo(); ok {
-		t.Fatal("第一次超时不该直接判失败")
-	}
-
-	s.pendStart.due = time.Now().Add(-time.Second)
-	s.checkStartAck(context.Background())
 	f, ok := s.startFaultInfo()
 	if !ok {
-		t.Fatal("补发仍无应答应判起播失败")
+		t.Fatal("超时未认领应判起播失败")
 	}
 	if f["song_id"].(int64) != 1 {
 		t.Fatalf("失败应指向当前曲：%v", f)
@@ -145,8 +139,6 @@ func TestStartFaultExpiresWithQueue(t *testing.T) {
 	s.devProgressSeen.Store(true)
 	s.q.MarkPlaying()
 	s.expectStart(1, "t")
-	s.pendStart.due = time.Now().Add(-time.Second)
-	s.checkStartAck(context.Background())
 	s.pendStart.due = time.Now().Add(-time.Second)
 	s.checkStartAck(context.Background())
 	if _, ok := s.startFaultInfo(); !ok {

@@ -155,13 +155,26 @@ func SplitHost(raw, defaultUser string) (user, addr string) {
 	return user, net.JoinHostPort(host, "22")
 }
 
-// Dial 建立一条 SSH 连接。timeout 同时约束拨号与握手（也设成 conn 的 deadline，
-// 让后续读写有界——上层都是「一次操作一次连接」，不需要长连）。
+// Dial 建立一条一次性 SSH 连接。timeout 同时约束拨号与握手，也**保留**成 conn 的
+// deadline——这种连接的语义就是「一次操作一次连接」，上层不需要长连。
 func Dial(ctx context.Context, addr, user string, methods []ssh.AuthMethod, timeout time.Duration) (*ssh.Client, error) {
+	return dialSSH(ctx, addr, user, methods, timeout, false)
+}
+
+// DialPersist 建立一条长连接：握手阶段仍有超时，但**握手完成后清掉 deadline**，
+// 否则按一次连接设计的 deadline 会在 8~15s 后把长连接自己掐死。
+//
+// 长连接的存活依赖调用方的 keepalive（见 internal/player 的 keepaliveLoop）：
+// x/crypto 不会自动发心跳，TCP keepalive 的内核探测次数不可控（默认 9×75s）。
+func DialPersist(ctx context.Context, addr, user string, methods []ssh.AuthMethod, timeout time.Duration) (*ssh.Client, error) {
+	return dialSSH(ctx, addr, user, methods, timeout, true)
+}
+
+func dialSSH(ctx context.Context, addr, user string, methods []ssh.AuthMethod, timeout time.Duration, persist bool) (*ssh.Client, error) {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	d := net.Dialer{Timeout: timeout}
+	d := net.Dialer{Timeout: timeout, KeepAlive: 15 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("连接 %s 失败：%w", addr, err)
@@ -178,6 +191,9 @@ func Dial(ctx context.Context, addr, user string, methods []ssh.AuthMethod, time
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("SSH 握手失败（%s@%s）：%w", user, addr, err)
+	}
+	if persist {
+		_ = conn.SetDeadline(time.Time{})
 	}
 	return ssh.NewClient(c, chans, reqs), nil
 }

@@ -268,7 +268,7 @@ function onVisible() {
           >
             <template #prepend>
               <v-avatar size="22" :color="sp.playing ? 'accent' : 'surface-variant'">
-                <v-icon size="14" :icon="sp.control === 'ssh' ? '$device' : '$musicNote'" />
+                <v-icon size="14" :icon="sp.runtime === 'enhanced' ? '$laptop' : sp.control === 'ssh' ? '$device' : '$musicNote'" />
               </v-avatar>
             </template>
             <v-list-item-title>{{ sp.name }}</v-list-item-title>

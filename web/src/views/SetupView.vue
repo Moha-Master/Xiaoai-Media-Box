@@ -108,11 +108,34 @@ function addSpeaker() {
   speakers.value.push({
     id: randomId(),
     name: `音箱 ${speakers.value.length + 1}`,
+    runtime: 'stock',
     control: 'cloud',
+    status_mode: 'cloud',
     device_id: '',
     ssh_host: '',
     ssh_user: 'root',
   })
+}
+
+const runtimeOptions = [
+  { title: '原厂固件', value: 'stock' },
+  { title: '增强固件（自研 mediaplayer）', value: 'enhanced' },
+]
+
+const statusModeOptions = [
+  { title: '设备主动推送', value: 'push' },
+  { title: '小米云端轮询', value: 'cloud' },
+  { title: 'SSH 轮询', value: 'ssh' },
+]
+
+// 控制方式变化时，如果状态感知还停在"跟随控制"的默认值上，就一起切；
+// push/none 是用户显式选择，不动。
+function onControlChange(sp: SpeakerConfig, value: string) {
+  sp.control = value
+  if (sp.status_mode === 'ssh' || sp.status_mode === 'cloud') {
+    sp.status_mode = value === 'ssh' ? 'ssh' : 'cloud'
+  }
+  if (value === 'ssh' && !sp.ssh_host) sp.ssh_host = '192.168.1.20'
 }
 
 async function loadCreds() {
@@ -177,18 +200,24 @@ function speakersProblem(): string {
   if (!speakers.value.length) return '至少添加一台音箱'
   for (const sp of speakers.value) {
     if (!sp.name?.trim()) return '每台音箱都要填名称'
-    if (sp.control === 'ssh') {
+    if (sp.control === 'ssh' || sp.status_mode === 'ssh') {
       if (!sp.ssh_host?.trim()) {
-        return `「${sp.name}」走 SSH 通道，必须填设备地址（如 192.168.1.201）`
+        return `「${sp.name}」的控制或状态通道使用 SSH，必须填设备地址（如 192.168.1.201）`
       }
       if (!sshCreds.value[sp.id]) {
         return `「${sp.name}」还没有 SSH 凭据：点「设置凭据」上传私钥或填密码（会先测试连通性）`
       }
     }
+    if (sp.status_mode === 'cloud' && sp.control !== 'cloud' && !sp.device_id?.trim()) {
+      return `「${sp.name}」的状态感知选了云端轮询，需要选择或填写小米云端设备`
+    }
   }
-  // cloud 音箱需要小米凭据：否则服务重启时 CheckCloudReady 会直接退出。
-  if (speakers.value.some((s) => s.control === 'cloud') && !xiaomiLoggedIn.value) {
-    return '有云端音箱，需要先登录小米账号（否则服务重启后会启动失败）'
+  // 云端（控制或状态）需要小米凭据：否则服务重启时 CheckCloudReady 会直接退出。
+  if (
+    speakers.value.some((s) => s.control === 'cloud' || s.status_mode === 'cloud') &&
+    !xiaomiLoggedIn.value
+  ) {
+    return '有音箱使用小米云端（控制或状态），需要先登录小米账号（否则服务重启后会启动失败）'
   }
   return ''
 }
@@ -454,21 +483,39 @@ onMounted(async () => {
               <v-btn size="x-small" variant="text" color="error" @click="removeSpeaker(i)">移除</v-btn>
             </div>
             <v-row dense>
-              <v-col cols="12" md="5">
+              <v-col cols="12" md="4">
                 <v-text-field v-model="sp.name" label="名称（显示用）" density="compact" />
               </v-col>
-              <v-col cols="12" md="3">
+              <v-col cols="12" md="2">
                 <v-select
-                  v-model="sp.control"
-                  :items="[
-                    { title: '原厂（云端）', value: 'cloud' },
-                    { title: '刷机（SSH）', value: 'ssh' },
-                  ]"
-                  label="通道"
+                  v-model="sp.runtime"
+                  :items="runtimeOptions"
+                  label="固件"
                   density="compact"
                 />
               </v-col>
-              <template v-if="sp.control === 'ssh'">
+              <v-col cols="12" md="3">
+                <v-select
+                  :model-value="sp.control"
+                  :items="[
+                    { title: '小米云端控制', value: 'cloud' },
+                    { title: 'SSH 控制', value: 'ssh' },
+                  ]"
+                  label="控制方式"
+                  density="compact"
+                  @update:model-value="(v) => onControlChange(sp, v as string)"
+                />
+              </v-col>
+              <v-col cols="12" md="3">
+                <v-select
+                  v-model="sp.status_mode"
+                  :items="statusModeOptions"
+                  label="状态感知"
+                  density="compact"
+                  :hint="sp.status_mode === 'push' && sp.runtime !== 'enhanced' ? '需在设备上安装上报脚本' : undefined"
+                />
+              </v-col>
+              <template v-if="sp.control === 'ssh' || sp.status_mode === 'ssh'">
                 <v-col cols="12" md="4">
                   <v-text-field
                     v-model="sp.ssh_host"
@@ -493,7 +540,7 @@ onMounted(async () => {
                   </div>
                 </v-col>
               </template>
-              <v-col v-if="sp.control === 'cloud'" cols="12" md="4">
+              <v-col v-if="sp.control === 'cloud' || sp.status_mode === 'cloud'" cols="12" md="4">
                 <v-combobox
                   v-model="sp.device_id"
                   :items="xiaomiChoices"
@@ -524,16 +571,22 @@ onMounted(async () => {
             <div><span class="mb-dim">小米</span>{{ xiaomiLoggedIn ? '已授权' : '未授权' }}</div>
           </div>
           <v-divider />
-          <div v-for="(sp, i) in speakers" :key="i" class="d-flex align-center ga-2">
-            <v-icon :icon="sp.control === 'ssh' ? '$device' : '$musicNote'" size="16" class="mb-dim" />
+          <div v-for="(sp, i) in speakers" :key="i" class="d-flex align-center ga-2 flex-wrap">
+            <v-icon :icon="sp.runtime === 'enhanced' ? '$laptop' : sp.control === 'ssh' ? '$device' : '$musicNote'" size="16" class="mb-dim" />
             <span>{{ sp.name }}</span>
             <v-chip size="x-small" variant="tonal">
-              {{ sp.control === 'cloud' ? '云端' : 'SSH' }}
+              {{ sp.runtime === 'enhanced' ? '增强' : '原厂' }}
             </v-chip>
-            <span v-if="sp.control === 'ssh'" class="text-caption mb-dim">
+            <v-chip size="x-small" variant="tonal">
+              {{ sp.control === 'cloud' ? '云端控制' : 'SSH 控制' }}
+            </v-chip>
+            <v-chip size="x-small" variant="tonal">
+              {{ sp.status_mode === 'push' ? '主动推送' : sp.status_mode === 'ssh' ? 'SSH 轮询' : '云端轮询' }}
+            </v-chip>
+            <span v-if="sp.control === 'ssh' || sp.status_mode === 'ssh'" class="text-caption mb-dim">
               {{ sp.ssh_user || 'root' }}@{{ sp.ssh_host }} · {{ credLabel(sp) }}
             </span>
-            <span v-else-if="sp.control === 'cloud' && sp.device_id" class="text-caption mb-dim">
+            <span v-if="(sp.control === 'cloud' || sp.status_mode === 'cloud') && sp.device_id" class="text-caption mb-dim">
               {{ xiaomiName(sp.device_id) }}
             </span>
           </div>

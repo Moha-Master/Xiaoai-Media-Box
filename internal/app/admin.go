@@ -168,12 +168,12 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	changed := config.ChangedKeys(cur, in)
 	added, removed, modified := config.SpeakerDiff(cur.Speakers, in.Speakers)
-	// ssh / custom 音箱没有凭据的话，重启会直接失败（不再降级 noop）。这里把它作为
-	// 显式警告回给前端，让用户先上传凭据、别急着重启。
+	// ssh 音箱（控制或状态通道）没有凭据的话，重启会直接失败（不再降级 noop）。
+	// 这里把它作为显式警告回给前端，让用户先上传凭据、别急着重启。
 	var missingCreds []string
 	a.credMu.Lock()
 	for _, sp := range in.Speakers {
-		if !strings.EqualFold(sp.Control, "ssh") && !strings.EqualFold(sp.Control, "custom") {
+		if !strings.EqualFold(sp.Control, "ssh") && !strings.EqualFold(sp.StatusMode, "ssh") {
 			continue
 		}
 		if c, ok := a.sshCreds[sp.ID]; !ok || c.Type == "" {

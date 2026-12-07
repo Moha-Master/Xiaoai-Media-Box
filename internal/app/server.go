@@ -203,7 +203,7 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 // hasSSHSpeaker 判断配置里有没有走 SSH 通道的音箱（决定凭据文件读失败是否致命）。
 func hasSSHSpeaker(sps []config.SpeakerConfig) bool {
 	for _, sp := range sps {
-		if strings.EqualFold(sp.Control, "ssh") || strings.EqualFold(sp.Control, "custom") {
+		if strings.EqualFold(sp.Control, "ssh") || strings.EqualFold(sp.StatusMode, "ssh") {
 			return true
 		}
 	}
@@ -702,7 +702,8 @@ func (a *App) hSpeakers(w http.ResponseWriter, r *http.Request) {
 	for _, id := range a.order {
 		s := a.sessions[id]
 		item := map[string]any{
-			"id": s.speaker.ID, "name": s.speaker.Name, "control": s.speaker.Control, "status_mode": s.speaker.StatusMode,
+			"id": s.speaker.ID, "name": s.speaker.Name, "control": s.speaker.Control,
+			"runtime": s.speaker.Runtime, "status_mode": s.speaker.StatusMode,
 		}
 		// 侧栏要能区分"空闲"和"问不到"：设备不可达时不要把最后已知的播放态当现状报出去
 		if off, _ := s.unreachableView(); off {
@@ -1106,7 +1107,7 @@ func (a *App) hHotmode(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[%s] 心动模式恢复进度失败（从 0 开始放）：%v", s.speaker.Name, err)
 		}
 		if !wasPlaying {
-			if err := s.player.Pause(ctx); err == nil {
+			if err := s.dev(func() error { return s.player.Pause(ctx) }); err == nil {
 				s.q.MarkPaused()
 			}
 		}
@@ -1297,7 +1298,7 @@ func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
 		return
 	}
-	if err := s.player.Pause(r.Context()); err != nil {
+	if err := s.dev(func() error { return s.player.Pause(r.Context()) }); err != nil {
 		writeErr(w, 502, err)
 		return
 	}
@@ -1348,7 +1349,7 @@ func (a *App) hResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !handled {
-		if err := s.player.Resume(r.Context()); err != nil {
+		if err := s.dev(func() error { return s.player.Resume(r.Context()) }); err != nil {
 			writeErr(w, 502, err)
 			return
 		}
@@ -1371,7 +1372,7 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "live_stopped": true})
 		return
 	}
-	if err := s.player.Stop(r.Context()); err != nil {
+	if err := s.dev(func() error { return s.player.Stop(r.Context()) }); err != nil {
 		writeErr(w, 502, err)
 		return
 	}

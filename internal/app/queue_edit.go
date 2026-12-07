@@ -88,7 +88,7 @@ func (s *Session) applyQueueEdit(ctx context.Context, curBefore int64, posBefore
 		s.clearPendingEdit()
 		s.clearWindowDirty()
 		if wasPlaying && s.player != nil {
-			if err := s.player.Stop(ctx); err != nil {
+			if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 				return err
 			}
 		}
@@ -111,7 +111,7 @@ func (s *Session) applyQueueEdit(ctx context.Context, curBefore int64, posBefore
 		s.clearPendingEdit()
 		s.clearWindowDirty()
 		if s.player != nil {
-			if err := s.player.Stop(ctx); err != nil {
+			if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 				return err
 			}
 		}

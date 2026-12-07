@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
 
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/config"
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/player"
 )
 
 // 回读节奏：稳定态 + 不稳定态两档。
@@ -46,7 +48,9 @@ func policyFromConfig(sp config.SpeakerConfig) pollPolicy {
 		// ssh 一次 ~50ms，4 秒偏差说明确实有人在动它；
 		// 云端 MiNA 从下发到真正开播有 2~5 秒网络+起播延迟，阈值要放宽，
 		// 否则起播那阵子会一直误判成“不可靠”，burst 停不下来。
-		if sp.Control == "cloud" {
+		// 看状态通道（跨源时控制通道是 cloud 但状态走 ssh，仍按 ssh 的紧阈值）。
+		cloudPoll := sp.StatusMode == "cloud" || (sp.StatusMode == "" && sp.Control == "cloud")
+		if cloudPoll {
 			p.drift = 8 * time.Second
 		} else {
 			p.drift = 4 * time.Second
@@ -64,7 +68,6 @@ type pollState struct {
 	mu      sync.Mutex
 	left    int    // 还剩几轮不稳定态
 	reason  string // 最近一次进入不稳定态的原因
-	fail    bool   // 上一次探测是否失败（用于“失败→恢复”边沿触发）
 	nextDue time.Time
 }
 
@@ -151,25 +154,45 @@ func (s *Session) pollDebug() map[string]any {
 		if off {
 			out["frozen_position_ms"] = int(s.frozenPosMs.Load())
 		}
+		streak, reason := s.failStreakNow()
+		out["fail_streak"] = streak
+		if reason != "" {
+			out["fail_reason"] = reason
+		}
 		return out
 	}
 	if s.pol.steady <= 0 || s.wakePoll == nil { // noop / status_poll=-1
 		return map[string]any{"mode": "off", "steady_sec": 0, "burst_sec": 0, "left": 0}
 	}
 	s.poll.mu.Lock()
-	defer s.poll.mu.Unlock()
 	mode := "steady"
 	if s.poll.left > 0 {
 		mode = "burst"
 	}
-	return map[string]any{
+	left := s.poll.left
+	pollReason := s.poll.reason
+	nextIn := int(time.Until(s.poll.nextDue) / time.Second)
+	s.poll.mu.Unlock()
+
+	streak, reason := s.failStreakNow()
+	out := map[string]any{
 		"mode":        mode,
 		"steady_sec":  int(s.pol.steady / time.Second),
 		"burst_sec":   int(s.pol.burst / time.Second),
-		"left":        s.poll.left,
-		"reason":      s.poll.reason,
-		"next_in_sec": int(time.Until(s.poll.nextDue) / time.Second),
+		"left":        left,
+		"reason":      pollReason,
+		"next_in_sec": nextIn,
+		"healthy":     !s.unreachable.Load(),
+		"fail_streak": streak,
 	}
+	if reason != "" {
+		out["fail_reason"] = reason
+	}
+	if off := s.unreachable.Load(); off {
+		out["unreachable"] = true
+		out["frozen_position_ms"] = int(s.frozenPosMs.Load())
+	}
+	return out
 }
 
 // ---------- 推送模式（status_mode=push）的可达性 ----------
@@ -236,8 +259,142 @@ func (s *Session) pushMode() bool { return s.speaker.StatusMode == "push" }
 // 拉取路径（pollOnce）和推送路径（hDeviceState）都走这里。
 func (s *Session) markDeviceData() {
 	s.lastPushAt.Store(time.Now().Unix())
+	s.clearUnreachable("设备恢复上报")
+}
+
+// ---------- 可达性（poll / push 共用一套结论） ----------
+//
+// 判定口径（2026-12 定）：
+//   - 探测失败按"这次没拿到状态"计：传输类 + 命令类（云端对离线设备常回 code=101）。
+//     空状态（ErrNoData）和鉴权失败（ErrAuth）不算——前者设备可达但还没就绪，
+//     后者是凭据问题，判成离线只会误导排查方向。
+//   - 连续 probeFailThreshold 次探测失败 → unreachable（冻结视图，HA 显示不可用）；
+//     任意一次成功（或收到一帧推送）立即解除。
+//   - 控制指令的失败**只有传输类**才计数（业务失败不动设备可达性），见 noteOpFailure。
+//   - 失败会顺带把轮询切到 burst（5s×3），所以正常情况下首败后 ~10s 就能定论。
+const probeFailThreshold = 3
+
+// setUnreachable 只在「在线 → 离线」这个边沿冻结一次位置。
+func (s *Session) setUnreachable(reason string) {
+	if !s.unreachable.Swap(true) {
+		s.frozenPosMs.Store(int64(s.q.View(0).PositionMs))
+		log.Printf("[%s] 📴 %s → 播放器冻结，状态报未知", s.speaker.Name, reason)
+	}
+}
+
+// clearUnreachable 解除冻结（重复调用无副作用）。
+func (s *Session) clearUnreachable(reason string) {
 	if s.unreachable.Swap(false) {
-		log.Printf("[%s] 📶 设备恢复上报，解除冻结", s.speaker.Name)
+		log.Printf("[%s] 📶 %s，解除冻结", s.speaker.Name, reason)
+	}
+}
+
+// failStreakNow 返回当前连续探测失败次数与最近一次原因（给日志/调试用）。
+func (s *Session) failStreakNow() (int, string) {
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	return s.failStreak, s.liveReason
+}
+
+// noteProbeResult 统一处理一次探测结果（pollOnce 调用）。
+func (s *Session) noteProbeResult(err error) {
+	if err == nil {
+		s.healthMu.Lock()
+		wasFail := s.failStreak > 0
+		s.failStreak = 0
+		s.liveReason = ""
+		s.healthMu.Unlock()
+		s.clearUnreachable("探测成功")
+		// 失败 → 成功的边沿也要加密一轮，别等一个完整稳态周期才纠正。
+		if wasFail {
+			s.markUnstable("探测从失败中恢复")
+		}
+		return
+	}
+	class := player.ClassOf(err)
+	if class == player.ErrNoData || class == player.ErrAuth {
+		// 空状态/鉴权失败：链路有应答（或问题不在网络），不能判离线。
+		s.healthMu.Lock()
+		wasFail := s.failStreak > 0
+		s.failStreak = 0
+		s.liveReason = class.String()
+		s.healthMu.Unlock()
+		if wasFail {
+			s.clearUnreachable("设备有应答（" + class.String() + "）")
+		}
+		return
+	}
+	// 传输类 + 命令类都算"这次没拿到状态"：云端对离线设备常回 code=101
+	// （ubus server or device returned invalid result），不计数就永远判不出离线。
+	// 这只会影响探测：控制指令的业务失败仍只按传输类计数（见 noteOpFailure）。
+	s.healthMu.Lock()
+	s.failStreak++
+	streak := s.failStreak
+	s.liveReason = class.String()
+	s.healthMu.Unlock()
+	s.markUnstable("设备无响应")
+	if streak >= probeFailThreshold {
+		s.setUnreachable(fmt.Sprintf("连续 %d 次探测失败", streak))
+	}
+}
+
+// noteOpFailure 由控制指令的失败路径调用：只对传输类失败计数（不重发任何命令）。
+//
+// 失败也触发一次探测/加密回读，这样"操作失败 → 3 次探测失败 → 判离线"
+// 能在一个 burst 周期内定论，而不是等下一个稳态间隔。
+func (s *Session) noteOpFailure(err error) {
+	if err == nil {
+		return
+	}
+	if s.pushMode() {
+		// 推送模式的状态通道是设备 → 服务端，控制通道坏了不代表"设备无法访问"：
+		// 冻结会隐藏掉仍然有效的状态。这里只留日志，重连交给下一次操作/心跳。
+		if player.ClassOf(err) == player.ErrTransport {
+			log.Printf("[%s] ⚠️ 控制通道传输失败（状态仍由设备上报）：%v", s.speaker.Name, err)
+		}
+		return
+	}
+	if player.ClassOf(err) != player.ErrTransport {
+		// 设备是可答的（业务失败/空状态/鉴权），只探一次确认真实状态。
+		s.probeSoon("操作失败")
+		return
+	}
+	s.healthMu.Lock()
+	s.failStreak++
+	streak := s.failStreak
+	s.liveReason = "transport"
+	s.healthMu.Unlock()
+	s.markUnstable("操作失败")
+	if streak >= probeFailThreshold {
+		s.setUnreachable(fmt.Sprintf("操作与探测连续 %d 次失败", streak))
+	}
+	s.triggerProbe()
+}
+
+// dev 执行一次设备操作，并把传输类失败反馈给可达性判定。**不重发**。
+func (s *Session) dev(fn func() error) error {
+	err := fn()
+	s.noteOpFailure(err)
+	return err
+}
+
+// noteTransportLost 由长连接的断开信号触发：立刻安排一次探测（会触发重拨），
+// 具体是否判离线交给 probe 结果。这里不直接计数，避免与"操作失败"重复计。
+func (s *Session) noteTransportLost() {
+	log.Printf("[%s] 🔌 设备连接断开，立即重连探测", s.speaker.Name)
+	s.markUnstable("连接断开")
+	s.triggerProbe()
+}
+
+// watchTransport 消费 player.TransportMonitor 的断开信号（SSH 等长连接）。
+func (s *Session) watchTransport(down <-chan struct{}) {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-down:
+			s.noteTransportLost()
+		}
 	}
 }
 
@@ -260,12 +417,7 @@ func (s *Session) checkPushLiveness() {
 	if silent <= t.offline {
 		return
 	}
-	// Swap 返回**旧值**：旧值 false 才是「在线 → 离线」这个边沿，只在这个时刻冻结
-	if !s.unreachable.Swap(true) {
-		s.frozenPosMs.Store(int64(s.q.View(0).PositionMs))
-		log.Printf("[%s] 📴 设备上报静默 %s（阈值 %s）→ 播放器冻结，状态报未知",
-			s.speaker.Name, silent.Round(time.Second), t.offline)
-	}
+	s.setUnreachable(fmt.Sprintf("设备上报静默 %s（阈值 %s）", silent.Round(time.Second), t.offline))
 }
 
 // unreachableView 是给对外视图用的：返回（是否离线, 冻结位置）。
@@ -296,19 +448,6 @@ func (s *Session) runPoll(ctx context.Context) {
 			s.pollOnce(ctx)
 			d = s.consumeDelay()
 		}
-	}
-}
-
-// noteProbeResult 让“失败 → 恢复”这个边沿也进入不稳定态，
-// 这样设备掉线又上线后不用等一个完整稳态周期才纠正。
-func (s *Session) noteProbeResult(err error) {
-	s.poll.mu.Lock()
-	wasFail := s.poll.fail
-	s.poll.fail = err != nil
-	s.poll.mu.Unlock()
-	// 只在“失败 → 成功”这个边沿上加密：连续失败时不能一直高频撞云端
-	if err == nil && wasFail {
-		s.markUnstable("探测从失败中恢复")
 	}
 }
 

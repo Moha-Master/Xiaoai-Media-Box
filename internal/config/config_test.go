@@ -106,6 +106,51 @@ func TestStatusModeNormalizationAndValidation(t *testing.T) {
 	}
 }
 
+// 三轴拆分：旧 control=custom 升级成 runtime=enhanced + control=ssh；
+// 状态通道独立于控制通道（允许跨源）。
+func TestRuntimeSplitAndCrossSource(t *testing.T) {
+	c := Config{Speakers: []SpeakerConfig{
+		{ID: "legacy", Name: "旧定制", Control: "custom", SSHHost: "root@h"},
+		{ID: "cross", Name: "云控+SSH轮询", Control: "cloud", DeviceID: "d", StatusMode: "ssh", SSHHost: "root@h"},
+		{ID: "enh", Name: "增强+云轮询", Runtime: "enhanced", Control: "ssh", SSHHost: "root@h", DeviceID: "d", StatusMode: "cloud"},
+	}}
+	if err := Normalize(&c, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	legacy := c.Speakers[0]
+	if legacy.Runtime != "enhanced" || legacy.Control != "ssh" {
+		t.Fatalf("control=custom 应升级为 enhanced+ssh，得到 runtime=%q control=%q",
+			legacy.Runtime, legacy.Control)
+	}
+	if legacy.StatusMode != "push" || legacy.StatusPoll != -1 {
+		t.Fatalf("增强设备未指定状态时应默认 push，得到 %q / %d", legacy.StatusMode, legacy.StatusPoll)
+	}
+	cross := c.Speakers[1]
+	if cross.Runtime != "stock" || cross.StatusMode != "ssh" || cross.StatusPoll != 60 {
+		t.Fatalf("跨源组合归一化不对：%+v", cross)
+	}
+	enh := c.Speakers[2]
+	if enh.Runtime != "enhanced" || enh.StatusMode != "cloud" {
+		t.Fatalf("显式 runtime/status 不该被覆盖：%+v", enh)
+	}
+
+	// 状态走 SSH 却没有 ssh_host → 归一化直接拒绝（别等运行时才炸）
+	bad := Config{Speakers: []SpeakerConfig{{ID: "x", Name: "x", Control: "cloud", StatusMode: "ssh"}}}
+	if err := Normalize(&bad, ""); err == nil {
+		t.Fatal("status_mode=ssh 缺 ssh_host 应报错")
+	}
+
+	// 非法 runtime
+	bad2 := Config{Speakers: []SpeakerConfig{{ID: "x", Name: "x", Control: "cloud", Runtime: "magic"}}}
+	_ = Normalize(&bad2, "")
+	if err := bad2.Validate(); err == nil {
+		t.Fatal("非法 runtime 应校验失败")
+	}
+}
+
 // 旧版 player.type 不允许静默变成 noop：只认显式 noop，未知值直接报错。
 func TestLegacyPlayerTypeMapping(t *testing.T) {
 	cases := []struct {

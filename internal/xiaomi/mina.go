@@ -7,10 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -71,7 +73,7 @@ func (c *Client) ensureToken(ctx context.Context) error {
 	if !c.noReload {
 		st, ok, err := loadXiaomiState(c.stateFile, c.keyFile)
 		if err != nil {
-			return err
+			return player.Wrap(player.ErrAuth, err)
 		}
 		if ok {
 			if c.userID == "" {
@@ -88,7 +90,7 @@ func (c *Client) ensureToken(ctx context.Context) error {
 		}
 	}
 	if c.passToken == "" {
-		return fmt.Errorf("小米账号未登录：请先运行 xiaoai-mb -login xiaomi")
+		return player.Wrap(player.ErrAuth, fmt.Errorf("小米账号未登录：请先运行 xiaoai-mb -login xiaomi"))
 	}
 	return c.renewLocked(ctx)
 }
@@ -128,34 +130,36 @@ func fetchServiceToken(ctx context.Context, userID, deviceID, passToken string) 
 	req.Header.Set("Cookie", cookie)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", classifyNetErr(err)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
 	auth, err := parseXiaomiJSON(body)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", player.Wrap(player.ErrCommand, err)
 	}
 	if codeOf(auth) != 0 {
-		return "", "", "", fmt.Errorf("passToken 已失效（code=%v）：请运行 xiaoai-mb -login xiaomi", auth["code"])
+		return "", "", "", player.Wrap(player.ErrAuth,
+			fmt.Errorf("passToken 已失效（code=%v）：请运行 xiaoai-mb -login xiaomi", auth["code"]))
 	}
 	nonce, ssecurity, location := strOf(auth["nonce"]), strOf(auth["ssecurity"]), strOf(auth["location"])
 	if nonce == "" || ssecurity == "" || location == "" {
-		return "", "", "", fmt.Errorf("serviceLogin 响应缺少 nonce/ssecurity/location（code=%v keys=%v）",
-			auth["code"], keysOf(auth))
+		return "", "", "", player.Wrap(player.ErrCommand,
+			fmt.Errorf("serviceLogin 响应缺少 nonce/ssecurity/location（code=%v keys=%v）",
+				auth["code"], keysOf(auth)))
 	}
 	sum := sha1.Sum([]byte("nonce=" + nonce + "&" + ssecurity))
 	sign := base64.StdEncoding.EncodeToString(sum[:])
 	req, err = http.NewRequestWithContext(ctx, http.MethodGet,
 		location+"&clientSign="+url.QueryEscape(sign), nil)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", player.Wrap(player.ErrCommand, err)
 	}
 	req.Header.Set("User-Agent", uaLogin)
 	req.Header.Set("Cookie", cookie)
 	hr, err := client.Do(req)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", classifyNetErr(err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(hr.Body, 1<<20))
 	hr.Body.Close()
@@ -177,9 +181,30 @@ func fetchServiceToken(ctx context.Context, userID, deviceID, passToken string) 
 		}
 	}
 	if token == "" {
-		return "", "", "", fmt.Errorf("换 token 没有返回 serviceToken（HTTP %d）", hr.StatusCode)
+		class := player.ErrCommand
+		if hr.StatusCode == http.StatusUnauthorized || hr.StatusCode == http.StatusForbidden {
+			class = player.ErrAuth
+		}
+		return "", "", "", player.Wrap(class,
+			fmt.Errorf("换 token 没有返回 serviceToken（HTTP %d）", hr.StatusCode))
 	}
 	return token, strOf(auth["passToken"]), strOf(auth["userId"]), nil
+}
+
+// classifyNetErr 把网络层错误归到 ErrTransport：设备/云通道连不上，
+// 与「凭据失效」和「业务失败」要分开，前者参与离线判定，后两者不参与。
+func classifyNetErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ne net.Error
+	var ue *url.Error
+	if errors.As(err, &ne) || errors.As(err, &ue) || errors.Is(err, io.EOF) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return player.Wrap(player.ErrTransport, err)
+	}
+	// context.Canceled = 调用方自己断开，不计入设备可达性。
+	return player.Wrap(player.ErrCommand, err)
 }
 
 // renewLocked 用 passToken 静默续期。
@@ -287,7 +312,7 @@ func (c *Client) ubusCall(ctx context.Context, deviceID, path, method string, ms
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return "", err
+			return "", classifyNetErr(err)
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
@@ -305,7 +330,8 @@ func (c *Client) ubusCall(ctx context.Context, deviceID, path, method string, ms
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &top); err != nil {
-			return "", fmt.Errorf("MiNA 响应解析失败：%w: %s", err, util.Snippet(body))
+			return "", player.Wrap(player.ErrCommand,
+				fmt.Errorf("MiNA 响应解析失败：%w: %s", err, util.Snippet(body)))
 		}
 		if top.Code == 401 || top.Data.Code == 401 ||
 			isAuthMessage(top.Message) || isAuthMessage(top.Data.Info) {
@@ -313,14 +339,16 @@ func (c *Client) ubusCall(ctx context.Context, deviceID, path, method string, ms
 			continue
 		}
 		if top.Code != 0 || top.Data.Code != 0 {
-			return "", fmt.Errorf("MiNA %s.%s 失败：code=%d data.code=%d msg=%s",
-				path, method, top.Code, top.Data.Code, top.Message)
+			return "", player.Wrap(player.ErrCommand,
+				fmt.Errorf("MiNA %s.%s 失败：code=%d data.code=%d msg=%s",
+					path, method, top.Code, top.Data.Code, top.Message))
 		}
 		return top.Data.Info, nil
 	}
 	// 走到这里说明：已经用 passToken 续过期，还是鉴权失败。
 	// 按"登录失败直接报错"的原则，不再重试——反复撞小米登录接口只会把账号撞进风控。
-	return "", fmt.Errorf("MiNA %s.%s 鉴权失败：serviceToken 无效且续期未成功，请运行 xiaoai-mb -login xiaomi", path, method)
+	return "", player.Wrap(player.ErrAuth,
+		fmt.Errorf("MiNA %s.%s 鉴权失败：serviceToken 无效且续期未成功，请运行 xiaoai-mb -login xiaomi", path, method))
 }
 
 // isAuthMessage 判断小米返回的错误文本是不是"凭证失效"类。
@@ -545,8 +573,36 @@ func (p *minaPlayer) Status(ctx context.Context) (player.DeviceStatus, error) {
 	if err != nil {
 		return player.DeviceStatus{}, err
 	}
+	return parseStatusInfo(info)
+}
+
+// CloudProbe 只做状态回读，供「控制走 SSH / 状态走小米云轮询」的跨源组合使用。
+//
+// 它不实现 Play/Pause，避免误用；复用一个已经登录好的 Client（App.cloud），
+// 不会为探测再登一次小米账号。
+type cloudProbe struct {
+	client   *Client
+	deviceID string
+}
+
+func NewProbe(client *Client, deviceID string) player.StatusProbe {
+	return &cloudProbe{client: client, deviceID: deviceID}
+}
+
+func (p *cloudProbe) Status(ctx context.Context) (player.DeviceStatus, error) {
+	info, err := p.client.ubusCall(ctx, p.deviceID, "mediaplayer", "player_get_play_status", map[string]any{})
+	if err != nil {
+		return player.DeviceStatus{}, err
+	}
+	return parseStatusInfo(info)
+}
+
+func parseStatusInfo(info string) (player.DeviceStatus, error) {
 	if strings.TrimSpace(info) == "" {
-		return player.DeviceStatus{}, fmt.Errorf("空状态（设备待机？）")
+		// 链路是通的：设备待机/刚重启时 mediaplayer 可能还没给出状态。
+		// 归到 ErrNoData，避免被可达性判定当成"设备离线"。
+		return player.DeviceStatus{}, player.Wrap(player.ErrNoData,
+			fmt.Errorf("空状态（设备待机？）"))
 	}
 	return player.ParseStatus([]byte(info))
 }

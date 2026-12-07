@@ -130,11 +130,11 @@ func TestPushLivenessNotArmedBeforeFirstFrame(t *testing.T) {
 	}
 }
 
-// seek 之后：真值到位就静默确认；没到位补发；补发够了就放弃并锚回真值。
+// seek 之后：真值到位就静默确认；没到位只记日志并把队列锚回真值，**不补发**。
 func TestPendingSeekVerify(t *testing.T) {
 	s, rec := newPushSession(t)
 
-	// 下发一次 seek（probe==nil → 登记异步复核）
+	// 下发一次 seek（probe==nil → 登记异步核对）
 	if err := s.Seek(context.Background(), 60000); err != nil {
 		t.Fatalf("Seek 应返回已下发：%v", err)
 	}
@@ -145,7 +145,7 @@ func TestPendingSeekVerify(t *testing.T) {
 	ps := s.pendSeek
 	s.seekMu.Unlock()
 	if ps == nil || ps.targetMs != 60000 {
-		t.Fatalf("应登记待校验的 seek，实际 %+v", ps)
+		t.Fatalf("应登记待核对的 seek，实际 %+v", ps)
 	}
 
 	// 第一帧真值就在目标附近 → 确认，不补发
@@ -159,16 +159,27 @@ func TestPendingSeekVerify(t *testing.T) {
 	}
 	s.seekMu.Unlock()
 
-	// 再登记一次，这次设备没理我们 → 补发
+	// 再登记一次，这次设备没理我们 → 只等核对窗口结束并清空，仍不补发
 	if err := s.Seek(context.Background(), 120000); err != nil {
 		t.Fatal(err)
 	}
+	s.seekMu.Lock()
+	s.pendSeek.at = time.Now().Add(-time.Hour) // 模拟已经等过一个核对窗口
+	s.seekMu.Unlock()
 	s.verifyPendingSeek(context.Background(), 1, 20000) // 还在原处
-	if n := len(rec.seeks()); n != 3 {
-		t.Fatalf("没到位应补发一次（共 3 次），实际 %d", n)
+	if n := len(rec.seeks()); n != 2 {
+		t.Fatalf("没到位也不该补发（共 2 次），实际 %d", n)
 	}
+	s.seekMu.Lock()
+	if s.pendSeek != nil {
+		t.Fatal("核对窗口结束后应清空登记")
+	}
+	s.seekMu.Unlock()
 
-	// 换歌了：目标已不存在，直接放弃，不补发
+	// 换歌了：目标已不存在，直接放弃
+	if err := s.Seek(context.Background(), 30000); err != nil {
+		t.Fatal(err)
+	}
 	before := len(rec.seeks())
 	s.verifyPendingSeek(context.Background(), 2, 5000)
 	if len(rec.seeks()) != before {
