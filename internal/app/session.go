@@ -173,6 +173,8 @@ type Session struct {
 	alarmKnown bool
 	alarmAt    time.Time
 	alarmErr   string
+	// 连续读取失败次数（受 alarmMu 保护），只决定读取节奏，不碰状态权威。
+	alarmFailStreak int
 }
 
 func newSession(a *App, sp config.SpeakerConfig) (*Session, error) {
@@ -778,9 +780,11 @@ func (s *Session) GetAlarmVolume(ctx context.Context) (int, error) {
 	defer s.alarmMu.Unlock()
 	if err != nil {
 		s.alarmErr = err.Error()
+		s.alarmFailStreak++
 		return s.alarmVol, err
 	}
 	s.alarmVol, s.alarmKnown, s.alarmAt, s.alarmErr = v, true, time.Now(), ""
+	s.alarmFailStreak = 0
 	return v, nil
 }
 
@@ -802,32 +806,64 @@ func (s *Session) SetAlarmVolume(ctx context.Context, v int) error {
 	}
 	s.alarmMu.Lock()
 	s.alarmVol, s.alarmKnown, s.alarmAt, s.alarmErr = v, true, time.Now(), ""
+	s.alarmFailStreak = 0 // 写成功即证明链路可用，读取节奏立即回到 60s
 	s.alarmMu.Unlock()
 	log.Printf("[%s] ⏰ 闹钟音量 → %d", s.speaker.Name, v)
 	return nil
 }
 
-// runAlarmPoll 每 60 秒回读一次闹钟音量（手机 App 也可能改它）。
+// alarmPollDelay 是闹钟音量读取的退避阶梯：连续失败 60s → 120s → 240s → 封顶 300s。
+// 只决定读取节奏，不参与任何状态判定（读失败仍保留上次缓存值）。
+func alarmPollDelay(failStreak int) time.Duration {
+	switch {
+	case failStreak <= 0:
+		return 60 * time.Second
+	case failStreak == 1:
+		return 120 * time.Second
+	case failStreak == 2:
+		return 240 * time.Second
+	default:
+		return 300 * time.Second
+	}
+}
+
+// alarmFailCount 返回当前连续失败次数（受 alarmMu 保护）。
+func (s *Session) alarmFailCount() int {
+	s.alarmMu.Lock()
+	defer s.alarmMu.Unlock()
+	return s.alarmFailStreak
+}
+
+// runAlarmPoll 回读闹钟音量（手机 App 也可能改它）。正常 60s 一次；连续失败
+// 按退避阶梯拉长间隔，避免设备离线/云端异常时每分钟刷一条失败日志。
 func (s *Session) runAlarmPoll(ctx context.Context) {
 	if s.alarm == nil {
 		return
 	}
-	s.refreshAlarmVolume(ctx)
-	t := time.NewTicker(60 * time.Second)
-	defer t.Stop()
 	for {
+		s.refreshAlarmVolume(ctx)
+		t := time.NewTimer(alarmPollDelay(s.alarmFailCount()))
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
-			s.refreshAlarmVolume(ctx)
 		}
 	}
 }
 
 func (s *Session) refreshAlarmVolume(ctx context.Context) {
-	if _, err := s.GetAlarmVolume(ctx); err != nil {
-		log.Printf("[%s] 读取闹钟音量失败：%v", s.speaker.Name, err)
+	before := s.alarmFailCount()
+	_, err := s.GetAlarmVolume(ctx)
+	after := s.alarmFailCount()
+	switch {
+	case err != nil && before == 0:
+		// 只打首次失败；持续失败静默退避（实测离线时能连刷半小时+）。
+		log.Printf("[%s] 读取闹钟音量失败：%v（后续失败静默退避，间隔 %s）",
+			s.speaker.Name, err, alarmPollDelay(after))
+	case err == nil && before > 0:
+		log.Printf("[%s] ⏰ 闹钟音量读取已恢复（间隔回到 %s）",
+			s.speaker.Name, alarmPollDelay(after))
 	}
 }
 
