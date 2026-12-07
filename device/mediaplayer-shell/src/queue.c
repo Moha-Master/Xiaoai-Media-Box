@@ -51,6 +51,11 @@ static int jint(const cJSON *obj, const char *key) {
     return 0;
 }
 
+static int jbool(const cJSON *obj, const char *key) {
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    return cJSON_IsTrue(it) ? 1 : 0;
+}
+
 /* 解析一段 music JSON，追加到临时数组，返回数量。 */
 static int parse_items(const char *music, struct qtrack *out, int max) {
     cJSON *root = cJSON_Parse(music);
@@ -87,6 +92,9 @@ static int parse_items(const char *music, struct qtrack *out, int max) {
         if (stream) {
             copy_str(t->url, sizeof(t->url), jstr(stream, "url"));
             t->duration_ms = jint(stream, "duration_in_ms");
+            /* 米家 App / AIVS 的 locator 必带 authentication:true；
+             * 起播时再拼 auth（token 60s 缓存，避免陈旧）。 */
+            t->auth = jbool(stream, "authentication");
         }
         t->media_type = media_type;
         if (!t->url[0]) continue; /* 没 URL 的项丢弃 */

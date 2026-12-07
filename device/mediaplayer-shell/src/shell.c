@@ -107,6 +107,104 @@ static int night_volume_active(void) {
     return strstr(compact, "\"volume\":\"night\"") != NULL;
 }
 
+/* ---------------- MIoT 授权串（App / AIVS locator） ----------------
+ * 米家 App 与官方语音下发的 stream.url 是 cp_resource_locator（稳定 locator），
+ * 必须再拼 auth=MIOT-TOKEN-V1 app_id:…,session_id:…,token:…,device_id:… 才能取流；
+ * 不带 auth 是 401。原厂 mediaplayer 由 get_track_url 自己拼，四段凭据全在本地：
+ *   app_id    = micocfg_appid
+ *   session_id= /data/miio/miio_sessionid
+ *   token     = /data/miio/miio_token
+ *   device_id = micocfg_sn
+ * 凭据 60 秒缓存（重新绑定/换 token 后一分钟内自愈）。
+ * 失败返回空串：调用方按原样播放（会 401，但不影响自建内容）。
+ * 注意：token 是凭据，任何日志都不得输出 auth 的明文。 */
+static char g_auth_val[512];
+static long long g_auth_ms;
+
+static void trim_text(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
+                     s[n - 1] == ' ' || s[n - 1] == '\t'))
+        s[--n] = 0;
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+static int read_text_file(const char *path, char *buf, size_t n) {
+    FILE *f = fopen(path, "r");
+    if (!f) { buf[0] = 0; return -1; }
+    if (!fgets(buf, (int)n, f)) { fclose(f); buf[0] = 0; return -1; }
+    fclose(f);
+    trim_text(buf);
+    return 0;
+}
+
+static int cmd_text(const char *cmd, char *buf, size_t n) {
+    FILE *p = popen(cmd, "r");
+    if (!p) { buf[0] = 0; return -1; }
+    if (!fgets(buf, (int)n, p)) { pclose(p); buf[0] = 0; return -1; }
+    pclose(p);
+    trim_text(buf);
+    return 0;
+}
+
+static const char *miot_auth_value(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    long long now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    if (g_auth_val[0] && now - g_auth_ms < 60000) return g_auth_val;
+
+    char appid[64] = "", sid[128] = "", token[128] = "", sn[64] = "";
+    if (cmd_text("micocfg_appid 2>/dev/null", appid, sizeof(appid)) != 0 ||
+        read_text_file("/data/miio/miio_sessionid", sid, sizeof(sid)) != 0 ||
+        read_text_file("/data/miio/miio_token", token, sizeof(token)) != 0 ||
+        cmd_text("micocfg_sn 2>/dev/null", sn, sizeof(sn)) != 0) {
+        g_auth_val[0] = 0;
+        return "";
+    }
+    snprintf(g_auth_val, sizeof(g_auth_val),
+             "MIOT-TOKEN-V1 app_id:%s,session_id:%s,token:%s,device_id:%s",
+             appid, sid, token, sn);
+    g_auth_ms = now;
+    return g_auth_val;
+}
+
+/* need_auth=0 或 URL 已带 auth= 时原样返回；否则拼 query 参数并返回 out。
+ * auth 值按 RFC3986 全量百分号编码（原厂日志里空格=%20、冒号=%3A、逗号=%2C）。 */
+static const char *auth_url(const char *url, int need_auth, char *out, size_t n) {
+    if (!url) return NULL;
+    if (!need_auth || strstr(url, "auth=")) return url;
+    const char *auth = miot_auth_value();
+    if (!auth[0]) {
+        fprintf(stderr, "auth: MIoT credentials unavailable (App content will 401)\n");
+        return url;
+    }
+    char enc[512];
+    size_t j = 0;
+    for (const char *p = auth; *p && j + 4 < sizeof(enc); p++) {
+        unsigned char c = (unsigned char)*p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
+            enc[j++] = (char)c;
+        } else {
+            static const char hex[] = "0123456789ABCDEF";
+            enc[j++] = '%';
+            enc[j++] = hex[c >> 4];
+            enc[j++] = hex[c & 15];
+        }
+    }
+    enc[j] = 0;
+    int len = snprintf(out, n, "%s%cauth=%s", url,
+                       strchr(url, '?') ? '&' : '?', enc);
+    if (len < 0 || (size_t)len >= n) {
+        /* 宁可原样播（可能 401）也不要送一条被截断的 URL 给 VLC。 */
+        fprintf(stderr, "auth: url too long, auth dropped\n");
+        return url;
+    }
+    return out;
+}
+
 static struct queue g_q;
 
 static void start_current(void);
@@ -449,6 +547,9 @@ static const char *context_json(void) {
 static void start_current(void) {
     const char *url = queue_current_url(&g_q);
     if (!url) return;
+    /* App/AIVS 的 locator 需要现拼 auth（token 会轮换，不能只在解析时拼一次）。 */
+    char aurl[QT_URL_MAX];
+    const char *play = auth_url(url, g_q.items[g_q.index].auth, aurl, sizeof(aurl));
     /* 正常曲目起播前先作废覆盖层：否则旧的 TTS/闹钟结束事件会把 stale stash
      * 恢复回来，或把新内容当成“播完”推进队列。 */
     overlay_cancel();
@@ -456,8 +557,8 @@ static void start_current(void) {
     st.media_type = g_q.items[g_q.index].media_type;
     g_direct = 0;
     g_live_paused = 0;
-    engine_play_url(url);
-    snprintf(g_cur_url, sizeof(g_cur_url), "%s", url);
+    engine_play_url(play);
+    snprintf(g_cur_url, sizeof(g_cur_url), "%s", play);
     st.status = 1;
     reset_edge();
     gap_hold();
@@ -522,7 +623,10 @@ static void overlay_start(const char *url, int media_type, const char *audio_id)
         if (cur_status == 1 || cur_status == 2) {
             const char *cur = queue_current_url(&g_q);
             if (cur && *cur) {
-                snprintf(g_stash.url, sizeof(g_stash.url), "%s", cur);
+                /* 恢复时必须仍带 auth：App 内容播到一半被 TTS 打断，
+                 * 存裸 locator 会让恢复那一下 401（实测 303 时代就靠这个串）。 */
+                auth_url(cur, g_q.items[g_q.index].auth,
+                         g_stash.url, sizeof(g_stash.url));
                 snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
                 g_stash.position_ms = engine_get_time_ms();
                 g_stash.status = engine_get_status();
@@ -799,14 +903,19 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
     if (!url || !*url) { reply_code(ctx, req, 120); return 0; }
     const char *aid = tb[U_ID] ? blobmsg_get_string(tb[U_ID]) : "";
     const char *media = tb[U_MEDIA] ? blobmsg_get_string(tb[U_MEDIA]) : "";
+    /* 原厂契约：player_play_url 的 auth(Boolean) 表示「给这条 URL 拼设备授权」。
+     * App 的单曲直连走这条路时必须拼，否则 cp_resource_locator 401。 */
+    int need_auth = tb[U_AUTH] ? blobmsg_get_bool(tb[U_AUTH]) : 0;
+    char aurl[QT_URL_MAX];
+    const char *play = auth_url(url, need_auth, aurl, sizeof(aurl));
 
     int is_overlay = (type == 1 || type == 11 ||
                       !strcmp(media, "alarm") || !strcmp(media, "chimehourly"));
     if (is_overlay) {
-        overlay_start(url, type, aid);
+        overlay_start(play, type, aid);
         if (!strcmp(media, "alarm")) {
             g_alarm = 1;
-            snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
+            snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", play);
             alarm_volume_apply(0); /* play_url 无 volume 参数，回退 st.alarm_volume */
         } else {
             g_alarm = 0;
@@ -819,8 +928,8 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
         st.media_type = type;
         g_direct = 1;
         g_live_paused = 0;
-        snprintf(g_cur_url, sizeof(g_cur_url), "%s", url);
-        int rc = engine_play_url(url);
+        snprintf(g_cur_url, sizeof(g_cur_url), "%s", play);
+        int rc = engine_play_url(play);
         st.status = rc == 0 ? 1 : 0;
         reset_edge();
         if (rc != 0) { reply_code(ctx, req, 120); return 0; }
@@ -896,6 +1005,13 @@ static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
     int n = queue_apply_payload(&g_q, music, NULL);
     if (n < 0) { reply_code(ctx, req, 1); return 0; }
     st.loop_type = g_q.loop_type;
+
+    /* App 点播某一首时用 startaudioid 指定起始曲：列表通常已按该曲旋转，
+     * 但契约允许不旋转，必须按 id 定位，不能一律从 index 0 起。 */
+    if (tb[M_STARTID]) {
+        int idx = queue_find_audio_id(&g_q, blobmsg_get_string(tb[M_STARTID]));
+        if (idx >= 0) queue_set_index(&g_q, idx);
+    }
 
     int same = old_id[0] && g_q.index < g_q.count &&
                !strcmp(g_q.items[g_q.index].audio_id, old_id);

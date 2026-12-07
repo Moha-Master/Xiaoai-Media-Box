@@ -13,6 +13,10 @@ struct qtrack {
     char album_id[64];
     int duration_ms;
     int media_type;
+    /* stream.authentication：App/AIVS 下发的 cp_resource_locator 需要
+     * 设备本地 MIoT 凭据拼 auth= 才能取流（原厂 get_track_url 行为）。
+     * 自建 /s/<id> 与 DLNA 直链为 0。 */
+    int auth;
 };
 
 struct queue {

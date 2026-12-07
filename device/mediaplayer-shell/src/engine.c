@@ -202,7 +202,13 @@ int engine_play_url(const char *url) {
      * 反复切换 RSS 稳定 6.0~6.7MB），prep 前必须重新 prepare 才会重建管线 */
     if (E.set_src(E.h, url, NULL, 0) != 0) return -1;
     if (E.prepare(E.h) != 0) {
-        fprintf(stderr, "engine: prepare failed for %s\n", url);
+        /* auth=… 是设备 MIoT 凭据（App locator 会带），绝不能落日志。 */
+        const char *a = strstr(url, "auth=");
+        if (a)
+            fprintf(stderr, "engine: prepare failed for %.*s auth=<redacted>\n",
+                    (int)(a - url), url);
+        else
+            fprintf(stderr, "engine: prepare failed for %s\n", url);
         return -1;
     }
     E.pending_start = 1;
