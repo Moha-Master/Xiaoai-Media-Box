@@ -144,16 +144,29 @@ static int url_is_live(const char *u) { return u && strstr(u, ".m3u8"); }
 static int g_prev_raw = -1;
 static void reset_edge(void) { g_prev_raw = -1; }
 
+/* 覆盖层标志（TTS/报时/闹钟占用主引擎期间为 1）。定义提前到这里，
+ * effective_status 需要在覆盖层语义下压掉 ENDED 瞬间的假 0。 */
+static int g_overlay;
+
 /* 自动接歌/TTS 恢复的换曲瞬间，引擎 raw 会短暂停在 Ended/Stopped(5/6)，
  * 直接回报 status=0 会让服务端误判「用户停止」。在这个窗口内改报 3（过渡态），
   * 与原厂行为一致：原厂切歌回读看不到 0。 */
 static long g_gap_until; /* CLOCK_MONOTONIC 毫秒 */
-static void gap_hold(void) {
+static void gap_hold_ms(long ms) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    g_gap_until = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L + 3000;
+    g_gap_until = ts.tv_sec * 1000L + ts.tv_nsec / 1000000L + ms;
 }
+/* 常规换曲的过渡伪装窗口，维持原厂 3s 不变。 */
+static void gap_hold(void) { gap_hold_ms(3000); }
 static int effective_status(int s) {
+    /* 覆盖层（报时/提示音/闹钟）自身播完 → 引擎进 ENDED 报 0，而 status_poll
+     * 要等下一拍（200ms）才检测 ended 并走 overlay_finish——这个间隙里 gap 窗口
+     * 还没被设置，0 会直接漏出去（实测 1s 采样的 daemon 约 1/5 概率抓到，
+     * 服务端判"设备已停止"重下整窗 → 当前曲从头播）。覆盖层存续期间的 0
+     * 一律是"播报刚完、恢复在路上"的过渡态：报 3。恢复真失败时
+     * overlay_finish 已置 g_overlay=0，8s 窗口过期后照旧如实报 0。 */
+    if (s == 0 && g_overlay) return 3;
     if (s != 0 || g_gap_until == 0) return s;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -461,19 +474,24 @@ struct stash_state {
     int media_type;
 };
 static struct stash_state g_stash;
-static int g_overlay;
 static int g_resume_seek_ms = -1;
 static int g_resume_pause;
 static int g_alarm;
 static char g_alarm_url[QT_URL_MAX];
-/* 闹钟响铃用独立的闹钟音量档位，结束后恢复媒体音量（原厂行为）。 */
+/* 闹钟/报时用独立的音量档位，结束后恢复媒体音量（原厂行为）。
+ * 档位是临时的：只改 mixer，不写 volume.cfg（落盘只由 schedule_persist_volume
+ * 在用户主动调音量的 handler 里触发，闹钟路径不碰它）。 */
 static int g_alarm_vol_active;
 static int g_alarm_prev_vol;
 
-static void alarm_volume_apply(void) {
-    if (g_alarm_vol_active || st.alarm_volume <= 0) return;
+/* req_vol = play_resource 随调用下发的 volume 参数；<= 0 时回退 st.alarm_volume，
+ * 仍 <= 0 就不改音量（保持媒体音量现状）。g_alarm_vol_active 防重复 stash。 */
+static void alarm_volume_apply(int req_vol) {
+    if (g_alarm_vol_active) return;
+    int vol = req_vol > 0 ? req_vol : st.alarm_volume;
+    if (vol <= 0) return;
     g_alarm_prev_vol = st.volume;
-    volume_set_alarm_percent(st.alarm_volume);
+    volume_set_percent(vol);
     g_alarm_vol_active = 1;
 }
 
@@ -551,7 +569,10 @@ static void overlay_finish(void) {
     st.media_type = g_stash.media_type;
     g_stash.valid = 0;
     reset_edge();
-    gap_hold();
+    /* 恢复主播放器要现拉 302 直链 + 缓冲（实测 2.5~4s，网络慢时更久），
+     * 3s 窗口会漏出一帧 status=0 被服务端判"设备已停止"→ 重下整窗 → 当前曲从头播。
+     * 这里放宽到 8s；effective_status expire 后照旧如实报 0，真失败仍能判停。 */
+    gap_hold_ms(8000);
 }
 
 /* ---------------- 只读 handler ---------------- */
@@ -786,9 +807,11 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
         if (!strcmp(media, "alarm")) {
             g_alarm = 1;
             snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
-            alarm_volume_apply();
+            alarm_volume_apply(0); /* play_url 无 volume 参数，回退 st.alarm_volume */
         } else {
             g_alarm = 0;
+            if (!strcmp(media, "chimehourly"))
+                alarm_volume_apply(0); /* 整点报时也用闹钟档位，但不循环 */
         }
     } else {
         overlay_cancel();
@@ -1061,6 +1084,8 @@ static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
     if (!tb[R_MESSAGE]) { reply_code(ctx, req, 134); return 0; }
     const char *message = blobmsg_get_string(tb[R_MESSAGE]);
     const char *src = tb[R_SRC] ? blobmsg_get_string(tb[R_SRC]) : "";
+    /* 报时/闹钟档位由 alarmd 作为独立 int 参数随调用下发；缺省回退 st.alarm_volume。 */
+    int req_vol = tb[R_VOLUME] ? (int)blobmsg_get_u32(tb[R_VOLUME]) : 0;
 
     cJSON *root = cJSON_Parse(message);
     if (!root) { reply_code(ctx, req, 134); return 0; }
@@ -1083,17 +1108,20 @@ static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
         if (!url) continue;
         if (!strcmp(n, "speak")) {
             overlay_start(url, 1, did);
-            g_alarm = 0;
+            g_alarm = 0; /* 整点报时只应用档位，不循环响铃 */
+            if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
+                alarm_volume_apply(req_vol);
             handled = 1;
         } else if (!strcmp(n, "audio_player")) {
             overlay_start(url, 0, did);
             if (!strcmp(src, "alarm")) {
                 g_alarm = 1;
                 snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
-                alarm_volume_apply();
             } else {
                 g_alarm = 0;
             }
+            if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
+                alarm_volume_apply(req_vol);
             handled = 1;
         }
     }
@@ -1275,6 +1303,8 @@ static void status_poll(struct uloop_timeout *t) {
             if (g_alarm && g_alarm_url[0]) {
                 engine_play_url(g_alarm_url); /* 闹钟循环响铃 */
                 reset_edge();
+                /* 循环响铃重放的是本地缓存文件，不走 302 现取直链，3s 足够；
+                 * 且循环间隙短，不无故拉长过渡伪装以免掩盖真实的停止态。 */
                 gap_hold();
             } else {
                 overlay_finish(); /* TTS 结束 → 恢复主播放器 */

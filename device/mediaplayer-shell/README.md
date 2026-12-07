@@ -157,6 +157,30 @@ seek_tol=3000
 - `status_mode` 留空时增强固件默认 `push`；用内置上报时保持 `push` 即可；
 - 校验要求：`control` 或 `status_mode` 任一是 `ssh`，都必须配置 `ssh_host` 且有 SSH 凭据。
 
+## 报时/闹钟音量与覆盖层过渡（2026-12-07 对齐原厂）
+
+- **报时和闹钟用独立音量档位，不跟媒体音量**。alarmd 把档位作为 `player_play_resource`
+  的 **int 参数 `volume`** 随调用一起下发（实测：`{"message":…,"src":"chimehourly","volume":25}`，
+  值 = 设备当前的闹钟音量档位；App 里报时条目上那个 36 只是 alarmd 自己的配置字段，
+  不会进播放器）。所以夜里媒体音量压到 1，整点报时依旧按档位响——这是原厂语义，
+  壳必须复刻。
+- 壳的处理：`pol_resource` 解析 `volume`；`src/media` 是 `chimehourly`/`alarm` 时起播前
+  `alarm_volume_apply(req_vol)` —— 消息档位 >0 用它，否则回退 `st.alarm_volume`，仍 ≤0 不动音量；
+  只改 `mysoftvol`/`notifyvol`，**不落 `volume.cfg`**（持久化只由用户主动调音量的 handler 触发）；
+  覆盖层结束（`overlay_finish` / `overlay_cancel`）恢复报时前的媒体音量。
+- **覆盖层存续期间不许向服务端漏 `status=0`**：引擎自然播完覆盖层音频会短暂报 0，而
+  `status_poll` 检出 `ended` 再走恢复又有一拍延迟，这一帧 0 会让服务端误判"设备已停止"→
+  重下整窗 → 当前曲从头播（3s 的 gap 窗口盖不住重开 302 直链的 2.5~4s）。现在两层防护：
+  `effective_status` 在 `g_overlay` 期间把 0 压成 3（覆盖层的 0 本来就是过渡态），
+  `overlay_finish` 恢复主播放器改用 `gap_hold_ms(8000)`（闹钟循环重放的是本地缓存文件，
+  维持 3s 不变）。真恢复失败时窗口过期后照旧如实报 0，不掩盖故障。
+- **空闲时覆盖层不许复活队列残留**：`player_play_operation stop` 只停引擎、不清壳的内存队列，
+  所以 `overlay_start` 只在主引擎真的在播/暂停（status 1/2）时才 stash，否则会把队列里上一首
+  "恢复"成正在播——表现为空队列下凭空放歌；新内容起播统一走 `overlay_cancel()` 作废旧 stash。
+- **`player_play_operation` 必须支持 `action:"toggle"`**：机身播放/暂停键走
+  `mphelper play_toggle` → `toggle`，缺了它按键静默失灵。语义：1→暂停、2→恢复、
+  0 且队列非空→重新起播；直播下按"停拉流 / 重发 m3u8 追边缘"处理，不能走 `engine_pause`。
+
 ## 电视直播 OOM 结论（与原厂等价）
 
 - **现象**：播放高清视频 HLS 流（如供应商 CCTV relay 约 4Mbps h264，单 TS 分片 ~2.4MB/5s）时，进程在 VLC `prepare` 阶段 RSS 达 9.5–10.9MB，被 Linux 内核 OOM Killer 杀掉（SIGKILL 137）。
