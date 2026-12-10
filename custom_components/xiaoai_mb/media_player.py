@@ -205,6 +205,13 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         return self._data.get("live") or None
 
     @property
+    def _external(self) -> dict | None:
+        """在播外部内容（mode=external 时才有）；否则 None。"""
+        if (self._data.get("mode") or "music") != "external":
+            return None
+        return self._data.get("external") or None
+
+    @property
     def _live_media(self) -> dict:
         """服务端派生好的三行元数据（口径由服务端的 live.display 决定）。"""
         live = self._live or {}
@@ -225,6 +232,16 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         # 因为 HA 前端的「显示进度」和「允许拖动」是两件事）。
         if self._live is not None:
             return FEATURES & ~MediaPlayerEntityFeature.SEEK
+        # 外部内容：没有我们维护的队列和进度条，只保留启停/音量控制。
+        if self._external is not None:
+            return (
+                MediaPlayerEntityFeature.PLAY
+                | MediaPlayerEntityFeature.PAUSE
+                | MediaPlayerEntityFeature.STOP
+                | MediaPlayerEntityFeature.VOLUME_SET
+                | MediaPlayerEntityFeature.VOLUME_MUTE
+                | MediaPlayerEntityFeature.VOLUME_STEP
+            )
         return FEATURES
 
     @property
@@ -238,6 +255,13 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
             return (
                 MediaPlayerState.PLAYING
                 if live.get("playing")
+                else MediaPlayerState.PAUSED
+            )
+        external = self._external
+        if external is not None:
+            return (
+                MediaPlayerState.PLAYING
+                if external.get("playing")
                 else MediaPlayerState.PAUSED
             )
         device = self._device
@@ -254,6 +278,8 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
     def media_title(self) -> str | None:
         if self._live is not None:
             return self._live_media["title"]
+        if self._external is not None:
+            return self._external.get("label") or "外部内容"
         cur = self._current
         return cur.get("name") if cur else None
 
@@ -261,6 +287,11 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
     def media_artist(self) -> str | None:
         if self._live is not None:
             return self._live_media["artist"]
+        if self._external is not None:
+            src = self._external.get("source")
+            if src and src != "unknown":
+                return f"音箱外部播放 ({src})"
+            return "音箱外部播放"
         cur = self._current
         return cur.get("artists") if cur else None
 
@@ -268,6 +299,9 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
     def media_album_name(self) -> str | None:
         if self._live is not None:
             return self._live_media["album"]
+        if self._external is not None:
+            aid = self._external.get("audio_id")
+            return f"ID: {aid}" if aid else None
         cur = self._current
         return cur.get("album") if cur else None
 
@@ -286,7 +320,7 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_duration(self) -> float | None:
-        if self._live is not None:
+        if self._live is not None or self._external is not None:
             now = self._live_program_now
             start, stop = now.get("start_ms"), now.get("stop_ms")
             if (
@@ -304,6 +338,8 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_position(self) -> float | None:
+        if self._external is not None:
+            return None
         if self._live is not None:
             now = self._live_program_now
             start, stop = now.get("start_ms"), now.get("stop_ms")
@@ -357,8 +393,14 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         cur = self._current or {}
         hot = self._data.get("hotmode") or {}
         err = self._data.get("play_error") or {}
+        ext = self._external or {}
+        mode = "live" if self._live is not None else ("external" if self._external is not None else "music")
         attrs: dict[str, Any] = {
-            "mode": "live" if self._live is not None else "music",
+            "mode": mode,
+            "external_active": bool(self._external),
+            "external_source": ext.get("source"),
+            "external_label": ext.get("label"),
+            "external_audio_id": ext.get("audio_id"),
             "speaker_id": self._speaker_id,
             "speaker_name": self._speaker_name,
             "daemon_url": self.coordinator.base_url,

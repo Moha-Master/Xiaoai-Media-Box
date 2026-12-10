@@ -33,6 +33,7 @@ const pos = computed(() => Math.min(player.positionMs, dur.value || player.posit
 // 没有节目单（liveProgram=null）时整条进度行隐藏——不拿 0/0 硬画一条空槽。
 const live = computed(() => player.live)
 const isLive = computed(() => player.isLive)
+const isExternal = computed(() => player.isExternal)
 const liveProgram = computed(() => player.liveProgram)
 const livePct = computed(() => {
   const p = liveProgram.value
@@ -77,7 +78,11 @@ const liveProgShort = computed(() => {
 // 直播态下 prev/next 是**分组内换台**（服务端 LiveStep，环形），组内只有
 // 一个频道时置灰（服务端也会把它当空操作）。
 const canSkip = computed(() =>
-  isLive.value ? (player.live?.group_total ?? 0) > 1 : !!cur.value && player.queueTotal > 1,
+  isExternal.value
+    ? false
+    : isLive.value
+      ? (player.live?.group_total ?? 0) > 1
+      : !!cur.value && player.queueTotal > 1,
 )
 const prevTitle = computed(() => (isLive.value ? '上一频道' : '上一首'))
 const nextTitle = computed(() => (isLive.value ? '下一频道' : '下一首'))
@@ -214,6 +219,13 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           <v-icon v-else icon="$tv" size="22" class="mb-dim" />
         </div>
         <div
+          v-else-if="cur && isExternal"
+          class="bar-tile"
+          title="外部播放"
+        >
+          <v-icon icon="$broadcast" size="22" class="mb-dim" />
+        </div>
+        <div
           v-else-if="cur"
           class="bar-disc"
           :class="{ 'bar-disc--paused': !player.playing }"
@@ -229,9 +241,9 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
         <div class="mb-bar-text">
           <div
             class="text-body-medium text-truncate"
-            :class="{ 'mb-track-link': cur }"
-            :title="cur ? `${cur.name} · 查看${isLive ? '直播' : '正在播放'}` : undefined"
-            @click="cur && go('now')"
+            :class="{ 'mb-track-link': cur && !isExternal }"
+            :title="cur ? `${cur.name} · ${isExternal ? '外部播放' : isLive ? '查看直播' : '查看正在播放'}` : undefined"
+            @click="cur && !isExternal && go('now')"
           >
             {{ cur ? cur.name : '没有播放中的内容' }}
             <v-chip
@@ -288,7 +300,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           <!-- 左：内容专属操作（空闲态没有可操作对象，整块留空） -->
           <div class="mb-transport-side mb-transport-side--left">
             <v-btn
-              v-if="!isLive && cur"
+              v-if="!isLive && !isExternal && cur"
               :icon="player.liked ? '$heart' : '$heartOutline'"
               size="small"
               variant="text"
@@ -316,7 +328,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
               color="primary"
               :loading="busyPlay"
               :disabled="!cur"
-              :title="player.playing ? '暂停' : isLive ? '从最新内容恢复直播' : '播放'"
+              :title="player.playing ? '暂停' : isLive ? '从最新内容恢复直播' : isExternal ? '恢复外部播放' : '播放'"
               @click="player.actions.toggle()"
             />
             <v-btn
@@ -355,6 +367,9 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
                 @click="showQueue = !showQueue"
               />
             </template>
+            <template v-else-if="isExternal">
+              <v-btn icon="$stop" variant="text" size="small" title="停止外部播放" @click="player.actions.stop()" />
+            </template>
             <template v-else-if="cur">
               <v-btn icon="$stop" variant="text" size="small" title="停止并清空队列" @click="player.actions.stop()" />
               <v-btn
@@ -373,7 +388,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
         </div>
 
         <!-- 进度三态：音乐=可拖动；直播=当前节目进度（不可拖）；没有当前内容 / 直播无节目单=整行隐藏 -->
-        <div v-if="isLive ? !!liveProgram : !!cur" class="mb-bar-progress">
+        <div v-if="isLive ? !!liveProgram : (!isExternal && !!cur)" class="mb-bar-progress">
           <template v-if="isLive">
             <span class="text-caption mb-dim live-prog-title" :title="liveProgram?.title">{{ liveProgShort }}</span>
             <div class="live-seek-wrap">
@@ -435,7 +450,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           @keyup="flushVolume"
         />
         <v-btn
-          v-if="isLive || player.hasQueue"
+          v-if="(isLive || player.hasQueue) && !isExternal"
           icon="$queue"
           size="small"
           variant="text"

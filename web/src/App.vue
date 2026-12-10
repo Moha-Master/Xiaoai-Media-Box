@@ -82,6 +82,10 @@ function speakerStatus(sp: Speaker): string {
     const prog = sp.live.program?.now?.title
     return prog ? `直播 · ${sp.live.name} · ${prog}` : `直播 · ${sp.live.name}`
   }
+  // 外部内容：显示精确来源或未知内容
+  if (sp.external?.active) {
+    return `外部 · ${sp.external.label || '外部内容'}`
+  }
   if (sp.current) return sp.current
   if (sp.playing === undefined) return '状态未知'
   return '空闲'
@@ -95,7 +99,7 @@ watch(
     Object.entries(player.perSpeaker)
       .map(
         ([id, s]) =>
-          `${id}:${s.queue.current?.id ?? ''}:${s.queue.playing ? 1 : 0}:${player.playing ? 1 : 0}:${s.unreachable ? 1 : 0}:${s.live?.key ?? ''}:${s.live?.playing ? 1 : 0}`,
+          `${id}:${s.queue.current?.id ?? ''}:${s.queue.playing ? 1 : 0}:${player.playing ? 1 : 0}:${s.unreachable ? 1 : 0}:${s.live?.key ?? ''}:${s.live?.playing ? 1 : 0}:${s.external?.active ? 1 : 0}:${s.external?.source ?? ''}`,
       )
       .join('|'),
   () => player.loadSpeakers(),

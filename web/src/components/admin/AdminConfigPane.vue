@@ -625,7 +625,9 @@ async function submitConfig() {
                 item-value="value"
                 density="compact"
                 :hint="speakerForm.status_mode === 'push'
-                  ? '音箱端运行 scripts/state_reporter.sh 推送状态，免轮询、机身按键 1~2s 跟手；需增强固件或自行安装脚本'
+                  ? (speakerForm.runtime === 'enhanced'
+                      ? '增强壳自带内置上报，免轮询、机身按键当拍跟手；需在音箱填 /data/etc/mediaplayer_shell.conf 的 report_url / report_token（值不要加引号），该 conf 同时开启窗口主动拉取；缺失时固件会退回 shell 脚本'
+                      : '原厂壳不会自己推，靠音箱端运行 scripts/state_reporter.sh，免轮询、机身按键 1~2s 跟手；配置在 /data/etc/state_reporter.conf')
                   : speakerForm.status_mode === 'cloud'
                   ? '通过小米云端回读（每 60 秒稳态；刚操作过会临时加密到 5 秒）'
                   : speakerForm.status_mode === 'ssh'

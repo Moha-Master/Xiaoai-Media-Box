@@ -72,6 +72,21 @@ export interface DeviceState {
   track_id: number
   last_ok: boolean
   poll_sec: number
+  window_pull?: boolean
+  source?: string
+  audio_type?: string
+  overlay?: boolean
+  loadmore?: string
+}
+
+export interface ExternalState {
+  active: boolean
+  source: string
+  label: string
+  audio_id?: string
+  audio_type?: string
+  playing: boolean
+  status: number
 }
 
 /** 起播失败：下发之后设备始终没报出对应的 audio_id（见服务端 startack.go） */
@@ -110,10 +125,12 @@ export interface StatePayload {
   unreachable?: boolean
   /** 起播失败：下发后设备一直没认领这首歌（不推进队列、不写播放记录） */
   play_error?: PlayError
-  /** 播放来源：music（默认）或 live。缺省按 music 处理（旧帧兼容） */
-  mode?: 'music' | 'live'
+  /** 播放来源：music（默认）、live 或 external。缺省按 music 处理（旧帧兼容） */
+  mode?: 'music' | 'live' | 'external'
   /** mode=live 时的在播频道信息 */
   live?: LiveState
+  /** mode=external 时的外部内容信息 */
+  external?: ExternalState
   /** 已执行的设备命令批次序号：前端乐观显示的对账锚点 */
   intent_seq?: number
 }
@@ -340,6 +357,8 @@ export interface Speaker {
   queue_total?: number
   /** 直播态摘要（nil = 这台在放音乐/空闲）；侧栏副标题优先显示它 */
   live?: LiveState
+  /** 外部内容摘要（nil = 未检测到外部播放）；侧栏副标题次优先显示它 */
+  external?: ExternalState
 }
 
 export interface Account {

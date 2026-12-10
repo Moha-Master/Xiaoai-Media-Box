@@ -207,10 +207,11 @@ class XiaoAiCoordinator(DataUpdateCoordinator[dict]):
                     "unreachable": bool(payload.get("unreachable")),
                     # 起播失败（服务端 start-ack：下发后设备始终没真的播这首）
                     "play_error": payload.get("play_error") or None,
-                    # 播放来源与直播快照：直播期间队列是空的，实体必须靠 live 块
-                    # 才能显示频道/台标/节目；缺省按 music（旧服务端没有这两个键）。
+                    # 播放来源与直播/外部快照：直播期间队列是空的，实体必须靠 live 块
+                    # 才能显示频道/台标/节目；外部内容（米家/DLNA/蓝牙/未知）由 external 块表达。
                     "mode": payload.get("mode") or "music",
                     "live": payload.get("live"),
+                    "external": payload.get("external"),
                 }
             )
             # 这一帧带着采样时刻的 position_ms，才配当进度锚点。
@@ -285,10 +286,11 @@ class XiaoAiCoordinator(DataUpdateCoordinator[dict]):
             "hotmode": state.get("hotmode"),
             "unreachable": bool(state.get("unreachable")),
             "play_error": state.get("play_error") or None,
-            # 直播态（mode=live + live 块）：兜底轮询也要带上，
-            # 否则事件流断开时实体会从「直播中」掉回空闲。
+            # 直播与外部内容态：兜底轮询也要带上，
+            # 否则事件流断开时实体会掉回空闲。
             "mode": state.get("mode") or "music",
             "live": state.get("live"),
+            "external": state.get("external"),
             # 轮询模式下顺手取歌词；事件流模式下 _async_update_data 不会走到这里，
             # 歌词由 SSE 的 lyric 帧覆盖
             "lyric": lyric,

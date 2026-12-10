@@ -57,8 +57,27 @@ function createPlayerStore() {
   const liveLoading = ref(false)
   const liveError = ref('')
   const optimistic = ref<OptimisticIntent | null>(null)
-  const mode = computed(() => (state.value?.mode === 'live' ? 'live' : 'music'))
+  const mode = computed(() => {
+    if (state.value?.mode === 'live') return 'live'
+    if (state.value?.mode === 'external') return 'external'
+    return 'music'
+  })
   const isLive = computed(() => mode.value === 'live')
+  const isExternal = computed(() => mode.value === 'external')
+  const external = computed(() => (isExternal.value ? state.value?.external || null : null))
+  const externalPlaying = computed(() => !!external.value?.playing && !unreachable.value)
+  const externalTrack = computed<Track | null>(() => {
+    const ext = external.value
+    if (!ext) return null
+    return {
+      id: 0,
+      name: ext.label || '外部内容',
+      artists: ext.source && ext.source !== 'unknown' ? `音箱外部播放 (${ext.source})` : '音箱外部播放',
+      album: ext.audio_id ? `ID: ${ext.audio_id}` : '',
+      cover: '',
+      duration_ms: 0,
+    }
+  })
   const live = computed<LiveState | null>(() => (isLive.value ? state.value?.live || null : null))
   const livePlaying = computed(() => !!live.value?.playing && !unreachable.value)
   // 媒体信息映射由服务端派生（live.media）：WebUI 与 HA 共用同一份口径，
@@ -80,6 +99,7 @@ function createPlayerStore() {
   })
   const current = computed<Track | null>(() => {
     if (live.value) return optimisticLiveTrack.value ?? liveTrack.value
+    if (external.value) return externalTrack.value
     return optimistic.value?.track ?? state.value?.queue.current ?? queue.value?.current ?? null
   })
 
@@ -105,18 +125,24 @@ function createPlayerStore() {
   }
   ensureClock()
 
-  const playing = computed(() => (isLive.value ? livePlaying.value : !!state.value?.queue.playing))
+  const playing = computed(() => {
+    if (isLive.value) return livePlaying.value
+    if (isExternal.value) return externalPlaying.value
+    return !!state.value?.queue.playing
+  })
   // 设备不可达时**不再插值**：服务端的 position_ms 已经是冻结值，
   // 本地继续按墙上时间加就会看到进度条涨过曲尾（4:27 显示到 7:12）。
   const unreachable = computed(() => !!state.value?.unreachable)
   const positionMs = computed(() => {
     if (isLive.value) return liveProgram.value?.pos || 0
+    if (isExternal.value) return 0
     if (unreachable.value) return posBase
     if (!playing.value) return posBase
     return posBase + Math.max(0, now.value - posAt)
   })
   const durationMs = computed(() => {
     if (isLive.value) return liveProgram.value?.dur || 0
+    if (isExternal.value) return 0
     if (optimistic.value?.track) return optimistic.value.track.duration_ms || 0
     return state.value?.queue.duration_ms || queue.value?.current?.duration_ms || 0
   })
@@ -693,6 +719,9 @@ function createPlayerStore() {
     liveMeta,
     liveLoading,
     liveError,
+    // 外部内容
+    isExternal,
+    external,
     optimistic,
     pendingNavLabel,
     // 方法
