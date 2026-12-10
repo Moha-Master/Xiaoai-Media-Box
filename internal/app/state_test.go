@@ -41,6 +41,9 @@ func TestStateRoundTrip(t *testing.T) {
 	s.volMu.Lock()
 	s.volume, s.muted, s.mutePrev = 42, true, 66
 	s.volMu.Unlock()
+	// 自有曲目的认领证据也要熬过一轮重启：否则「认领 → 停止 → 重启」会把自己的
+	// 残留曲目重新报成「未知内容」（见 external.go 的 lastOwnID 判据）。
+	s.lastOwnID.Store(77001)
 
 	s.saveStateIfChanged()
 	if _, err := os.Stat(s.statePath()); err != nil {
@@ -73,6 +76,9 @@ func TestStateRoundTrip(t *testing.T) {
 	vol, muted := s2.VolumeState()
 	if vol != 42 || !muted {
 		t.Fatalf("音量没恢复：%d/%v", vol, muted)
+	}
+	if got := s2.lastOwnID.Load(); got != 77001 {
+		t.Fatalf("lastOwnID 没恢复（外部内容误报会在重启后复发）：%d", got)
 	}
 
 	// 文件必须是缩进 JSON 且 0600，方便人肉看/备份

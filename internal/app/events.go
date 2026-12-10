@@ -116,7 +116,17 @@ func (s *Session) stateSig() string {
 			}
 		}
 	}
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d",
+	extActive, extSource, extPlaying, extStatus, extAudioID := false, "", false, 0, ""
+	if ext, ok := s.externalPayload(); ok {
+		extActive = true
+		extSource, _ = ext["source"].(string)
+		extPlaying, _ = ext["playing"].(bool)
+		if n, isInt := ext["status"].(int); isInt {
+			extStatus = n
+		}
+		extAudioID, _ = ext["audio_id"].(string)
+	}
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
 		playErrSong, playErr,
@@ -124,7 +134,11 @@ func (s *Session) stateSig() string {
 		s.intentApplied.Load(),
 		// 当前曲重放序号：单曲循环/单曲队列绕回时 id、index、playing 全都不变，
 		// 只有它会变——少了它 HA 收不到「从头开始」这一帧，进度条会加过曲尾。
-		s.q.Epoch())
+		s.q.Epoch(),
+		// 设备拉取能力位：决定服务端推窗还是设备自拉，是对外路由语义的变化。
+		// winIDs 是内部记账，绝不进这个签名（否则每次拉取都会推一帧空状态）。
+		s.devWindowPull.Load(),
+		extActive, extSource, extPlaying, extStatus, extAudioID)
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。
@@ -151,12 +165,13 @@ func (s *Session) statePayload(ctx context.Context, freshProbe bool) map[string]
 		// 已执行的设备命令批次序号：前端用它做乐观显示的对账（见 docs/COMMAND-GATEWAY.md）。
 		"intent_seq": s.intentApplied.Load(),
 	}
-	// 播放来源：music（默认）或 live。前端据此切换底部播放器形态。
-	// HA 集成不读这个字段，直播期间它会看到一份空队列（暂停态）——这正是
-	// 「一台音箱同一时刻只归一个来源」的预期表现。
+	// 播放来源：music（默认）、live 或 external。前端与 HA 据此展示。
 	if lv, ok := s.livePayload(); ok {
 		out["mode"] = "live"
 		out["live"] = lv
+	} else if ext, ok := s.externalPayload(); ok {
+		out["mode"] = "external"
+		out["external"] = ext
 	} else {
 		out["mode"] = "music"
 	}
@@ -210,6 +225,11 @@ func (s *Session) statePayload(ctx context.Context, freshProbe bool) map[string]
 			"media_type":  st.MediaType,
 			"global_id":   st.GlobalID,
 			"track_id":    st.TrackID(),
+			"window_pull": s.devWindowPull.Load(),
+			"source":      st.Source,
+			"audio_type":  st.AudioType,
+			"overlay":     st.Overlay,
+			"loadmore":    st.Loadmore,
 			"last_ok":     true,
 			"poll_sec":    poll,
 		}

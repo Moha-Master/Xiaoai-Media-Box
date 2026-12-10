@@ -146,6 +146,15 @@ type DeviceStatus struct {
 	GlobalID  int64  // musics[] 里的 global_id —— 唯一可靠的曲目身份
 	Position  int    // 毫秒
 	Duration  int    // 毫秒
+	// window_pull 是增强壳的能力位：true 表示设备会主动拉 /api/device/window，
+	// 服务端不该再替它做窗口续推。字段不存在时 WindowPullSet=false，按 false（推送）处理。
+	WindowPull    bool
+	WindowPullSet bool
+	// 增强壳上报的内容来源与覆盖层信息
+	Source    string // "music" | "app" | "live" | "tts" | "alarm" | "url" | "dlna" | "bt" | "idle"
+	AudioType string // "MUSIC" | "TTS" ...
+	Overlay   bool   // true 表示 TTS/报时等覆盖层正在播放
+	Loadmore  string // "cloud" | "server" | "none"
 	Raw       map[string]any
 }
 
@@ -656,6 +665,26 @@ func asInt64(v any) int64 {
 	return 0
 }
 
+// parseBoolish 兼容设备侧 capability 位的三种常见形态：true / 1 / "1"。
+func parseBoolish(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case float64:
+		return t != 0
+	case int:
+		return t != 0
+	case int64:
+		return t != 0
+	case json.Number:
+		n, err := t.Int64()
+		return err == nil && n != 0
+	case string:
+		return t == "true" || t == "1"
+	}
+	return false
+}
+
 // ParseStatus 兼容两种回复：{"code":0,"info":"{…}"}（实机形态，mphelper 已验证）
 // 和直接平铺的那种（万一固件换了）。
 //
@@ -694,7 +723,15 @@ func ParseStatus(raw []byte) (DeviceStatus, error) {
 		GlobalID:  asInt64(m["global_id"]),
 		Position:  util.AsInt(m["position"]),
 		Duration:  util.AsInt(m["duration"]),
+		Source:    util.AsString(m["source"]),
+		AudioType: util.AsString(m["audio_type"]),
+		Overlay:   parseBoolish(m["overlay"]),
+		Loadmore:  util.AsString(m["loadmore"]),
 		Raw:       m,
+	}
+	if v, ok := m["window_pull"]; ok {
+		st.WindowPullSet = true
+		st.WindowPull = parseBoolish(v)
 	}
 	// 实机把 audio_id/position/duration/global_id 收在 play_song_detail 子对象里
 	if d, ok := m["play_song_detail"].(map[string]any); ok {
@@ -702,6 +739,22 @@ func ParseStatus(raw []byte) (DeviceStatus, error) {
 		st.GlobalID = asInt64(d["global_id"])
 		st.Position = util.AsInt(d["position"])
 		st.Duration = util.AsInt(d["duration"])
+		if v, ok := d["window_pull"]; ok {
+			st.WindowPullSet = true
+			st.WindowPull = parseBoolish(v)
+		}
+		if s, ok := d["source"]; ok && st.Source == "" {
+			st.Source = util.AsString(s)
+		}
+		if t, ok := d["audio_type"]; ok && st.AudioType == "" {
+			st.AudioType = util.AsString(t)
+		}
+		if o, ok := d["overlay"]; ok && !st.Overlay {
+			st.Overlay = parseBoolish(o)
+		}
+		if l, ok := d["loadmore"]; ok && st.Loadmore == "" {
+			st.Loadmore = util.AsString(l)
+		}
 	}
 	if _, ok := m["status"]; !ok {
 		// 空回复（没在播）时设备可能只给 code

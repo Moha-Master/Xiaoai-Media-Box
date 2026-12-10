@@ -95,12 +95,22 @@ func (s *Session) winLenSince() int {
 	return s.q.Len() - s.winLen
 }
 
-// hotmodeTick 由 runScheduler 每 500ms 调一次：先补货，再在安全点重推。
-func (s *Session) hotmodeTick(ctx context.Context) {
-	if !s.windowMode {
+// windowTick 由 runScheduler 每 500ms 调一次。两条路由：
+//
+//   - 设备上报了 window_pull：服务端完全不自动续窗，只等设备来拉（拉取端点会
+//     同步推进 pushedTo 与 winIDs）；用户动作触发的整窗下发走 pushWindow。
+//   - 其余设备（原厂机 / 老壳）：在“窗口最后一首刚起播”或“绕回窗口开头”
+//     这两个安全点重推，否则设备只在自己那 20 个 audio_id 里循环，
+//     服务端队列里第 21 首以后永远播不到（不是 syncWithDevice 的 Jump 问题）。
+//
+// 心动开启时必须走原来的 extendWindow 语义：候选只能服务端生成，绝不退化成
+// 列表循环（见 AGENTS.md「心动续杯的必然自杀」）。
+func (s *Session) windowTick(ctx context.Context) {
+	if !s.windowMode || s.devWindowPull.Load() {
 		return
 	}
 	if on, _, _, _ := s.HotmodeState(); !on {
+		s.plainWindowTick(ctx)
 		return
 	}
 	// 续杯只对“顺序播放、列表循环”有意义；随机/单曲循环时窗口语义不同
@@ -130,6 +140,47 @@ func (s *Session) hotmodeTick(ctx context.Context) {
 
 	if act := hotmodeAction(idx, pushedTo, winFrom, advanced, v.PositionMs, below, remaining, s.winLenSince()); act != "" {
 		s.extendWindow(ctx, act)
+	}
+}
+
+// plainWindowTick 是非心动设备的窗口续推：不补货，只在安全点把当前曲排到新窗首位。
+// 单曲循环时设备窗口本来就只有一首，不需要续；队列真的到头了也停在原地。
+func (s *Session) plainWindowTick(ctx context.Context) {
+	if s.q.Loop() == queue.LoopSingle {
+		return
+	}
+	v := s.q.View(0)
+	if v.Current == nil || !v.Playing {
+		return
+	}
+	idx := s.q.Index()
+	winFrom, pushedTo, advanced := s.windowBounds()
+	if winFrom >= 0 && idx != winFrom && !advanced {
+		s.markWinAdvanced()
+		advanced = true
+	}
+	act := hotmodeAction(idx, pushedTo, winFrom, advanced, v.PositionMs, 0, 0, 0)
+	if act == "" {
+		return
+	}
+	// 只有“不循环”到队尾才停。列表循环时 pushWindow 的 default 分支会 Wrap，
+	// 从 [121..140] 的 140 推出 [140,0,1,...]，把队首那 120 首重新带进设备窗口。
+	// 若这里也拦住，设备绕回 121 后会重推同一窗，永远卡在最后 20 首。
+	if s.q.Loop() == queue.LoopNone && s.q.Len()-idx-1 <= 0 {
+		return
+	}
+	if time.Since(s.lastRepush) < hotPushThrottle {
+		return
+	}
+	wp, ok := s.player.(player.WindowPlayer)
+	if !ok {
+		return
+	}
+	s.lastRepush = time.Now()
+	c, cancel := context.WithTimeout(ctx, hotPushTimeout)
+	defer cancel()
+	if err := s.pushWindow(c, wp); err != nil {
+		log.Printf("[%s] 窗口续推失败（%s）：%v", s.speaker.Name, act, err)
 	}
 }
 
@@ -237,58 +288,81 @@ func (s *Session) extendWindow(ctx context.Context, reason string) {
 		s.speaker.Name, reason, s.q.Len(), s.q.Index()+1, s.q.Len(), pushed)
 }
 
-// fetchHotmode 异步取下一批推荐并追加到队尾。同一时刻只允许一个在跑。
-func (s *Session) fetchHotmode() {
+// hotFetchBegin 占用一次取歌名额：检查退避/并发，并在锁内记下这一代的编号。
+// 真正的网络调用必须留到锁外（fetchHotmode 在 goroutine 里、拉取端点在 HTTP 请求里）。
+func (s *Session) hotFetchBegin() (gen int, pid string, ok bool) {
 	s.hotMu.Lock()
+	defer s.hotMu.Unlock()
 	if s.hotBusy || !s.hotOn || s.hotPID == "" {
-		s.hotMu.Unlock()
-		return
+		return 0, "", false
 	}
-	backoff := hotBackoff(s.hotFails)
-	if time.Since(s.hotLastTry) < backoff {
-		s.hotMu.Unlock()
-		return
+	if time.Since(s.hotLastTry) < hotBackoff(s.hotFails) {
+		return 0, "", false
 	}
 	s.hotBusy = true
 	s.hotLastTry = time.Now()
-	gen, pid := s.hotGen, s.hotPID
-	s.hotMu.Unlock()
+	return s.hotGen, s.hotPID, true
+}
 
+// hotFetchCommit 提交取歌结果（异步调度和设备拉取共用）。
+// 期间换过歌单/退出心动的那批一律作废，绝不污染队列。
+func (s *Session) hotFetchCommit(gen int, tracks []netease.Track, replay bool, err error) {
+	defer func() {
+		s.hotMu.Lock()
+		s.hotBusy = false
+		s.hotMu.Unlock()
+	}()
+	s.hotMu.Lock()
+	stale := gen != s.hotGen || !s.hotOn
+	if !stale && err == nil {
+		s.hotFails = 0
+	}
+	s.hotMu.Unlock()
+	if err != nil {
+		s.hotmodeFailed(err)
+		return
+	}
+	if stale {
+		return
+	}
+	if s.q.Append(tracks) >= 0 {
+		label := ""
+		if replay {
+			label = "（重播：推荐池暂时没有新歌）"
+		}
+		log.Printf("[%s] ♾ 心动续杯%s：追加 %d 首，队列 %d 首",
+			s.speaker.Name, label, len(tracks), s.q.Len())
+	}
+	// 队列规模护栏：只保留当前曲之前 100 首（与落盘裁剪的 ±100 先例一致），
+	// 否则每轮 +上百首几个月就是几千首。
+	s.trimHotHistory(hotKeepBack)
+}
+
+// ensureHotmodeCandidates 给设备拉取用：同步补一批心动候选（不碰设备窗口）。
+// 候选只能由服务端生成；拉取时若心动见底就退化成列表循环，会重新踩「续杯自杀」。
+func (s *Session) ensureHotmodeCandidates(ctx context.Context) {
+	gen, pid, ok := s.hotFetchBegin()
+	if !ok {
+		return
+	}
+	// 跑在设备拉取的 HTTP 请求里：壳在等回复，不能用调度器的 90 秒预算。
+	c, cancel := context.WithTimeout(ctx, hotPullFetchTimeout)
+	defer cancel()
+	tracks, replay, err := s.nextHotmodeBatch(c, pid)
+	s.hotFetchCommit(gen, tracks, replay, err)
+}
+
+// fetchHotmode 异步取下一批推荐并追加到队尾。同一时刻只允许一个在跑。
+func (s *Session) fetchHotmode() {
+	gen, pid, ok := s.hotFetchBegin()
+	if !ok {
+		return
+	}
 	go func() {
-		defer func() {
-			s.hotMu.Lock()
-			s.hotBusy = false
-			s.hotMu.Unlock()
-		}()
 		ctx, cancel := context.WithTimeout(context.Background(), hotFetchTimeout)
 		defer cancel()
-
 		tracks, replay, err := s.nextHotmodeBatch(ctx, pid)
-		if err != nil {
-			s.hotmodeFailed(err)
-			return
-		}
-
-		s.hotMu.Lock()
-		stale := gen != s.hotGen || !s.hotOn
-		if !stale {
-			s.hotFails = 0
-		}
-		s.hotMu.Unlock()
-		if stale {
-			return // 期间换了歌单/退出了心动，这批不能污染队列
-		}
-		if s.q.Append(tracks) >= 0 {
-			label := ""
-			if replay {
-				label = "（重播：推荐池暂时没有新歌）"
-			}
-			log.Printf("[%s] ♾ 心动续杯%s：追加 %d 首，队列 %d 首",
-				s.speaker.Name, label, len(tracks), s.q.Len())
-		}
-		// 队列规模护栏：只保留当前曲之前 100 首（与落盘裁剪的 ±100 先例一致），
-		// 否则每轮 +上百首几个月就是几千首。
-		s.trimHotHistory(hotKeepBack)
+		s.hotFetchCommit(gen, tracks, replay, err)
 	}()
 }
 
@@ -333,7 +407,13 @@ func (s *Session) nextHotmodeBatch(ctx context.Context, pid string) (tracks []ne
 		if !ok {
 			return nil, false, fmt.Errorf("队列里没有可当种子的歌")
 		}
-		recs, e := s.app.ne.Hotmode(seed, pid)
+		var recs []netease.Track
+		var e error
+		if s.app.hotmodeFn != nil {
+			recs, e = s.app.hotmodeFn(seed, pid)
+		} else {
+			recs, e = s.app.ne.Hotmode(seed, pid)
+		}
 		if e != nil {
 			return nil, false, e // 真实接口错误：交给 hotmodeFailed 计数
 		}

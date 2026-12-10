@@ -34,9 +34,16 @@ type Session struct {
 	device          deviceTracker
 	deviceErrLogged string
 	endedID         atomic.Int64
-	expectID        int64
-	expectUntil     time.Time
-	lastDevGen      uint64 // 已经同步过的设备数据代次
+	// lastOwnID：最近一次**被自有队列认领过**的设备 audio_id（见 syncWithDevice /
+	// syncExternal）。它是「外部内容」判据的反向证据：原厂机 `/api/stop` 之后
+	// `player_play_operation stop` 只回 code 0，状态可以长期停在 2、`play_song_detail`
+	// 整段残留（2026-12-08 bedroom 实测，位置冻结不动），而服务端已经把权威队列清空——
+	// 此时那枚 id 会同时满足「陌生 id + status≠0」，被误报成「未知内容」抢占。
+	// 记住它就不再把自己的残留当成别人。
+	lastOwnID   atomic.Int64
+	expectID    int64
+	expectUntil time.Time
+	lastDevGen  uint64 // 已经同步过的设备数据代次
 
 	// 主动探测：操作后 / 预计播完时立刻拉一次
 	probeMu      sync.Mutex
@@ -64,6 +71,9 @@ type Session struct {
 	// 绝不拿"我们看不见的东西"去判用户失败。
 	devProgressSeen atomic.Bool
 	ackSkipped      atomic.Bool
+	// 设备主动拉取能力位（window_pull）。读不到该字段时保持 false → 服务端推窗；
+	// true 时服务端不再做“窗口续推”，只在用户动作下发整窗，之后由设备来拉。
+	devWindowPull atomic.Bool
 
 	// seek 的异步复核：探针不可用（push）时没法同步回读，改成
 	// "下发即返回 + 下一帧真值上校验 + 最多重试一次"，见 verifyPendingSeek。
@@ -87,7 +97,7 @@ type Session struct {
 	windowMode bool
 
 	// 无限心动（续杯）状态，见 hotmode.go
-	// hotMu 同时护住下面这组窗口字段（winFrom/pushedTo/winAdvanced/winLen/stopReason），
+	// hotMu 同时护住下面这组窗口字段（winFrom/pushedTo/winAdvanced/winLen/winIDs/stopReason），
 	// 落盘要一次读全它们，见 state.go。
 	hotMu         sync.Mutex
 	hotOn         bool
@@ -98,10 +108,16 @@ type Session struct {
 	hotStopReason string
 	hotBusy       bool
 	hotLastTry    time.Time
-	winFrom       int  // 当前窗口在队列里的起始下标（检测“绕回窗口开头”用）
-	pushedTo      int  // 当前窗口最后一首在队列里的下标（无限心动在这里续杯）
-	winAdvanced   bool // 本窗是否已经离开过第一首
-	winLen        int  // 上次推窗的曲目数（restock 判定：推窗后队列有没有长出来）
+	winFrom       int     // 当前窗口在队列里的起始下标（检测“绕回窗口开头”用）
+	pushedTo      int     // 当前窗口最后一首在队列里的下标（无限心动在这里续杯）
+	winAdvanced   bool    // 本窗是否已经离开过第一首
+	winLen        int     // 上次推窗的曲目数（restock 判定：推窗后队列有没有长出来）
+	winIDs        []int64 // 最近给出去的那一批曲目 id（**含顺序**），设备拉取按它定位
+
+	// pullMu 串行化单台音箱的窗口拉取：同一 after 并发到达时只会算出一批，
+	// 否则两次请求都会把不同批次追加进 winIDs，幂等契约就破了。
+	// 注意它只护“一次拉取的计算过程”，winIDs 本身仍由 hotMu 护住。
+	pullMu sync.Mutex
 
 	// 播放队列持久化，见 state.go
 	// stMu 护住下面三个字段：写点在调度器（落盘），读点在 HTTP/SSE（persistInfo）。
@@ -165,6 +181,11 @@ type Session struct {
 	// 音乐调度（推进/心动/歌词/scrobble/设备对账）整体让位。
 	liveMu sync.Mutex
 	live   *liveRef
+
+	// 外部内容 / 未知内容（见 external.go）
+	// extMu 护住 ext：写点在 syncExternal（调度器），读点在状态快照/SSE。
+	extMu sync.Mutex
+	ext   *ExternalState
 
 	// 闹钟音量：独立于播放音量，走云端 MiNA 的 alarm.* ubus 方法
 	alarm      xiaomi.AlarmVolumeController
@@ -333,9 +354,10 @@ func speakerNeedsSessionRecreate(oldSp, newSp config.SpeakerConfig) bool {
 
 // startCurrent 解析当前曲并把 URL 推给设备。解析失败的曲目直接跳过。
 func (s *Session) startCurrent(ctx context.Context) error {
-	// 任何音乐起播都覆盖直播：清掉 live 标记，随后的 Play 会顶掉设备上的直播流。
-	// （用户约定：不做「直播/音乐各存一份状态」，直接覆盖，简单且稳。）
+	// 任何音乐起播都覆盖直播与外部内容：清掉 live 与 ext 标记，随后的 Play 会顶掉设备上的播放流。
+	// （用户约定：不做「多内容各存一份状态」，直接覆盖，简单且稳。）
 	s.exitLive("音乐起播")
+	s.clearExternal()
 	s.clearPendingEdit()
 	if s.windowMode {
 		if wp, ok := s.player.(player.WindowPlayer); ok {
@@ -515,11 +537,18 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 	s.expectStart(tracks[idx].ID, tracks[idx].Label())
 	// 窗口里最后一首的队列下标：无限心动要在“这首刚起播”时重推续杯。
 	// 用 order 的末元素而不是 idx+len-1，循环模式下窗口可能绕回队首。
+	ids := make([]int64, 0, len(win))
+	for _, it := range win {
+		ids = append(ids, it.SongID)
+	}
 	s.hotMu.Lock()
 	s.pushedTo = order[len(order)-1]
 	s.winFrom = idx
 	s.winAdvanced = false
 	s.winLen = len(win)
+	// 唯一记账点：所有整窗下发（startCurrent / repush / 心动 extendWindow / 队列编辑重推）
+	// 都走 pushWindow，设备拉取就按这份有序 id 序列定位，别在各处手写。
+	s.winIDs = append([]int64(nil), ids...)
 	s.hotMu.Unlock()
 	log.Printf("[%s] ▶▶ 整窗下发 %d 首，从 [%d/%d] %s 开始%s",
 		s.speaker.Name, len(win), idx+1, len(tracks), tracks[idx].Label(),
@@ -976,6 +1005,13 @@ func (s *Session) Enqueue(ctx context.Context, tracks []netease.Track, next bool
 				err = s.dev(func() error { return wa.AppendWindow(ctx, win) })
 			}
 			if err == nil {
+				// 设备列表已经变了：拉取记账必须跟着变，否则设备拿新队尾来拉会
+				// 收到 unknown_after。顺序与 INSERT_FRONT / APPEND 一致。
+				ids := make([]int64, 0, len(tracks))
+				for _, t := range tracks {
+					ids = append(ids, t.ID)
+				}
+				s.recordEnqueuedWindowIDs(ids, next)
 				log.Printf("[%s] ⚡ 定制播放器即时%s %d 首（当前播放不打断）",
 					s.speaker.Name, map[bool]string{true: "插播到下一首", false: "追加"}[next], len(tracks))
 				return nil
@@ -1001,6 +1037,11 @@ func (s *Session) updateDeviceStatus(st player.DeviceStatus) {
 	// （见 startack.go），一次都没见过就不对账。
 	if st.Position > 0 || st.Duration > 0 {
 		s.devProgressSeen.Store(true)
+	}
+	// window_pull 只在设备明确报了这一维时才改；老壳/原厂机不带该字段，
+	// 保持 false（服务端推窗）。两批可以独立上线/回滚。
+	if st.WindowPullSet {
+		s.devWindowPull.Store(st.WindowPull)
 	}
 	if st.Volume > 0 {
 		s.volMu.Lock()
@@ -1162,22 +1203,24 @@ func (s *Session) runScheduler(ctx context.Context) {
 			// 播放日志：用同步后的权威位置累计“真的播了多少秒”。
 			// 必须在 advanceByTimer 之前——否则自动接歌会把位置重置，丢掉最后半秒。
 			// awaitingStart：设备还没认领这首歌，这段位置前进只是服务端插值，不算播放。
+			// 外部内容在播时同样不写回网易云。
 			if s.tracker.enabled {
-				s.tracker.observe(s.q.View(0), s.unreachable.Load() || s.awaitingStart(), time.Now())
+				s.tracker.observe(s.q.View(0), s.unreachable.Load() || s.awaitingStart() || s.isExternalActive(), time.Now())
 			}
-			// 离线期间不做任何"猜"：不推进、不续杯、不推歌词帧。
-			// 恢复上报后下一帧真值会把位置重新锚定，队列指针也没被乱挪过。
-			if !s.unreachable.Load() {
+			// 离线或外部内容接管期间不做任何"猜"：不推进、不续杯、不推歌词帧。
+			// 恢复自有播放后下一帧真值会把位置重新锚定，队列指针也没被乱挪过。
+			if !s.unreachable.Load() && !s.isExternalActive() {
 				// 队列编辑攒下的脏窗口：推送模式在曲尾前换窗（轮询模式等换歌）
 				s.windowEditTick(ctx)
 				// 本地估算始终在推进：没有设备回读时也能按时接歌
 				s.advanceByTimer(ctx)
-				// 无限心动：补货 + 在窗口末尾无缝重推
-				s.hotmodeTick(ctx)
+				// 窗口续页：心动补货/重推，或普通设备的窗口续推；
+				// 有 window_pull 能力的设备在这一拍什么都不做，等设备来拉。
+				s.windowTick(ctx)
 			}
 			// 推给 SSE 订阅者（HA / WebUI）：状态与歌词各判一次，没变就是零开销
 			s.emitStateIfChanged()
-			if !s.unreachable.Load() {
+			if !s.unreachable.Load() && !s.isExternalActive() {
 				s.emitLyricIfChanged()
 			}
 			// 落盘：只在“权威数据真的变了”时写（见 state.go 的分桶策略）
@@ -1191,6 +1234,9 @@ func (s *Session) runScheduler(ctx context.Context) {
 // 轴约定：设备回报的 position 是**片段轴**（试听曲播的是截断文件，它的 0 秒 =
 // 原曲 start 处），进队列前 +当前曲.TrialStartMs 换算回原曲轴。
 func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
+	if s.syncExternal(st) {
+		return
+	}
 	v := s.q.View(0)
 	if v.Current == nil {
 		return
@@ -1233,6 +1279,7 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		// 版权/VIP 取不到直链时，设备照样把这首歌写进 audio_id 并报 status=1，
 		// 但 position/duration 一直是 0——它"以为"自己在播，其实一个字节都没放出来。
 		// 所以确认条件加上"有进度"：位置前进过，或设备报出了非零时长。
+		s.lastOwnID.Store(devTrack)
 		if st.Position > 0 || st.Duration > 0 {
 			s.confirmStart(devTrack, v.Current.Label())
 		}
@@ -1266,6 +1313,10 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		return
 	}
 	if t, idx, ok := s.q.FindByID(devTrack); ok {
+		// 设备报的这枚 id 确实在自有队列里 → 它是"我们的"，这个事实要比队列活得久：
+		// 之后队列被清空（stop / 换歌单）而设备还挂着同一枚 id 时，
+		// syncExternal 靠它把自己刚停掉的内容认成自有残留，而不是「未知内容」。
+		s.lastOwnID.Store(devTrack)
 		if s.windowDirtyState() && s.windowMode {
 			if s.deviceOnQueueNext(curID, devTrack) {
 				// 设备走到的就是权威队列里的“下一首”：这一窗当前的顺序没坏

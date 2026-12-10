@@ -105,10 +105,25 @@ func probeRes(v live.Verdict, reason string) (live.ProbeResult, live.SeqMemo) {
 	return live.ProbeResult{Verdict: v, Seq: -1, Target: 10 * time.Second, Reason: reason}, live.SeqMemo{Seq: -1}
 }
 
-func (env *liveSwitchEnv) ref() *liveRef {
+// ref 返回 liveRef 的**快照**（锁内拷贝）。
+//
+// 早前它返回 `*liveRef`：锁只护住了取指针这一下，调用方读字段全在锁外，
+// 与探测 goroutine（liveSwitchLine 写 lineSwitches / linesTried / probeState）
+// 构成数据竞态——`-race` 在 TestLiveSwitchRequeriesChannel 里抓到的就是这条：
+// waitsFor 轮询 `env.ref().lineSwitches` 撞上映射换线的锁内写。
+// probing() 的注释早就记过同一个反模式，只是没往 ref() 上追。
+//
+// linesTried 必须单独拷：换线走 `ref.linesTried = append(tried, from)`，
+// 复用旧底层数组时浅拷贝会读到写了一半的内容。
+func (env *liveSwitchEnv) ref() liveRef {
 	env.s.liveMu.Lock()
 	defer env.s.liveMu.Unlock()
-	return env.s.live
+	if env.s.live == nil {
+		return liveRef{}
+	}
+	snap := *env.s.live
+	snap.linesTried = append([]int(nil), env.s.live.linesTried...)
+	return snap
 }
 
 // probing 在锁内读 probeInFlight。直接 ref().probeInFlight 的读发生在锁外，

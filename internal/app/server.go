@@ -58,6 +58,9 @@ type App struct {
 	// 没设时 resolveMany 会退化成逐首走 urlFn/resolveInfo。
 	songURLsFn func(ids []int64) (map[int64]netease.PlayInfo, error)
 
+	// hotmodeFn 只给测试用（替换心动推荐上游）；生产为 nil。
+	hotmodeFn func(seed int64, pid string) ([]netease.Track, error)
+
 	// 注：以前这里有一张 songToDev/devToSong 映射表，用来绕开 musics[].global_id
 	// 的 int32 钳位。改用 AIVS payload 分支后 audio_id 是字符串、64 位无压力，
 	// 这张表连同 devID 概念一起删掉了（2026-11-20）。
@@ -423,6 +426,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/device", a.hDevice)
 	mux.HandleFunc("POST /api/device/state", a.hDeviceState)
 	mux.HandleFunc("POST /api/device-state", a.hDeviceState)
+	mux.HandleFunc("GET /api/device/window", a.hDeviceWindow)
 	mux.HandleFunc("GET /api/queue", a.hQueue)
 	mux.HandleFunc("POST /api/queue/remove", a.hQueueRemove)
 	mux.HandleFunc("POST /api/queue/move", a.hQueueMove)
@@ -729,9 +733,11 @@ func (a *App) hSpeakers(w http.ResponseWriter, r *http.Request) {
 		}
 		// 直播态没有音乐队列（q.Reset 之后 current 恒空），只靠 current 会让侧栏
 		// 显示「绿色圆点 + 空闲」——设备明明在播。把 live 块一并给出去，前端据此
-		// 显示频道名而不是「空闲」。
+		// 显示频道名而不是「空闲」。外部内容同理。
 		if lv, ok := s.livePayload(); ok {
 			item["live"] = lv
+		} else if ext, ok := s.externalPayload(); ok {
+			item["external"] = ext
 		}
 		list = append(list, item)
 	}
@@ -1298,6 +1304,21 @@ func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
 		return
 	}
+	if s.isExternalActive() {
+		if err := s.dev(func() error { return s.player.Pause(r.Context()) }); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		s.extMu.Lock()
+		if s.ext != nil {
+			s.ext.Playing = false
+			s.ext.Status = 2
+		}
+		s.extMu.Unlock()
+		s.probeSoon("外部内容暂停")
+		writeJSON(w, 200, map[string]any{"ok": true, "external": true})
+		return
+	}
 	if err := s.dev(func() error { return s.player.Pause(r.Context()) }); err != nil {
 		writeErr(w, 502, err)
 		return
@@ -1327,6 +1348,21 @@ func (a *App) hResume(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
+		return
+	}
+	if s.isExternalActive() {
+		if err := s.dev(func() error { return s.player.Resume(r.Context()) }); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		s.extMu.Lock()
+		if s.ext != nil {
+			s.ext.Playing = true
+			s.ext.Status = 1
+		}
+		s.extMu.Unlock()
+		s.probeSoon("外部内容继续播放")
+		writeJSON(w, 200, map[string]any{"ok": true, "external": true})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -1377,6 +1413,7 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.q.Reset()
+	s.clearExternal()
 	s.clearPendingEdit()
 	s.clearWindowDirty()
 	s.clearStartWait()

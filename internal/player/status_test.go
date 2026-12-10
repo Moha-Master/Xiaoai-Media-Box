@@ -28,6 +28,55 @@ func TestParseStatusNested(t *testing.T) {
 	}
 }
 
+// window_pull 能力位：老壳不带该字段，必须能区分“上报 false”和“字段不存在”。
+func TestParseStatusWindowPull(t *testing.T) {
+	cases := []struct {
+		raw  string
+		set  bool
+		pull bool
+	}{
+		{`{"code":0,"status":1}`, false, false},
+		{`{"code":0,"status":1,"window_pull":true}`, true, true},
+		{`{"code":0,"status":1,"window_pull":false}`, true, false},
+		{`{"code":0,"info":"{\"status\":1,\"window_pull\":1}"}`, true, true},
+	}
+	for _, c := range cases {
+		st, err := ParseStatus([]byte(c.raw))
+		if err != nil {
+			t.Fatalf("解析 %s 失败：%v", c.raw, err)
+		}
+		if st.WindowPullSet != c.set || st.WindowPull != c.pull {
+			t.Fatalf("%s → set=%v pull=%v，期望 %v/%v", c.raw, st.WindowPullSet, st.WindowPull, c.set, c.pull)
+		}
+	}
+}
+
+func TestParseStatusShellSourceAndOverlay(t *testing.T) {
+	raw := []byte(`{
+		"code": 0,
+		"info": "{ \"status\": 1, \"volume\": 24, \"loop_type\": 1, \"window_pull\": 1, \"source\": \"app\", \"audio_type\": \"MUSIC\", \"overlay\": 1, \"loadmore\": \"cloud\" }"
+	}`)
+	st, err := ParseStatus(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Source != "app" {
+		t.Fatalf("Source got %q, want 'app'", st.Source)
+	}
+	if st.AudioType != "MUSIC" {
+		t.Fatalf("AudioType got %q, want 'MUSIC'", st.AudioType)
+	}
+	if !st.Overlay {
+		t.Fatalf("Overlay got false, want true")
+	}
+	if st.Loadmore != "cloud" {
+		t.Fatalf("Loadmore got %q, want 'cloud'", st.Loadmore)
+	}
+	if !st.WindowPullSet || !st.WindowPull {
+		t.Fatalf("WindowPull got %v/%v, want true/true", st.WindowPullSet, st.WindowPull)
+	}
+}
+
 func TestParseStatusFlatAndNumericID(t *testing.T) {
 	raw := []byte(`{"code":0,"status":0,"audio_id":42,"position":0,"duration":0}`)
 	st, err := ParseStatus(raw)

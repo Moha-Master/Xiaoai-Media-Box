@@ -40,24 +40,30 @@ type stateFile struct {
 	Ack ackSnapshot `json:"ack"`
 }
 
-// ackSnapshot 目前只有一个能力位；以后要加别的判据再扩。
+// ackSnapshot 存对账用的证据位。
 type ackSnapshot struct {
 	ProgressSeen bool `json:"progress_seen"`
+	// LastOwnID：最近一次被自有队列认领过的设备 audio_id（见 external.go）。
+	// 必须落盘——否则服务一重启就忘了"那枚 id 是我们自己的"，而原厂机 stop 后的
+	// 残留曲目会一直挂着：重启后第一帧真值就把自己的残留重新报成「未知内容」，
+	// 与 ProgressSeen 当年"重启后第一首判不了"是同一类问题。
+	LastOwnID int64 `json:"last_own_id,omitempty"`
 }
 
 // hotSnapshot 里带上窗口边界：重启后如果设备还在播旧窗口，
 // 这几个下标还是有效的，续杯的“最后一首刚起播/绕回开头”两个时机才判得准。
 // StopReason 一并落盘：give-up 的原因重启后 UI 还能说清“为什么没了”。
 type hotSnapshot struct {
-	On          bool   `json:"on"`
-	PID         string `json:"pid"`
-	Pushed      int    `json:"pushed"`
-	Fails       int    `json:"fails"`
-	WinFrom     int    `json:"win_from"`
-	PushedTo    int    `json:"pushed_to"`
-	WinAdvanced bool   `json:"win_advanced"`
-	WinLen      int    `json:"win_len"`
-	StopReason  string `json:"stop_reason,omitempty"`
+	On          bool    `json:"on"`
+	PID         string  `json:"pid"`
+	Pushed      int     `json:"pushed"`
+	Fails       int     `json:"fails"`
+	WinFrom     int     `json:"win_from"`
+	PushedTo    int     `json:"pushed_to"`
+	WinAdvanced bool    `json:"win_advanced"`
+	WinLen      int     `json:"win_len"`
+	WinIDs      []int64 `json:"win_ids,omitempty"`
+	StopReason  string  `json:"stop_reason,omitempty"`
 }
 
 // volumeSnapshot：设备没有独立 mute，音量 0 分不清是“静音”还是“用户设 0”，
@@ -159,6 +165,12 @@ func (s *Session) loadState() {
 		}
 		s.winAdvanced = f.Hotmode.WinAdvanced
 		s.winLen = f.Hotmode.WinLen
+		// 设备拉取的按 id 定位依赖这份有序序列；重启后设备手里的列表没变，
+		// 不恢复就会全部走 unknown_after，壳只能重新整窗（会打断当前曲）。
+		s.winIDs = append([]int64(nil), f.Hotmode.WinIDs...)
+		if len(s.winIDs) > windowIDCap(s.app.cfg.Window) {
+			s.winIDs = trimWindowIDs(s.winIDs, windowIDCap(s.app.cfg.Window))
+		}
 		if f.Hotmode.StopReason != "" {
 			s.hotStopReason = f.Hotmode.StopReason
 		}
@@ -175,6 +187,9 @@ func (s *Session) loadState() {
 	}
 	if f.Ack.ProgressSeen {
 		s.devProgressSeen.Store(true)
+	}
+	if f.Ack.LastOwnID != 0 {
+		s.lastOwnID.Store(f.Ack.LastOwnID)
 	}
 	if f.Volume.Value >= 0 && f.Volume.Value <= 100 {
 		s.volMu.Lock()
@@ -203,15 +218,17 @@ func (s *Session) persistSig() string {
 	vol, muted := s.VolumeState()
 
 	s.hotMu.Lock()
-	on, pushed, pushedTo := s.hotOn, s.hotPushed, s.pushedTo
+	on, pushed, pushedTo, winIDsLen := s.hotOn, s.hotPushed, s.pushedTo, len(s.winIDs)
 	s.hotMu.Unlock()
 	s.volMu.Lock()
 	prev := s.mutePrev
 	s.volMu.Unlock()
 
-	return fmt.Sprintf("%d|%d|%d|%d|%s|%s|%v|%v|%v|%d|%d|%d|%v|%d|%v",
+	return fmt.Sprintf("%d|%d|%d|%d|%s|%s|%v|%v|%v|%d|%d|%d|%v|%d|%v|%d|%d",
 		v.Total, v.Index, cur, bucket, v.Repeat, v.Source, v.Shuffle, v.Playing,
-		on, pushed, pushedTo, vol, muted, prev, s.devProgressSeen.Load())
+		on, pushed, pushedTo, vol, muted, prev, s.devProgressSeen.Load(), winIDsLen,
+		// 认领自有曲目这件事本身要落盘：否则「认领 → 停止 → 重启」就忘了那是自己的。
+		s.lastOwnID.Load())
 }
 
 func (s *Session) collectState() stateFile {
@@ -225,13 +242,13 @@ func (s *Session) collectState() stateFile {
 	f.Hotmode = hotSnapshot{
 		On: s.hotOn, PID: s.hotPID, Pushed: s.hotPushed, Fails: s.hotFails,
 		WinFrom: s.winFrom, PushedTo: s.pushedTo, WinAdvanced: s.winAdvanced,
-		WinLen: s.winLen, StopReason: s.hotStopReason,
+		WinLen: s.winLen, WinIDs: append([]int64(nil), s.winIDs...), StopReason: s.hotStopReason,
 	}
 	s.hotMu.Unlock()
 	s.volMu.Lock()
 	f.Volume = volumeSnapshot{Value: s.volume, Muted: s.muted, Prev: s.mutePrev}
 	s.volMu.Unlock()
-	f.Ack = ackSnapshot{ProgressSeen: s.devProgressSeen.Load()}
+	f.Ack = ackSnapshot{ProgressSeen: s.devProgressSeen.Load(), LastOwnID: s.lastOwnID.Load()}
 	return f
 }
 
