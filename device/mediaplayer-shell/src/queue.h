@@ -33,6 +33,17 @@ void queue_init(struct queue *q);
  * 返回解析到的曲目数；<0 失败。 */
 int queue_apply_payload(struct queue *q, const char *music, const char *behavior);
 
+/* 纯追加（APPEND/续页落地）：超 QT_MAX 时从头部淘汰已播曲目，
+ * 当前曲及其后的条目绝不淘汰；返回实际追加数。front=1 时插到当前曲之后。 */
+int queue_append_tracks(struct queue *q, const struct qtrack *tracks, int n, int front);
+
+/* 为腾出 need 个位置从头部淘汰；返回淘汰数（index 同步左移）。
+ * 纯函数，主机单测直接调。 */
+int queue_evict_head_for_space(struct queue *q, int need);
+
+/* payload 顶层是否有 list_params（来源判定：有 → 云端 LM_CLOUD）。 */
+int queue_payload_has_list_params(const char *music);
+
 /* 当前曲的 URL；没有返回 NULL。 */
 const char *queue_current_url(struct queue *q);
 

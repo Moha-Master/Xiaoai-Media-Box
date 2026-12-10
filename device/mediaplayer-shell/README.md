@@ -12,8 +12,15 @@
 ```
 device/mediaplayer-shell/
 ├── src/
-│   ├── shell.c           # 39 个 ubus 方法 + 状态 + 参数解析（片 1）
+│   ├── shell.c           # 39 个 ubus 方法 + 状态 + 续页触发 + 来源上报
+│   ├── queue.c/.h        # 队列解析/APPEND/头部淘汰（纯逻辑，主机可单测）
+│   ├── loadmore.c/.h     # 续页状态机：服务端 HTTP / 小米云 matool 两个 transport
+│   ├── http.c/.h         # 通用非阻塞 HTTP 事务（上报 POST + 窗口 GET 各自一个实例）
+│   ├── report.c/.h       # 状态上报触发/基线（传输走 http.c）
+│   ├── engine.c/.h       # 厂商 libvlc wrapper
+│   ├── volume.c/.h       # ALSA 音量链
 │   └── compat_time64.c   # musl 1.2 → 1.1.16 的 __clock_gettime64 兼容
+├── tests/                # 主机 gcc 纯逻辑单测（make test）
 ├── probe/
 │   ├── probe_a.c         # 验证 libvlc_new + 单 URL 播放
 │   └── probe_b.c         # 验证双播放器同时输出
@@ -28,7 +35,9 @@ device/mediaplayer-shell/
 ## 构建
 
 ```bash
-make          # 产出 mediaplayer-shell（ARM32, musl 动态, ~64KB）
+make            # 产出 mediaplayer-shell（ARM32, musl 动态）
+make mediaplayer # 发布产物：ubus 对象名 mediaplayer，用于镜像/热替换
+make test       # 主机 gcc 跑 tests/ 纯逻辑单测（不需要设备/ubus）
 ```
 
 - 交叉工具链：`xiaoai-lx05/firmware/arm-linux-musleabihf-cross`
@@ -90,6 +99,8 @@ ssh root@<speaker> '
 - [x] 片 6：直播暂停=停拉流/重发追边缘、内置非阻塞 HTTP 上报（事件/心跳/位置异常）
 - [x] 片 6d：引擎层重构为厂商 wrapper（`miplayer_create` 19 槽函数表）实测通过
 - [x] 片 7：兼容回归、`make release` 产出目标名 `mediaplayer`、镜像替换与回滚方案、NAS 端 `runtime: "enhanced"` 支持
+- [x] 第二批：窗口续页（LM_SERVER GET / LM_CLOUD matool）、QT_MAX 头部淘汰、来源上报、
+      覆盖层位置冻结；`make test` 主机单测通过。**真机验证待主控方按下方清单执行。**
 
 ## 片 7：镜像替换与部署指南
 
@@ -121,20 +132,124 @@ make release
 - **镜像级**：恢复 `mediaplayer.orig` 为 `mediaplayer`，重新打包 squashfs 刷机；
 - **运行时热回滚（调试用）**：若在测试期间通过 bind mount 或 tmpfs 覆盖，直接 `umount /usr/bin/mediaplayer` 并 `/etc/init.d/mediaplayer restart` 即可。
 
-### 设备侧可选配置（内置状态上报）
+### 设备侧配置（内置状态上报 + 服务端拉取）
 
-若使用内置推送上报（替代 `state_reporter.sh`）：
-在 `/data/etc/mediaplayer_shell.conf` 写入：
+内置上报与窗口拉取共用同一份配置，写在 `/data/etc/mediaplayer_shell.conf`：
 
 ```ini
+# ⚠️ 值一律不要加引号！本文件由 report_init()/loadmore_init() 手写解析，
+#    trim() 只去空白与换行、**不去 `"`**，写成 url="http://..." 会把引号
+#    一起塞进 URL，握手直接失败且静默降级（现象是"不上报也不拉取"）。
+#    别照抄 /data/etc/state_reporter.conf 的 sh 写法——那份是给 `source` 用的，
+#    语法规则不同。
 report_url=http://192.168.1.122:8907/api/device/state?speaker=living
 report_token=1First~Strike
+# 续页端点（可选）：不填则从 report_url 派生，仅替换 path 为 /api/device/window、保留 query：
+#   http://192.168.1.122:8907/api/device/state?speaker=living
+#   → http://192.168.1.122:8907/api/device/window?speaker=living
+window_url=http://192.168.1.122:8907/api/device/window?speaker=living
 hb_play=15
 hb_idle=30
-seek_tol=3000
+seek_tol=8000
 ```
 
-不写此文件时内置上报自动静默关闭，不影响播放功能。
+**只在进程启动时读一次**：改完 conf 要 `/etc/init.d/mediaplayer restart`（会打断当前播放），
+运行期改文件不生效。
+
+不写此文件时内置上报自动静默关闭，不影响播放功能；`window_url` 也拿不到时
+LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD。host/port/token
+一律复用 `report_*`，**没有新增凭据种类**。
+
+**⚠️ `window_pull` 能力位与这份 conf 无关**：它是状态里硬编码上报的 `window_pull: 1`，
+缺 conf 时**照样上报**。结果服务端认定"设备会自己拉"而彻底停止续推，设备又拉不动 →
+**长队列只播头 20 首循环，日志一条错误都没有**。自查请看状态里的 `loadmore` 字段：
+
+| `loadmore` | 含义 |
+|---|---|
+| `server` | 正在放自有音乐窗口且 LM_SERVER 可用（会自己拉） |
+| `cloud` | 当前内容是米家 App/语音的云端列表，走 `matool_get_loadmorev2_list` |
+| `none` | 无续页通道：conf 缺失、直播/单 URL 直连、或队尾已知没有下一批 |
+
+自有音乐下出现 `none` = conf 没到位，先去查文件与引号，**别怀疑服务端路由**。
+
+**与 `state_reporter.sh` 的分工**：原厂壳（`runtime=stock`）不会自己推状态，只能靠
+那个 daemon；增强壳自带内置上报，两者同时跑会让 `/api/device/state` 每 5s 收到两份 POST。
+固件侧 `etc/init.d/state_reporter` 的闸门按「`/data/etc/mediaplayer_shell.conf` 存在就不启动」
+处理（只看文件在不在、不解析内容），所以**同一个镜像同时适配两类设备，差异全在 `/data` 里**。
+需要两份并存排障时：`touch /data/etc/state_reporter.force`。
+2026-12-08 living 真机验证：内置上报独自接管后服务端 `poll.healthy=true`、播放中精确
+15s 一跳；设备自主连拉两次窗口（本地 4 → 20 首、当前曲不停）。
+
+## 窗口续页（第二批：服务端拉取 + 云端 matool）
+
+### 一台状态机、两个 transport
+
+`queue_apply_payload` 看 payload 顶层有没有 `list_params` 决定来源：
+
+- **有 `list_params` → LM_CLOUD**：`needs_loadmore` / `listId` / `type` / `origin` /
+  `loadmore_offset` 都来自 payload 顶层。每批 `fork()+execl` 调
+  `/usr/bin/matool_get_loadmorev2_list <TYPE> <listId> <offset> <count> <origin>`，
+  stdout 重定向到 `/tmp/xmb_lm.json`（先 `unlink`），父进程用 `uloop_process_add`
+  等 SIGCHLD，25 秒 `uloop_timeout` 超时则 kill。返回是双层 JSON
+  （外层 `code` → `data` 字符串 → 里层 `items` / `nextStartOffset`）。
+  **`items[].item_id.audio_id` 是 19 位数字**：解析前用
+  `loadmore_quote_numeric_ids` 把数字字面量逐字符改成字符串，绝不走 cJSON 的
+  double（会丢精度）。`stream.authentication` 仍落 `qtrack.auth`，起播时复用
+  已有的 MIoT 四段凭据 `auth_url()`，不新写取流逻辑。
+- **没有 `list_params` → LM_SERVER**：`GET /api/device/window?speaker=…&after=…
+  &n=20`，Bearer 复用 `report_token`，走 `http.c` 的**独立**事务实例
+  （不与状态上报抢占）。`after` 恒取设备队列最后一项的 `audio_id`，与 `items[].url`
+  里 `/s/<id>` 的网易云 song id 一致；**App 那套 19 位小米 audio_id 服务端不认识**。
+
+两条路的 items 都经 `queue_append_tracks()` 以 APPEND 语义落地；超 `QT_MAX 200`
+时只从头部淘汰**当前曲之前**的已播条目，`index` 同步左移，当前曲及其后一首不动。
+触发点在 `queue_next()` 成功推进之后（用户 next 与自然播完两处）：
+`count - index - 1 <= 2` 就提前取批，避免末曲尾部空档；SINGLE 不触发；
+`no_more` / `inflight` / 退避期内不重复发起；失败阶梯 5s → 15s → 60s。
+`REPLACE_ALL` 会让 `g_lm.gen++`，回调比对发起时 gen，陈旧结果一律丢弃。
+
+`reason` 分流（以 `docs/API.md`「窗口续页」为准）：
+
+| reason | 壳的动作 |
+|---|---|
+| `""` + items | APPEND 入队；`has_more=false` 时置 `no_more` |
+| `busy` | **不置 no_more**，下次换歌再拉（心动暂时给不出，不能当到尾） |
+| `unknown_after` | 丢弃本轮、用当前曲重新起播，等服务端下一次 REPLACE_ALL 整窗 |
+| `queue_end` / `empty` | 置 `no_more`，停 |
+| 云端空 items | 置 `no_more`（`listId` 长度以云端为准，能拿到多少算多少） |
+
+### 状态上报新增字段（`player_get_play_status` / 上报 body）
+
+| 字段 | 值 | 说明 |
+|---|---|---|
+| `window_pull` | `1` | 能力位：**服务端读到 true 后不再替这台自动续推整窗** |
+| `source` | `music` / `app` / `live` / `tts` / `alarm` / `url` / `dlna` / `bt` / `idle` | 壳按入口自己判定：带 `list_params` 的 play_music=`app`，不带=`music`；play_resource 的 speak=`tts`，audio_player+src=alarm=`alarm`，chimehourly=`tts`；play_url=`url`（m3u8=`live`）；media_control/set_dlna_status=`dlna`/`bt` |
+| `audio_type` | 字符串 | `MUSIC` 或 `TTS`，对齐原厂 `audio_meta.audio_type` 的字符串形态 |
+| `overlay` | `0` / `1` | TTS/报时/闹钟占用主引擎期间为 1 |
+| `loadmore` | `cloud` / `server` / `none` | 当前上游来源；直播/单 URL 为 `none` |
+
+**覆盖层位置冻结（本批必修）**：`play_status_json` 在 `overlay=1` 且 stash 有效时，
+`position` 报 stash 里的**主曲位置**、`audio_id` 报 stash 里的**主曲 id**——
+不能把播报 clip 的 0~4 秒报成主曲进度，否则服务端 `SyncPosition` 会把主曲拉回 0。
+`context_json` 在有内容时补 `audio_meta{audio_id, cp{name}, favorites_id, audio_type}`，
+无内容时整个字段不存在（原厂在 TTS 期间就是没有这个字段）。
+
+**`status=3` 是过渡态**：`player_play_index` / `player_play_music` 后立刻读
+`player_get_play_status` 会拿到 `{status:3, volume, loop_type}`（没有 `play_song_detail`），
+几秒后才回 `status:1`（2026-12-07 living 增强壳实测）。对账逻辑不得把它当成设备停止。
+
+### 与 `docs/API.md` 的对应关系
+
+- `/api/device/window` 的 `items[].audio_id` ≡ `url` 中 `/s/<id>` 的 song id；
+  壳回传的 `after` 必须用这个值（= 设备队列最后一项）。
+- `duration_ms` 是设备真正拿到的文件长度（试听片段长度），壳直接填
+  `stream.duration_in_ms`；不要用原曲总长。
+- 续页给的 items 用 `play_behavior:"APPEND"` 下发。2026-12-07 living 增强壳实测：
+  `code 0`、当前曲未打断（pos 105116 → 106144 连续）；`player_play_index 29` 回读
+  `audio_id=165379 / duration=20062`，与 `items[9]` 的 `audio_id=165379 /
+  duration_ms=20035` 一致（27ms 差是取流抖动）。
+- `REPLACE_ALL` 含当前 audio_id 时不重启引擎、APPEND 不打断当前曲——
+  **只在增强壳实测过，原厂机（bedroom）待实测**。
 
 ### NAS 服务端配置（`runtime: "enhanced"`）
 
@@ -180,6 +295,73 @@ seek_tol=3000
 - **`player_play_operation` 必须支持 `action:"toggle"`**：机身播放/暂停键走
   `mphelper play_toggle` → `toggle`，缺了它按键静默失灵。语义：1→暂停、2→恢复、
   0 且队列非空→重新起播；直播下按"停拉流 / 重发 m3u8 追边缘"处理，不能走 `engine_pause`。
+
+## 真机验证清单（主控方执行；本轮代码未在设备上替换）
+
+> 本轮只在本地交叉编译 + 主机单测通过，**没有 scp / bind-mount / 重启服务**。
+> 以下命令供主控方在 living 上验证；每一步都要求把日志/回读贴回。
+
+1. **构建与核对**
+   ```bash
+   cd /webservices/xiaoai-media-box/device/mediaplayer-shell && make mediaplayer
+   md5sum mediaplayer
+   ssh -o BatchMode=yes root@192.168.1.201 'md5sum /usr/bin/mediaplayer'
+   ```
+   期望：设备原版仍是 `8ffdebfd5459070b63ab84259b89bf7c`（110284 字节）；新产物 md5 不同。
+
+2. **bind-mount 热替换**（rootfs 只读，禁止写 `/data`、`/etc/init.d/*`、刷机）
+   ```bash
+   scp -o BatchMode=yes mediaplayer root@192.168.1.201:/tmp/mp.new
+   ssh root@192.168.1.201 'chmod +x /tmp/mp.new && mount --bind /tmp/mp.new /usr/bin/mediaplayer && /etc/init.d/mediaplayer restart'
+   ssh root@192.168.1.201 'grep mediaplayer /proc/mounts'
+   ```
+   期望：挂载行存在；`ubus -t 5 call mediaplayer player_get_play_status` 返回 code 0。
+
+3. **能力位上报与服务端路由**
+   ```bash
+   curl -s "http://127.0.0.1:8907/api/state?speaker=living" -H "Authorization: Bearer 1First~Strike" | grep -o '"window_pull":[^,}]*'
+   curl -s "http://127.0.0.1:8907/api/device/window?speaker=living&after=186016&n=20" -H "Authorization: Bearer 1First~Strike"
+   ```
+   期望：`window_pull:1`；服务端日志不再出现 living 的「窗口续推」整窗下发
+   （用户点播/切歌的 REPLACE_ALL 仍会有）。`play_status_json` 的 `source` 在 App 歌单时为 `app`。
+
+4. **141 首 App 歌单跨批无接缝**
+   - 用米家 App 下发 141 首歌单（payload 带 `list_params`），确认首屏 20 首能播；
+   - 播到第 18~19 首时抓取日志，期望 `loadmore: cloud +20 tracks`；
+   - 连续观察 3 次取批，每次执行：
+     ```bash
+     ssh -o BatchMode=yes root@192.168.1.201 'ubus -t 5 call mediaplayer player_get_play_status'
+     ```
+     期望：`code 0`，`position` 连续增长、`audio_id` 不回退；
+     `track_list` 长度最多 19~20 与真实队列无关，不要用倒数；
+     `play_status_json` 的 `loadmore` 为 `cloud`。
+   - 用 `player_play_index` 跳到新加入的曲目（如 29），回读 `audio_id` /
+     `duration` 与 matool items 一致（duration 允许几十 ms 抖动）。
+
+5. **服务端拉取路（LM_SERVER）**
+   - 用服务端 `/api/play` 起一个 141 首队列（payload 无 `list_params`），
+     `source` 应为 `music`、`loadmore` 为 `server`；
+   - 播到第 18~19 首时抓日志期望 `loadmore: server +20 tracks`；
+   - 服务端 `state/queue-living.json` 的 `hotmode.win_ids` 应随之增长，
+     连续拉取 5 次能覆盖 42/141 首并正确绕回（第一批已验证服务端侧）。
+
+6. **覆盖层期间位置不再被拉回 0**
+   ```bash
+   ssh -o BatchMode=yes root@192.168.1.201 'ubus -t 5 call mediaplayer player_get_play_status'  # 记主曲 position
+   ssh -o BatchMode=yes root@192.168.1.201 'ubus -t 5 call mediaplayer mibrain text_to_speech "{\"text\":\"测试\"}"'
+   ssh -o BatchMode=yes root@192.168.1.201 'ubus -t 5 call mediaplayer player_get_play_status'
+   ```
+   期望：覆盖层期间 `overlay:1`、`source:"tts"`、`audio_type:"TTS"`，
+   `play_song_detail.audio_id` 仍是主曲、`position` 等于起播前记录的值（不回到 0）；
+   播报结束后 `overlay:0`、位置从原处继续。
+
+7. **务必恢复镜像原版**
+   ```bash
+   ssh root@192.168.1.201 '/etc/init.d/mediaplayer stop; sleep 2; umount /usr/bin/mediaplayer; /etc/init.d/mediaplayer start'
+   ssh root@192.168.1.201 'md5sum /usr/bin/mediaplayer'
+   ```
+   期望：回到 `8ffdebfd5459070b63ab84259b89bf7c`。必须先 stop 再 umount
+   （进程 mmap 占用时 umount 会 EBUSY）。
 
 ## 电视直播 OOM 结论（与原厂等价）
 

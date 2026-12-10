@@ -10,10 +10,23 @@ LDFLAGS  =
 LDLIBS   = third_party/prebuilt/libubus.a third_party/prebuilt/libubox.a -ldl
 
 BIN      = mediaplayer-shell
+TEST_BIN = tests/run_tests
+HOST_CC  ?= gcc
 
 all: $(BIN)
 
-SRCS = src/shell.c src/engine.c src/queue.c src/volume.c src/report.c third_party/cjson/cJSON.c src/compat_time64.c
+# 主机侧纯逻辑单测：不依赖 ubus/libubox（loadmore.c 用 LOADMORE_PURE 去掉运行时）。
+TEST_SRCS = tests/test_main.c tests/test_queue.c tests/test_loadmore.c \
+            src/queue.c src/loadmore.c third_party/cjson/cJSON.c src/compat_time64.c
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+$(TEST_BIN): $(TEST_SRCS) src/queue.h src/loadmore.h
+	$(HOST_CC) -std=c11 -Wall -Wextra -DLOADMORE_PURE -Ithird_party/cjson -Isrc \
+		-o $@ $(TEST_SRCS)
+
+SRCS = src/shell.c src/engine.c src/queue.c src/volume.c src/report.c src/http.c src/loadmore.c third_party/cjson/cJSON.c src/compat_time64.c
 
 $(BIN): $(SRCS)
 	$(TC) $(CFLAGS) $(INC) -o $@ $(SRCS) $(LDFLAGS) $(LDLIBS)
@@ -26,6 +39,6 @@ mediaplayer: $(SRCS)
 	$(TC) $(CFLAGS) $(INC) -DMP_OBJECT_NAME='"mediaplayer"' -o $@ $(SRCS) $(LDFLAGS) $(LDLIBS)
 
 clean:
-	rm -f mediaplayer-shell mediaplayer
+	rm -f mediaplayer-shell mediaplayer $(TEST_BIN)
 
-.PHONY: all clean
+.PHONY: all clean test

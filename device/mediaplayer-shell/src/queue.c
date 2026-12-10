@@ -56,6 +56,19 @@ static int jbool(const cJSON *obj, const char *key) {
     return cJSON_IsTrue(it) ? 1 : 0;
 }
 
+/* audio_id 有时是数字（matool 的 items）。cJSON 只存 double，19 位 id 会丢精度，
+ * 所以真正的大数字在 loadmore 的解析前会先被改写成字符串；这里只兜小数字。 */
+static void copy_audio_id(char *dst, size_t n, const cJSON *obj, const char *key) {
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsString(it)) {
+        copy_str(dst, n, it->valuestring);
+    } else if (cJSON_IsNumber(it)) {
+        snprintf(dst, n, "%lld", (long long)it->valuedouble);
+    } else {
+        dst[0] = 0;
+    }
+}
+
 /* 解析一段 music JSON，追加到临时数组，返回数量。 */
 static int parse_items(const char *music, struct qtrack *out, int max) {
     cJSON *root = cJSON_Parse(music);
@@ -82,7 +95,7 @@ static int parse_items(const char *music, struct qtrack *out, int max) {
 
         const cJSON *item_id = cJSON_GetObjectItemCaseSensitive(it, "item_id");
         if (item_id) {
-            copy_str(t->audio_id, sizeof(t->audio_id), jstr(item_id, "audio_id"));
+            copy_audio_id(t->audio_id, sizeof(t->audio_id), item_id, "audio_id");
             const cJSON *cp = cJSON_GetObjectItemCaseSensitive(item_id, "cp");
             if (cp) copy_str(t->album_id, sizeof(t->album_id), jstr(cp, "album_id"));
         }
@@ -110,6 +123,60 @@ int queue_find_audio_id(struct queue *q, const char *audio_id) {
     for (int i = 0; i < q->count; i++)
         if (!strcmp(q->items[i].audio_id, audio_id)) return i;
     return -1;
+}
+
+int queue_evict_head_for_space(struct queue *q, int need) {
+    if (!q || need <= 0) return 0;
+    int room = QT_MAX - q->count;
+    if (room < 0) room = 0;
+    if (need <= room) return 0;
+    int drop = need - room;
+    /* 只淘汰当前曲**之前**的已播条目；index 同步左移，绝不淘汰当前曲。
+     * 当前曲已经在队首时 drop=0，宁可少加几首也不动它。 */
+    if (q->index < 0) q->index = 0;
+    if (drop > q->index) drop = q->index;
+    if (drop <= 0) return 0;
+    memmove(q->items, q->items + drop,
+            (size_t)(q->count - drop) * sizeof(q->items[0]));
+    q->count -= drop;
+    q->index -= drop;
+    return drop;
+}
+
+int queue_append_tracks(struct queue *q, const struct qtrack *tracks, int n, int front) {
+    if (!q || !tracks || n <= 0) return 0;
+    int room = QT_MAX - q->count;
+    int add = n < room ? n : room;
+    if (add < n) {
+        int dropped = queue_evict_head_for_space(q, n - room);
+        if (dropped > 0) {
+            room = QT_MAX - q->count;
+            add = n < room ? n : room;
+        }
+    }
+    if (add <= 0) return 0;
+    int at = front ? (q->index + 1) : q->count;
+    if (at < 0) at = 0;
+    if (at > q->count) at = q->count;
+    /* INSERT_FRONT 插到当前曲之后，同样不能超过 QT_MAX。 */
+    if (q->count + add > QT_MAX) add = QT_MAX - q->count;
+    if (add <= 0) return 0;
+    memmove(&q->items[at + add], &q->items[at],
+            (size_t)(q->count - at) * sizeof(q->items[0]));
+    memcpy(&q->items[at], tracks, (size_t)add * sizeof(q->items[0]));
+    q->count += add;
+    return add;
+}
+
+int queue_payload_has_list_params(const char *music) {
+    if (!music) return 0;
+    cJSON *root = cJSON_Parse(music);
+    if (!root) return 0;
+    cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    if (!payload) payload = root;
+    int has = cJSON_GetObjectItemCaseSensitive(payload, "list_params") != NULL;
+    cJSON_Delete(root);
+    return has;
 }
 
 int queue_apply_payload(struct queue *q, const char *music, const char *behavior) {
@@ -147,21 +214,8 @@ int queue_apply_payload(struct queue *q, const char *music, const char *behavior
     int is_append = behavior && !strcasecmp(behavior, "APPEND");
     int is_front = behavior && !strcasecmp(behavior, "INSERT_FRONT");
 
-    if (is_append || is_front) {
-        int at = is_front ? q->index + 1 : q->count;
-        if (at < 0) at = 0;
-        if (at > q->count) at = q->count;
-
-        int room = QT_MAX - q->count;
-        int add = n < room ? n : room;
-        if (add <= 0) return 0;
-
-        memmove(&q->items[at + add], &q->items[at],
-                (size_t)(q->count - at) * sizeof(q->items[0]));
-        memcpy(&q->items[at], tmp, (size_t)add * sizeof(tmp[0]));
-        q->count += add;
-        return add;
-    }
+    if (is_append || is_front)
+        return queue_append_tracks(q, tmp, n, is_front);
 
     /* REPLACE_ALL：默认播完即停，由外部显式 player_set_loop 控制循环 */
     q->loop_type = loop_mode;

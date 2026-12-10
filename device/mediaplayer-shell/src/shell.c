@@ -24,6 +24,7 @@
 #include "queue.h"
 #include "volume.h"
 #include "report.h"
+#include "loadmore.h"
 #include "cJSON.h"
 
 #ifndef MP_OBJECT_NAME
@@ -206,9 +207,31 @@ static const char *auth_url(const char *url, int need_auth, char *out, size_t n)
 }
 
 static struct queue g_q;
+static struct loadmore g_lm;
+
+/* 内容来源（第二批契约）：壳自己知道入口，原厂机靠 audio_meta 猜不出来。
+ * 覆盖层期间报覆盖层来源，但 play_status_json 的 audio_id/position 仍报主曲。 */
+static const char *g_source = "idle";
+static char g_audio_type[16] = "MUSIC";
+static void set_source(const char *src, const char *type) {
+    g_source = src ? src : "idle";
+    snprintf(g_audio_type, sizeof(g_audio_type), "%s", type ? type : "MUSIC");
+}
 
 static void start_current(void);
 static void overlay_cancel(void);
+static void maybe_loadmore(void);
+
+/* 覆盖层 stash 前置定义：play_status_json 要在覆盖层期间读主曲位置/audio_id。 */
+struct stash_state {
+    int valid;
+    char url[QT_URL_MAX];
+    char audio_id[QT_ID_MAX];
+    int position_ms;
+    int status;
+    int media_type;
+};
+static struct stash_state g_stash;
 
 /* 音量落盘：原厂 set_persist_volume_times(2) = 最后一次改音量后 2 秒写
  * /data/player/volume.cfg（夜间写 nightvolume.cfg），存的是 ALSA 原始值。
@@ -510,6 +533,17 @@ static const char *play_status_json(void) {
     st.status = status;
     st.position_ms = pos;
     st.duration_ms = dur;
+
+    /* 覆盖层（TTS/报时/闹钟）期间引擎位置是播放条的 0~4 秒，audio_id 也会被
+     * overlay_start 换成播报 id。服务端拿它 SyncPosition 会把主曲进度拉回 0。
+     * stash 里保存的正是起播前的主曲位置/audio_id：这里只改上报，不改引擎。 */
+    char rep_id[sizeof(st.audio_id)];
+    snprintf(rep_id, sizeof(rep_id), "%s", st.audio_id);
+    int rep_pos = pos;
+    if (g_overlay && g_stash.valid) {
+        rep_pos = g_stash.position_ms;
+        snprintf(rep_id, sizeof(rep_id), "%s", g_stash.audio_id);
+    }
     if (status == 1 || status == 2) {
         char tl[512] = "";
         if (g_q.count > 0) {
@@ -521,27 +555,60 @@ static const char *play_status_json(void) {
         }
         snprintf(g_info, sizeof(g_info),
                  "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d, \"media_type\": %d, "
-                 "\"play_song_detail\": { \"audio_id\": \"%s\", \"position\": %d, \"duration\": %d }%s }",
+                 "\"play_song_detail\": { \"audio_id\": \"%s\", \"position\": %d, \"duration\": %d }%s, "
+                 "\"window_pull\": 1, \"source\": \"%s\", \"audio_type\": \"%s\", "
+                 "\"overlay\": %d, \"loadmore\": \"%s\" }",
                  status, st.volume, st.loop_type, st.media_type,
-                 st.audio_id, pos, dur, tl);
+                 rep_id, rep_pos, dur, tl,
+                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm));
     } else {
         snprintf(g_info, sizeof(g_info),
-                 "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d }",
-                 status, st.volume, st.loop_type);
+                 "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d, "
+                 "\"window_pull\": 1, \"source\": \"%s\", \"audio_type\": \"%s\", "
+                 "\"overlay\": %d, \"loadmore\": \"%s\" }",
+                 status, st.volume, st.loop_type,
+                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm));
     }
     return g_info;
 }
 
 static const char *context_json(void) {
-    snprintf(g_info, sizeof(g_info),
+    int off = snprintf(g_info, sizeof(g_info),
              "{ \"status\": %d, \"volume\": %d, \"origin_volume\": %d, "
              "\"device_player_status\": { \"player_volume\": %d }, "
              "\"player_mode\": %d, \"timed_shutoff\": %d, \"is_alarm\": %d, "
-             "\"mdplay_type\": %d, \"mdplay_status\": %d }",
+             "\"mdplay_type\": %d, \"mdplay_status\": %d",
              st.status, st.volume, st.origin_volume, st.volume,
              st.player_mode, st.timed_shutoff, st.is_alarm,
              st.mdplay_type, st.mdplay_status);
+    /* audio_meta 形状对齐原厂：audio_id / cp{name} / favorites_id / audio_type(字符串)。
+     * 无内容时整个字段不存在——服务端与 HA 靠“字段在不在”判，别给空对象。 */
+    char rep_id[sizeof(st.audio_id)];
+    snprintf(rep_id, sizeof(rep_id), "%s", st.audio_id);
+    if (g_overlay && g_stash.valid)
+        snprintf(rep_id, sizeof(rep_id), "%s", g_stash.audio_id);
+    if (off > 0 && rep_id[0] && (st.status == 1 || st.status == 2 || st.status == 3 || g_overlay)) {
+        const char *cp = !strcmp(g_source, "app") ? "xiaomi" :
+                         (!strcmp(g_source, "music") ? "wangyiyun" : "");
+        off += snprintf(g_info + off, sizeof(g_info) - (size_t)off,
+                        ", \"audio_meta\": { \"audio_id\": \"%s\", \"cp\": { \"name\": \"%s\" }, "
+                        "\"favorites_id\": 0, \"audio_type\": \"%s\" }",
+                        rep_id, cp, g_audio_type);
+    }
+    snprintf(g_info + (off > 0 ? off : 0), sizeof(g_info) - (off > 0 ? (size_t)off : 0), " }");
     return g_info;
+}
+
+/* 覆盖层/直播期间不取批；只有队列在播才会在 queue_next 之后触发。 */
+static void maybe_loadmore(void) {
+    if (g_overlay || g_direct) return;
+    loadmore_maybe(&g_lm);
+}
+
+/* 服务端报 unknown_after：本地队列已经对不上服务端，丢弃结果、用当前曲重新起播，
+ * 等服务端下一次整窗把权威列表推下来（壳没有主动请求 REPLACE_ALL 的 ubus 方法）。 */
+static void reset_window_cb(void) {
+    start_current();
 }
 
 static void start_current(void) {
@@ -566,15 +633,6 @@ static void start_current(void) {
 
 /* 单 stash 槽：覆盖层（TTS/闹钟）期间保存主播放器，结束后原位置恢复。
  * 与契约 §10 对齐：不叠加，后覆盖前。 */
-struct stash_state {
-    int valid;
-    char url[QT_URL_MAX];
-    char audio_id[QT_ID_MAX];
-    int position_ms;
-    int status;
-    int media_type;
-};
-static struct stash_state g_stash;
 static int g_resume_seek_ms = -1;
 static int g_resume_pause;
 static int g_alarm;
@@ -879,7 +937,10 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
             engine_stop();
         }
     } else if (!strcasecmp(act, "next")) {
-        if (queue_next(&g_q) == 0) start_current();
+        if (queue_next(&g_q) == 0) {
+            start_current();
+            maybe_loadmore(); /* 提前一批，避免末曲尾部空档 */
+        }
     } else if (!strcasecmp(act, "prev")) {
         if (queue_prev(&g_q) == 0) start_current();
     } else if (!strcasecmp(act, "startover")) {
@@ -912,6 +973,8 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
     int is_overlay = (type == 1 || type == 11 ||
                       !strcmp(media, "alarm") || !strcmp(media, "chimehourly"));
     if (is_overlay) {
+        /* 覆盖层来源：报时属于播报（TTS），alarmmd 的循环响铃才是 alarm。 */
+        set_source(!strcmp(media, "alarm") ? "alarm" : "tts", "TTS");
         overlay_start(play, type, aid);
         if (!strcmp(media, "alarm")) {
             g_alarm = 1;
@@ -924,6 +987,8 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
         }
     } else {
         overlay_cancel();
+        set_source(url_is_live(url) ? "live" : "url", "MUSIC");
+        loadmore_set_source(&g_lm, LM_NONE); /* 直播/单 URL 不参与队列续页 */
         snprintf(st.audio_id, sizeof(st.audio_id), "%s", aid ? aid : "");
         st.media_type = type;
         g_direct = 1;
@@ -963,6 +1028,10 @@ static int h_set_dlna_status(struct ubus_context *ctx, struct ubus_object *obj,
     PARSE(pol_status, __L_MAX);
     if (!tb[L_STATUS]) { reply_code(ctx, req, 1); return 0; }
     st.dlna_status = (int)blobmsg_get_u32(tb[L_STATUS]);
+    if (st.dlna_status) {
+        set_source("dlna", "MUSIC");
+        loadmore_set_source(&g_lm, LM_NONE);
+    }
     reply_code(ctx, req, 0);
     return 0;
 }
@@ -990,6 +1059,21 @@ static int h_set_loop(struct ubus_context *ctx, struct ubus_object *obj,
     return 0;
 }
 
+/* payload 里的 play_behavior 决定这次是整体换窗还是增量追加：
+ * 只有 REPLACE_ALL（含缺省）才让在途取批结果作废。 */
+static int music_behavior_is_replace(const char *music) {
+    cJSON *root = cJSON_Parse(music);
+    if (!root) return 1;
+    cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    if (!payload) payload = root;
+    const cJSON *b = cJSON_GetObjectItemCaseSensitive(payload, "play_behavior");
+    int repl = !(cJSON_IsString(b) && b->valuestring &&
+                 (!strcasecmp(b->valuestring, "APPEND") ||
+                  !strcasecmp(b->valuestring, "INSERT_FRONT")));
+    cJSON_Delete(root);
+    return repl;
+}
+
 static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
                         struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
     (void)obj; (void)method;
@@ -1002,9 +1086,14 @@ static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
     if (g_q.count > 0 && g_q.index >= 0 && g_q.index < g_q.count)
         snprintf(old_id, sizeof(old_id), "%s", g_q.items[g_q.index].audio_id);
 
+    int repl = music_behavior_is_replace(music);
     int n = queue_apply_payload(&g_q, music, NULL);
     if (n < 0) { reply_code(ctx, req, 1); return 0; }
     st.loop_type = g_q.loop_type;
+    /* 来源必须显式记下来：App 的 19 位 audio_id 走云端 matool，
+     * 我们自己的 /s/<id> 走服务端 window 端点，不能混。 */
+    loadmore_from_payload(&g_lm, music, repl);
+    set_source(queue_payload_has_list_params(music) ? "app" : "music", "MUSIC");
 
     /* App 点播某一首时用 startaudioid 指定起始曲：列表通常已按该曲旋转，
      * 但契约允许不旋转，必须按 id 定位，不能一律从 index 0 起。 */
@@ -1044,6 +1133,7 @@ static void play_volume_tts(int pct) {
     }
     url[ui] = 0;
     if (url[0]) {
+        set_source("tts", "TTS");
         overlay_start(url, 0, "volume_tts");
     }
 }
@@ -1223,12 +1313,14 @@ static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
         }
         if (!url) continue;
         if (!strcmp(n, "speak")) {
+            set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
             overlay_start(url, 1, did);
             g_alarm = 0; /* 整点报时只应用档位，不循环响铃 */
             if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
                 alarm_volume_apply(req_vol);
             handled = 1;
         } else if (!strcmp(n, "audio_player")) {
+            set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
             overlay_start(url, 0, did);
             if (!strcmp(src, "alarm")) {
                 g_alarm = 1;
@@ -1267,6 +1359,12 @@ static int h_media_control(struct ubus_context *ctx, struct ubus_object *obj,
     (void)obj; (void)method;
     PARSE(pol_media_control, __MC_MAX);
     if (!tb[MC_PLAYER] || !tb[MC_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    const char *player = blobmsg_get_string(tb[MC_PLAYER]);
+    if (player && (strstr(player, "bluetooth") || !strcasecmp(player, "bt")))
+        set_source("bt", "MUSIC");
+    else
+        set_source("dlna", "MUSIC");
+    loadmore_set_source(&g_lm, LM_NONE);
     reply_code(ctx, req, 0);
     return 0;
 }
@@ -1432,7 +1530,10 @@ static void status_poll(struct uloop_timeout *t) {
                 g_cur_url[0] = 0;
             }
         } else if (g_q.count > 0) {
-            if (queue_next(&g_q) == 0) start_current();
+            if (queue_next(&g_q) == 0) {
+                start_current();
+                maybe_loadmore(); /* 同上：离队尾 <=2 首时提前取下一批 */
+            }
         }
         g_prev_raw = -1;
         raw = engine_get_raw_state();
@@ -1450,6 +1551,8 @@ static void status_poll(struct uloop_timeout *t) {
     st.status = effective_status(engine_get_status());
     st.position_ms = engine_get_time_ms();
     st.duration_ms = engine_get_length_ms();
+    if (!g_overlay && !g_direct && g_q.count <= 0)
+        set_source("idle", "MUSIC");
 
     if (report_active())
         report_check(st.status, st.volume, st.audio_id, st.position_ms, report_body);
@@ -1480,6 +1583,8 @@ int main(int argc, char **argv) {
     }
 
     queue_init(&g_q);
+    loadmore_init(&g_lm, &g_q, conf);
+    g_lm.reset_window = reset_window_cb;
     if (volume_init() == 0) {
         st.volume = volume_get_percent();
         st.origin_volume = st.volume;
