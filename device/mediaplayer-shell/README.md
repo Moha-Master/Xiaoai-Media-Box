@@ -292,6 +292,19 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
 - **空闲时覆盖层不许复活队列残留**：`player_play_operation stop` 只停引擎、不清壳的内存队列，
   所以 `overlay_start` 只在主引擎真的在播/暂停（status 1/2）时才 stash，否则会把队列里上一首
   "恢复"成正在播——表现为空队列下凭空放歌；新内容起播统一走 `overlay_cancel()` 作废旧 stash。
+- **stash 的 URL 必须显式拷贝 `auth_url()` 的返回值**（2026-12-10 修复）：`need_auth=0`
+  （服务端推的 locator 就是这种）时 `auth_url()` **原样返回入参、不写 out**，直接把返回值
+  丢弃会让 `g_stash.url` 保持空串 → `overlay_finish()` 的 `engine_play_url("")` 在
+  `engine.c` 里静默返回 -1（无日志、无网络请求）→ 报时后主曲永远恢复不了，最后靠
+  `gap_hold_ms(8000)` 过期如实报 0，服务端判"设备已停止"→ 重下整窗 → 当前曲从头播，
+  还会把这一段误写回网易云。修法是 `const char *su = auth_url(...); if (su != g_stash.url)
+  snprintf(g_stash.url, ...)`（`su == g_stash.url` 表示已经写进 out，不能重叠 snprintf）。
+  实测修复后：1.4s 报时 + 约 1.2s 恢复、位置从 85.5s 原地续播，服务端无判停/整窗/假写回。
+- **stash 还要保存并恢复 `source` / `audio_type`，且调用点必须"先 `overlay_start()` 再
+  `set_source("tts")"`**：覆盖层起播时会把来源改成 tts，如果先改 source 再 stash，存进去的
+  就是 tts 自己；恢复后设备会一直上报 `source:"tts"` / `audio_type:"TTS"` 而实际在放音乐，
+  污染服务端的外部内容判断与 HA 展示。恢复时按 stash 值原样还原（`music` / `app` / `live` /
+  `url` 都适用），不要把 source 写死成 music。
 - **`player_play_operation` 必须支持 `action:"toggle"`**：机身播放/暂停键走
   `mphelper play_toggle` → `toggle`，缺了它按键静默失灵。语义：1→暂停、2→恢复、
   0 且队列非空→重新起播；直播下按"停拉流 / 重发 m3u8 追边缘"处理，不能走 `engine_pause`。
@@ -353,7 +366,9 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
    ```
    期望：覆盖层期间 `overlay:1`、`source:"tts"`、`audio_type:"TTS"`，
    `play_song_detail.audio_id` 仍是主曲、`position` 等于起播前记录的值（不回到 0）；
-   播报结束后 `overlay:0`、位置从原处继续。
+   播报结束后约 1~3s 内 `status` 回到 1、`source` / `audio_type` 回到起播前的值
+   （音乐为 `music` / `MUSIC`），位置从原处继续；服务端 `journalctl -u xiaoai-mb`
+   不应出现「设备停止…重新下发整窗」，也不应出现这一小段的播放写回。
 
 7. **务必恢复镜像原版**
    ```bash

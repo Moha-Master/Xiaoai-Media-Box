@@ -227,6 +227,11 @@ struct stash_state {
     int valid;
     char url[QT_URL_MAX];
     char audio_id[QT_ID_MAX];
+    /* 恢复时必须把来源/类型也还原：覆盖层期间 set_source("tts","TTS")，
+     * 只恢复 URL 会让设备一直上报 source=tts / audio_type=TTS 而实际在放音乐
+     * （2026-12-10 刷机后观察到的真实不一致）。 */
+    char source[16];
+    char audio_type[16];
     int position_ms;
     int status;
     int media_type;
@@ -669,8 +674,8 @@ static void overlay_cancel(void) {
     }
 }
 
-static void overlay_start(const char *url, int media_type, const char *audio_id) {
-    if (!url || !*url) return;
+static int overlay_start(const char *url, int media_type, const char *audio_id) {
+    if (!url || !*url) return 0;
     int cur_status = engine_get_status();
     /* 只有主播放器真的在播/暂停时才值得 stash。
      * 空闲（0）时队列里还留着上一首的 URL（stop 不清队列），若照样 stash，
@@ -682,9 +687,19 @@ static void overlay_start(const char *url, int media_type, const char *audio_id)
             const char *cur = queue_current_url(&g_q);
             if (cur && *cur) {
                 /* 恢复时必须仍带 auth：App 内容播到一半被 TTS 打断，
-                 * 存裸 locator 会让恢复那一下 401（实测 303 时代就靠这个串）。 */
-                auth_url(cur, g_q.items[g_q.index].auth,
-                         g_stash.url, sizeof(g_stash.url));
+                 * 存裸 locator 会让恢复那一下 401（实测 303 时代就靠这个串）。
+                 * 注意 auth_url 在 need_auth=0（我们推的 locator 即如此）时
+                 * 原样返回入参、不写 out，必须显式拷贝——否则 g_stash.url
+                 * 空串，overlay_finish 的 engine_play_url("") 静默返回，
+                 * 报时结束后主曲永远恢复不了（服务端判停→重下整窗→从头播）。
+                 * su == g_stash.url 时是 auth_url 已写入 out，不能重叠 snprintf。 */
+                const char *su = auth_url(cur, g_q.items[g_q.index].auth,
+                                          g_stash.url, sizeof(g_stash.url));
+                if (su != g_stash.url)
+                    snprintf(g_stash.url, sizeof(g_stash.url), "%s", su ? su : "");
+                snprintf(g_stash.source, sizeof(g_stash.source), "%s",
+                         g_source ? g_source : "music");
+                snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
                 snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
                 g_stash.position_ms = engine_get_time_ms();
                 g_stash.status = engine_get_status();
@@ -693,6 +708,9 @@ static void overlay_start(const char *url, int media_type, const char *audio_id)
             } else if (g_direct && g_cur_url[0]) {
                 /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
                 snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
+                snprintf(g_stash.source, sizeof(g_stash.source), "%s",
+                         g_source ? g_source : "url");
+                snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
                 snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
                 g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
                 g_stash.status = engine_get_status();
@@ -713,6 +731,7 @@ static void overlay_start(const char *url, int media_type, const char *audio_id)
     st.status = 1;
     g_overlay = 1;
     reset_edge();
+    return 1;
 }
 
 static void overlay_finish(void) {
@@ -723,12 +742,20 @@ static void overlay_finish(void) {
         g_alarm_vol_active = 0;
     }
     if (!g_stash.valid) return;
+    if (!g_stash.url[0]) {
+        /* 不应发生（stash 失败即 valid=0）；留一条日志，别让恢复再次静默消失。 */
+        fprintf(stderr, "overlay: stash url empty, skip restore\n");
+        g_stash.valid = 0;
+        return;
+    }
     engine_play_url(g_stash.url);
     g_resume_seek_ms = g_stash.position_ms; /* 0 = 不 seek（直播追边缘） */
     g_resume_pause = (g_stash.status == 2);
     snprintf(st.audio_id, sizeof(st.audio_id), "%s", g_stash.audio_id);
     snprintf(g_cur_url, sizeof(g_cur_url), "%s", g_stash.url);
     st.media_type = g_stash.media_type;
+    if (g_stash.source[0])
+        set_source(g_stash.source, g_stash.audio_type);
     g_stash.valid = 0;
     reset_edge();
     /* 恢复主播放器要现拉 302 直链 + 缓冲（实测 2.5~4s，网络慢时更久），
@@ -973,9 +1000,11 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
     int is_overlay = (type == 1 || type == 11 ||
                       !strcmp(media, "alarm") || !strcmp(media, "chimehourly"));
     if (is_overlay) {
-        /* 覆盖层来源：报时属于播报（TTS），alarmmd 的循环响铃才是 alarm。 */
-        set_source(!strcmp(media, "alarm") ? "alarm" : "tts", "TTS");
-        overlay_start(play, type, aid);
+        /* 覆盖层来源：报时属于播报（TTS），alarmmd 的循环响铃才是 alarm。
+         * 先起播再改 source —— overlay_start 要拿改动前的 source 存进 stash，
+         * 否则恢复时无法还原（见 stash_state 注释）。 */
+        if (overlay_start(play, type, aid))
+            set_source(!strcmp(media, "alarm") ? "alarm" : "tts", "TTS");
         if (!strcmp(media, "alarm")) {
             g_alarm = 1;
             snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", play);
@@ -1132,10 +1161,8 @@ static void play_volume_tts(int pct) {
         url[ui++] = *u1++;
     }
     url[ui] = 0;
-    if (url[0]) {
+    if (url[0] && overlay_start(url, 0, "volume_tts"))
         set_source("tts", "TTS");
-        overlay_start(url, 0, "volume_tts");
-    }
 }
 
 static void trigger_volume_feedback(int silence) {
@@ -1313,15 +1340,15 @@ static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
         }
         if (!url) continue;
         if (!strcmp(n, "speak")) {
-            set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
-            overlay_start(url, 1, did);
+            if (overlay_start(url, 1, did))
+                set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
             g_alarm = 0; /* 整点报时只应用档位，不循环响铃 */
             if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
                 alarm_volume_apply(req_vol);
             handled = 1;
         } else if (!strcmp(n, "audio_player")) {
-            set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
-            overlay_start(url, 0, did);
+            if (overlay_start(url, 0, did))
+                set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
             if (!strcmp(src, "alarm")) {
                 g_alarm = 1;
                 snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
