@@ -5,6 +5,12 @@
 # 把 ubus 的原始回复 POST 给 xiaoai-mb，让服务端免掉 SSH/云端轮询也能秒级知道
 # 播放态、切歌、音量和外部 seek。
 #
+# 适用设备（2026-12-08 起）：**原厂壳（runtime=stock）的唯一推送通道**。
+# 自研增强壳自带内置上报（`device/mediaplayer-shell/src/report.c`，200ms 直接读自家
+# 引擎，比本脚本 5s 一轮 `ubus -t` 更快也更省），配置在 `/data/etc/mediaplayer_shell.conf`；
+# 固件侧 `etc/init.d/state_reporter` 见那份 conf 存在就不启动本脚本，避免双推。
+# 因此：增强壳设备不需要装本脚本；同一台设备上两者并存只会让服务端每 5s 收到两份 POST。
+#
 # 上报时机（三条，任一成立才发一个包）：
 #   1. 事件：status / volume / audio_id 任一与上次成功上报时不同 → 立即发；
 #   2. 位置异常：position 相对上次上报的增量与「应该怎样」不符 ——

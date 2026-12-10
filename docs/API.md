@@ -4,11 +4,12 @@
 |---|---|---|
 | GET | `/` | 内置播放器 WebUI（见上） |
 | GET | `/healthz` | 存活 + `version`/`api` + 登录状态 + 播放器类型 |
-| GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段；设备无法访问时 `unreachable=true`（推送静默超时，或轮询连续 3 次探测失败；此时队列视图冻结、`playing=false`）；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
+| GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段（含能力位 `window_pull` 与壳侧诊断字段 `source`/`audio_type`/`overlay`/`loadmore`）；`mode` 三态 `music`/`live`/`external`，另两个来源各带同名的元数据块（见下方两节）；设备无法访问时 `unreachable=true`（推送静默超时，或轮询连续 3 次探测失败；此时队列视图冻结、`playing=false`）；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
 | GET | `/api/queue` | **完整队列**（`tracks[]` + 当前下标），WebUI / HA 浏览用 |
 | POST | `/api/queue/remove` | 删除第 N 首：`{"index":5}`；`{"all":true}` = 清空并停止。播放中**不打断当前曲**：只标脏，推送模式在曲尾换窗、轮询模式等设备换歌后同步；暂停中只记标记、等 `/api/resume` 再同步（**不会突然出声**） |
 | POST | `/api/queue/move` | 重排：`{"from":8,"to":2}`（`to` 是移动后的下标）。当前曲身份不变，设备侧同步规则同上 |
 | GET | `/api/device` | 设备真相 + 队列摘要（`probe` / `audio_id` / `position_ms` / `last_error`） |
+| GET | `/api/device/window?speaker=&after=&n=` | **设备主动拉下一批曲目**（增强壳 `window_pull=true` 用）：`after` 是设备当前列表最后一项的 `audio_id`，**必须等于其 `url` 里 `/s/<id>` 的网易云 song id**；`n` 缺省跟随 `window`（最多 100）。Bearer 鉴权（不接受 `?token=`）。响应 `{ok,speaker,items[],has_more,reason}`；`reason` 为空表示成功，`empty` / `unknown_after` / `queue_end` / `busy` 时 `items:[]` 且 HTTP 仍 200（只有 `busy` 带 `has_more:true`） |
 | GET | `/api/search?q=&limit=&type=` | 搜索（不建队列）。`type=song`（默认，响应与旧版逐字节兼容）/ `playlist` / `artist` / `album` |
 | GET | `/api/search/hot` | 热搜词（只读） |
 | GET | `/api/recommend/playlists` | 推荐歌单：登录态个性化（`source=recommend`），未登录自动降级热门个性化（`source=personalized`） |
@@ -56,11 +57,184 @@
 | POST | `/api/admin/auth/xiaomi/check` | 小米凭据体检（强制 passToken 续期并测试拉取设备） |
 | GET | `/s/{songId}` | **设备取流入口**：现取网易云直链 → 302 / 代理 |
 
+### 窗口续页：`GET /api/device/window`（第二批壳侧契约）
+
+服务端持有完整队列，设备手里只有一个窗口（`window`，默认 20）。有拉取能力的增强壳在状态上报里带
+`window_pull: true`，此时服务端**不再自动续推**，只在起播 / next/prev/jump / 队列编辑时下发一次整窗；
+设备播到窗口尾部时主动来拉。没有该能力位（原厂机、老壳）时保持旧行为：服务端在窗口最后一首
+刚起播、或绕回窗口开头时重推。两批可以独立上线/回滚。
+
+**设备侧启用条件（缺了会静默失效，2026-12-08 踩过）**：`window_pull` 是壳里硬编码的能力位，
+**上报它不等于会拉取**。壳的拉取地址来自 `/data/etc/mediaplayer_shell.conf`：
+
+```ini
+# 值不要加引号：report_init()/loadmore_init() 是手写 C 解析，trim() 只去空白不去引号。
+# 与 /data/etc/state_reporter.conf 那套 sh `url="..."` 写法不通用，别照抄。
+report_url=http://192.168.1.122:8907/api/device/state?speaker=living
+report_token=<访问密码>
+# window_url 可省略：缺省从 report_url 派生（只把 path 换成 /api/device/window，保留 query）
+window_url=http://192.168.1.122:8907/api/device/window?speaker=living
+hb_play=15
+hb_idle=30
+seek_tol=8000
+```
+
+没有这份 conf 时 `loadmore_init()` 拿不到 url → `http_ok=0` → `LM_SERVER` 降级成 `LM_NONE`，
+而 `window_pull: 1` 照样上报。于是服务端以为设备会自己拉而彻底不推，设备又拉不动 →
+**现象是长队列只播头 20 首循环、日志里一条错误都没有**。排障判据看 `device.loadmore`：
+自有音乐窗口下应为 `server`，出现 `none` 就是 conf 缺失或写错，不是服务端路由的问题。
+同一份 conf 也决定壳的内置状态上报是否启用（`runtime=stock` 才需要 `state_reporter.sh`，
+固件侧 init.d 见 conf 存在就不启动，避免双推）。
+
+**触发时机**（决定你怎么测得出它）：壳在每次 `queue_next()` 成功之后判
+`count - index - 1 <= 2`（离本地队尾 ≤2 首）才发起。`next` 会让服务端重推整窗、设备本地
+`index` 归 0，所以**连点 next 永远逼不出拉取**；要快速验证只能临时把服务端 `window` 调小
+（如 4，播完第 2 首就触发），验完改回。
+
+**实测边界**：`REPLACE_ALL` 且新列表含当前 audio_id 时不重启引擎（实测 pos 4035 → 9243 连续），
+以及 `APPEND` 追加队尾不打断当前曲——这两条**只在 2026-12-07 living 的增强壳上实测过**，
+**原厂固件（bedroom）未验证**。服务端推窗的「无接缝」前提依赖第一条；原厂机上重推整窗
+**可能让当前曲从 0 秒重播**，这是已知风险而不是隐含假设，第二批在原厂机启用推窗前需实测确认。
+
+```
+GET /api/device/window?speaker=living&after=186016&n=20
+Authorization: Bearer <访问密码>
+```
+
+- `after`：设备当前列表**最后一项**的 `audio_id`。本服务下发的 `audio_id` 就是 `url` 里
+  `/s/<id>` 的网易云 song id，**两者必须完全一致**（例如 `url` 是 `.../s/186016` 就传
+  `after=186016`）。**不要传小米云的 19 位 `audio_id`**——那是 App/语音内容的云端列表身份，
+  本端点一定回 `unknown_after`（见下文来源分流）。不要传 cursor，本端点没有游标；
+  `speaker` 语义与其它端点一致（只有一台音箱时可省略）。
+- `n`：最多给几首；省略或非法时跟随 `window`，上限 100（ubus 单消息 65536 字节）。
+- 鉴权：走全局 `a.gate`，接受 Bearer / 登录会话；**不接受 `?token=`**（那是 `/api/device/state`
+  给只读 rootfs 老固件的临时兼容，别扩大）。失败按全局门禁返回 401/403。
+
+成功响应（HTTP 200）：
+
+```json
+{
+  "ok": true,
+  "speaker": "living",
+  "items": [
+    {"audio_id": "186016", "url": "http://192.168.1.122:8907/s/186016",
+     "duration_ms": 127000, "offset_ms": 0, "cp_id": "", "name": "晴天", "artist": "周杰伦"}
+  ],
+  "has_more": true,
+  "reason": ""
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `audio_id` | 字符串形式的网易云 song id，**必须与 `url` 中 `/s/<id>` 完全一致**；服务端 `winIDs`/`FindByID` 都用这个 id 定位，壳回传的 `after` 只能取这里的值。19 位小米云 audio_id 不适用。`cp_id` 是保留字段（自己的队列没有 MiNA cp id，恒为空） |
+| `url` | `deviceURL()` 生成的 `/s/<songID>` 稳定 locator；**绝不塞网易云直链**（会过期），壳按 APPEND 原样下发 |
+| `duration_ms` | 设备真正拿到的文件长度：试听片段走 `ClipMs()` / `PlayInfo.ClipMs`，不是原曲总长 |
+| `offset_ms` | 恒 0（可播片段起点由服务端现取直链时处理） |
+| `name` / `artist` | 展示信息，来自权威队列曲目 |
+| `has_more` | 服务端当前还能继续给（列表循环/心动恒 true；`busy` 时也为 true；不循环看队列是否到尾）。**字段恒出现**（true/false 都显式返回，cJSON 不会拿到缺字段） |
+| `reason` | 成功为 `""`；`empty`=队列空、`unknown_after`=定位不到 after、`queue_end`=真的没有下一批、`busy`=心动这次暂时给不出（调度器正在取歌 / 退避 / 上游抖动）。四种都带 `items:[]` 且 HTTP 200，**只有 `busy` 的 `has_more=true`** |
+
+**壳侧定位与重试规则**
+
+1. 服务端记「最近给出去的有序 id 序列」`winIDs`（落进队列快照）。`after` 命中其中且后面还有 →
+   回放剩余那段（最多 n 首），**同一个 after 重试一定同一批**，不需要游标也不会多送。
+2. `after` 正好是 `winIDs` 最后一项 → 现算下一批并追加：列表循环从队尾绕回队首继续给（141 首能放完）；
+   不循环到队尾返回 `queue_end`，壳据此停；随机从未给出的池子抽，抽中顺序写进 `winIDs` 所以重试稳定；
+   心动开启时服务端现场生成候选（绝不退化成列表循环）。
+3. `after` 不在 `winIDs` 里（换过歌单 / 队列重建 / 服务端重启后壳手里还是旧列表）→ `unknown_after`。
+   壳的正确反应是**用当前曲重新整窗**（重新调用起播/整窗路径），不要自己按队列下标猜。
+4. `winIDs` 上界 `max(200, 4n)`，从**头部**淘汰；壳侧 `QT_MAX 200` 也淘汰头部，两边语义一致。
+5. 服务端下发整窗后 `pushedTo` / `winIDs` 同步推进并落快照；一次成功拉取等价于窗口尾部前移，
+   **不会再触发一次 REPLACE_ALL**。壳拿到 `items` 用 `APPEND` 追加到设备列表即可。
+   **2026-12-07 living 增强壳实测**：把响应 `items` 原样拼成 `play_behavior:"APPEND"` 的
+   `audio_items` 下发 → `code 0`，当前曲**没被打断**（pos 105116 → 106144 连续）；随后
+   `player_play_index 29` 回读 `audio_id=165379 / duration=20062`，与 `items[9]` 的
+   `audio_id=165379 / duration_ms=20035` 一致。`duration_ms` 同时验证为试听片段长度
+   （35030 / 35040 / 20035 这类值，不是原曲总长）。原厂机仍未实测，见上方风险说明。
+   **2026-12-08 补上壳侧自主发起的端到端实测**（固化固件，非 bind-mount）：设备连续两次自己
+   `GET /api/device/window`，本地队列 4 → 20 首、队首四项不变、当前曲 `position` 连续增长
+   （APPEND 不打断在真机上成立）；第二次拉取的服务端日志「窗口尾 `[52]` → `[56]`」是第 1 条
+   「按最后一次出现定位」的**首个真机回归证据**——此前只验过 `curl` 打端点与 `LM_CLOUD`
+   那条 transport，所以才让「缺 conf」潜伏了一整天。
+6. 随机池不够时允许重复给（与心动 replay 同规则）；列表循环绕回后也会再次给出队首曲目，这是预期行为。
+7. `reason:"busy"` 是心动**暂时**给不出（并发取歌 / 退避 / 上游抖动），不是播完：壳必须保留心动态，
+   **下次换歌再拉**，不要停、不要把 `busy` 当成 `queue_end`。
+8. **按来源分流，别混 id**：App/语音起播的内容 payload 带 `list_params`，其 audio_id 是小米云的
+   19 位云端 id，本端点不认识（必然 `unknown_after`）；这类内容走小米云
+   `matool_get_loadmorev2_list`。只有我们自己队列（`WindowTrack.SongID` → `/s/<songID>`）
+   才走 `/api/device/window`。壳侧根据 payload 里有没有 `list_params` 判断来源。
+
+**设备状态补充**：`player_get_play_status` 在 `player_play_index` / `player_play_music` 之后
+立刻读会拿到 `{status:3, volume, loop_type}`（**没有 `play_song_detail`**），几秒后才回到
+`status:1`。2026-12-07 living 真机连续两次观测到。`3 = 加载中/过渡态`，**对账逻辑不得把它
+当成设备停止**（否则会把刚下发的整窗误判成停播并重推）。`1=播放中`、`2=暂停`、`0=停止`。
+
+### 外部内容：`mode=external`（第三批契约）
+
+音箱被**不是本服务起播**的内容占用时（米家 App 点歌、DLNA 投屏、蓝牙、外部 URL），
+`/api/state` 与 SSE 的 `state` 帧把 `mode` 切成 `"external"` 并附 `external` 块：
+
+```json
+{
+  "mode": "external",
+  "external": {
+    "active": true, "source": "app", "label": "米家音乐",
+    "audio_id": "2867665181549265285", "audio_type": "MUSIC",
+    "playing": true, "status": 1
+  }
+}
+```
+
+三态优先级：`live` > `external` > `music`（直播占用的设备不会同时被判成外部抢占）。
+`/api/speakers` 的每个条目同样带 `external` 块（与 `live` 互斥），侧栏据此显示
+「外部 · 米家音乐」而不是「空闲」。
+
+| 字段 | 说明 |
+|---|---|
+| `source` | 增强壳：`app` / `dlna` / `bt` / `url`；原厂机：只有 `unknown`。`music` / `idle` / `live` / `tts` / `alarm` **不会**进外部态 |
+| `label` | 服务端算好的展示名：`米家音乐` / `DLNA 投屏` / `蓝牙音频` / `外部音频` / `未知内容`。WebUI 与 HA 共用，别各写一套映射 |
+| `audio_id` / `audio_type` | 设备回报原值（可能是 19 位小米云 id，仅作展示与排查，**不可**拿去查网易云） |
+| `playing` / `status` | 外部内容自身的播放态；`status=0` 时服务端直接清除外部态，不会留着「暂停的外部内容」 |
+
+**判据按固件能力分两条，宁漏不误报**（`internal/app/external.go`）：
+
+- **增强壳**上报 `source` → 直接按来源定性，能精确区分 App / DLNA / 蓝牙 / URL；
+  `overlay: true`（TTS / 报时 / 闹钟借用主引擎）期间**不算抢占**，忽略该帧。
+- **原厂机**没有 `source`。实测 `player_get_context` 在 TTS / 报时期间**根本没有
+  `audio_meta` 字段**、且 `audio_type` 是字符串不是整数 → TTS / DLNA / 裸 URL 三者
+  在原厂机上**不可区分**。所以判据收窄为：设备在播 + 报出了**不在自有队列里的
+  `audio_id`**（有 CP 记账依据）才报「未知内容」；**没有 `audio_id` 时什么都不宣称**。
+  宁可漏报，也不要在用户关电视、音箱报个空帧时谎报「被抢占」。
+- **自有残留不算抢占**（2026-12-08 bedroom 实测到的误报）：`/api/stop` 会清空权威队列，
+  而原厂壳 `player_play_operation stop` 只回 `code 0`、状态可以长期停在 `2` 且
+  `play_song_detail` 整段残留（位置冻结 = 没出声）。那枚 id 会同时满足「陌生 + `status≠0`」。
+  服务端因此记住**最后一次被自有队列认领的 id**（`Session.lastOwnID`，随队列快照
+  `ack.last_own_id` 落盘，否则重启后残留会重新被报一遍），命中即按自有残留清除。
+  副作用：若有人之后用机身键把那首残留恢复播放，仍显示空闲——按「宁漏不误报」的口径是有意的。
+
+**外部态下的服务端行为**：调度器旁路自有队列的一切动作——不 `advanceByTimer`、不续杯、
+不推歌词、不累计 scrobble 时长（否则会把别人的歌写回网易云）、不跑 `syncWithDevice` 对齐；
+自有队列的 `playing` 被标成暂停并记 `markUnstable("外部内容抢占")`，但**队列内容一个字不改**，
+外部内容结束后不需要重建状态。`/api/pause` / `/api/resume` / `/api/stop` 在外部态下直接
+作用于设备并同步 `external.playing/status`（`stop` 会同时清外部态）；
+`/api/play` / `/api/jump` / `/api/enqueue` **不拦**——它们就是「用自有音乐覆盖外部内容」的入口，
+`startCurrent` 会 `clearExternal()`。`stateSig` 含 `active/source/playing/status/audio_id`，
+所以外部内容的起播、暂停、停播都能推出一帧。
+
+**HA 侧**：`coordinator.py` 透传 `mode` 与 `external`（SSE 与兜底轮询两条路都带），
+`media_player.py` 在外部态下 `media_title=label`、`media_artist="音箱外部播放 (<source>)"`、
+`media_album_name="ID: <audio_id>"`，`media_position` 置空（没有可信时间轴），
+`supported_features` 去掉 `SEEK` / 队列相关能力，只留播放/暂停/停止/音量。
+
 `/api/play` 也接受 query 参数写法（`?q=` / `?playlist_id=` / `?daily=1`），方便 HA 的 `rest_command` 直接拼 URL。
 
-**管理面（`/api/admin/*`）**：写接口只改配置文件本身，**不做热更新**——音箱拓扑、`ssh_host`、
-`media`、`listen`、认证文件路径这些在启动时就定下来了，保存后 `requires_restart=true`，
-再调 `/api/admin/restart` 或 `systemctl restart` 才生效。写盘走 `Normalize` + 校验：
+**管理面（`/api/admin/*`）**：写盘走 `Normalize` + 校验，**除 `listen` 外全部就地热生效**
+（`applyConfig` 更新全局参数、`live` 订阅与音箱拓扑，响应里 `requires_restart=false` +
+`note` 说明）。只有监听地址变了才 `requires_restart=true`（要重新绑定端口），
+再调 `/api/admin/restart`（`syscall.Exec`，pid 不变）或 `systemctl restart` 才生效。
+唯一的例外是 **SSH 凭据**：`newPlayer` 在构造期就把 auth 拷进播放器实例，换凭据必须重启
+（`/api/admin/ssh/*` 一律回 `requires_restart: true`）。写盘校验：
 枚举值拼错、`speakers[].id` 重复（id 是 session key / 快照文件名 / HA entity_id 的来源）、
 ssh 缺 `ssh_host`、音箱列表为空都会 400，且**校验失败不会动磁盘**。
 敏感字段（`xiaomi.password` / `xiaomi.pass_token`）读出来只有掩码：PUT 里留空表示「没改」，
