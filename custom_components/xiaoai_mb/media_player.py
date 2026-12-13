@@ -54,6 +54,20 @@ LOOP_TO_REPEAT = {
     "single": RepeatMode.ONE,
 }
 
+# `source` 是「当前内容来源」的稳定枚举，给自动化做条件用（英文、不随文案改）。
+# 细分的具体内容不要塞进 source：音乐用 media_title / media_content_id，
+# 直播用 media_content_id（live:c:<key>）。
+SOURCE_LABELS = {
+    "music": "网易云音乐",
+    "live": "电视直播",
+    "app": "米家音乐",
+    "dlna": "DLNA 投屏",
+    "bt": "蓝牙音频",
+    "url": "外部音频",
+    "unknown": "未知内容",
+    "idle": "空闲",
+}
+
 REPEAT_ARG = {
     RepeatMode.OFF: "off",
     RepeatMode.ALL: "all",
@@ -312,6 +326,23 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         return self._queue.get("source") or None
 
     @property
+    def source(self) -> str | None:
+        """当前内容来源（稳定枚举）：music / live / app / dlna / bt / url / unknown / idle。
+
+        这是 HA 的「输入源」语义，但本集成没有可切换的输入，只读不提供
+        source_list / select_source。自动化里用 `attribute: source` 判断
+        「正在放什么类型的内容」；具体是哪首歌用 media_content_id。
+        """
+        if self._live is not None:
+            return "live"
+        ext = self._external
+        if ext is not None:
+            return ext.get("source") or "unknown"
+        if self._current or self._queue.get("playing"):
+            return "music"
+        return "idle"
+
+    @property
     def entity_picture(self) -> str | None:
         if self._live is not None:
             return (self._live or {}).get("logo") or None
@@ -379,6 +410,10 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         if self._live is not None:
             key = (self._live or {}).get("key")
             return f"live:c:{key}" if key else None
+        if self._external is not None:
+            # 外部内容的 audio_id 是设备回报的原始 id（云端通道可能为空）。
+            aid = self._external.get("audio_id")
+            return f"external:{aid}" if aid else None
         cur = self._current
         return f"song:{cur.get('id')}" if cur else None
 
@@ -397,6 +432,10 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         mode = "live" if self._live is not None else ("external" if self._external is not None else "music")
         attrs: dict[str, Any] = {
             "mode": mode,
+            # source 由 MediaPlayerEntity.source 自动进属性（英文稳定枚举），
+            # 这里补一个中文展示值给通知/卡片用，不参与自动化判断。
+            # 未知的外部来源回退到服务端算好的 label（如「蓝牙音频」）。
+            "source_label": SOURCE_LABELS.get(self.source or "") or ext.get("label"),
             "external_active": bool(self._external),
             "external_source": ext.get("source"),
             "external_label": ext.get("label"),

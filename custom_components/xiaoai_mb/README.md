@@ -212,6 +212,38 @@ sequence:
 | `search:周杰伦` | 搜索并播放（取搜索结果整批入队） |
 | 纯文本 `晴天` | 当搜索词 |
 
+## 播放来源（source）
+
+`media_player` 暴露一个只读的 `source` 属性，用来在自动化里判断「当前在放哪一类内容」。
+值是稳定英文枚举，不随界面文案变化：
+
+| `source` | 含义 |
+|---|---|
+| `music` | 网易云音乐（自有队列） |
+| `live` | 电视直播 |
+| `app` | 米家 App 音乐 |
+| `dlna` | DLNA 投屏 |
+| `bt` | 蓝牙音频 |
+| `url` | 外部音频（裸 URL） |
+| `unknown` | 原厂机上识别不出内容源的未知内容 |
+| `idle` | 空闲（没有当前内容） |
+
+具体是哪一首 / 哪个节目，用 `media_title` 或更稳定的 `media_content_id`
+（音乐 `song:<id>`、直播 `live:c:<频道 key>`、外部内容 `external:<audio_id>`）；
+不要把标题塞进 `source`——那是无界值，自动化里没法枚举。
+
+自动化示例（直播时调暗灯光）：
+
+```yaml
+condition: state
+entity_id: media_player.hou_ting_xiao_ai_yin_xiang_play
+attribute: source
+state: live
+```
+
+模板里也可以用 `state_attr('media_player.hou_ting_xiao_ai_yin_xiang_play', 'source')`。
+`source_label` 是与之一一对应的中文展示值（如「电视直播」），只用于通知/卡片。
+
 ## 播放模式映射
 
 | HA | `xiaoai-mb` |
