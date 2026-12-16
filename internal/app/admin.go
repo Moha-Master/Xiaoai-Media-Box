@@ -325,6 +325,7 @@ func (a *App) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/config/restore", a.hAdminRestore)
 	mux.HandleFunc("POST /api/admin/restart", a.hAdminRestart)
 	mux.HandleFunc("GET /api/admin/logs", a.hAdminLogs)
+	mux.HandleFunc("GET /api/admin/netease/rights", a.hAdminNeteaseRights)
 
 	// 小米账号与设备管理
 	mux.HandleFunc("GET /api/admin/auth/xiaomi/status", a.hAdminXiaomiAuthStatus)

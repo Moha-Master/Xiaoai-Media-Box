@@ -5,7 +5,7 @@
 | GET | `/` | 内置播放器 WebUI（见上） |
 | GET | `/healthz` | 存活 + `version`/`api` + 登录状态 + 播放器类型 |
 | GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段（含能力位 `window_pull` 与壳侧诊断字段 `source`/`audio_type`/`overlay`/`loadmore`）；`mode` 三态 `music`/`live`/`external`，另两个来源各带同名的元数据块（见下方两节）；设备无法访问时 `unreachable=true`（推送静默超时，或轮询连续 3 次探测失败；此时队列视图冻结、`playing=false`）；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
-| GET | `/api/queue` | **完整队列**（`tracks[]` + 当前下标），WebUI / HA 浏览用 |
+| GET | `/api/queue` | **完整队列**（`tracks[]` + 当前下标），WebUI / HA 浏览用。曲目上的 `trial_start_ms`/`trial_end_ms` 是**上次解析**到的可播区间（VIP 曲在无畅听权益时只有片段）；权益/版权变化后由这首歌下次进入窗口时刷新，正在播的那首需重新起播 |
 | POST | `/api/queue/remove` | 删除第 N 首：`{"index":5}`；`{"all":true}` = 清空并停止。播放中**不打断当前曲**：只标脏，推送模式在曲尾换窗、轮询模式等设备换歌后同步；暂停中只记标记、等 `/api/resume` 再同步（**不会突然出声**） |
 | POST | `/api/queue/move` | 重排：`{"from":8,"to":2}`（`to` 是移动后的下标）。当前曲身份不变，设备侧同步规则同上 |
 | GET | `/api/device` | 设备真相 + 队列摘要（`probe` / `audio_id` / `position_ms` / `last_error`） |
@@ -49,6 +49,7 @@
 | POST | `/api/admin/config/restore` | 回滚到某份备份：`{"name":"config-20260101-120000.json"}` |
 | POST | `/api/admin/restart` | **原地重启**（`syscall.Exec`，pid 不变、systemd 无感）：先取消 ctx 让各 session 落盘队列快照，再替换进程 |
 | GET | `/api/admin/logs?n=200` | 最近的日志行（内存环形缓冲，最多 500 行） |
+| GET | `/api/admin/netease/rights` | 查询网易云「看广告免费听」权益：返回 `remaining_ms`（剩余毫秒）、`title`、`action_title`、`status`、`upper_limit`、`fetched_at`；纯查询不领取，失败回 502 |
 | GET | `/api/admin/auth/xiaomi/status` | 查询小米云端登录状态与绑定设备 ID |
 | POST | `/api/admin/auth/xiaomi/logout` | 清除小米登录凭据 |
 | POST | `/api/admin/auth/xiaomi/qr` | 发起小米账号扫码/链接授权（返回 `login_url` 与二维码 PNG base64） |

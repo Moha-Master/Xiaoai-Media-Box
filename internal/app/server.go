@@ -216,6 +216,10 @@ func hasSSHSpeaker(sps []config.SpeakerConfig) bool {
 // start 给每个 session 起探针 + 推进器。
 func (a *App) Start(ctx context.Context) {
 	a.bootCtx = ctx
+	// 启动时查一次「免费听」权益，只打一行日志（不做定时轮询，见 rights.go）。
+	if a.ne != nil {
+		go a.logListeningRights(ctx)
+	}
 	if a.scrobbleCh != nil {
 		// 不跟随 ctx：关机时 worker 还要把已入队的最后一笔发完，
 		// 进程真正退出前它自然终止。
@@ -303,10 +307,12 @@ func (a *App) pickSession(r *http.Request, bodySpeaker string) (*Session, error)
 
 // resolveInfo 拿一首歌的 PlayInfo（直链 + 可播区间），缓存到 expi 之前 60 秒。
 // 缓存命中也带区间——推窗时拿不到区间就没法修 Duration。
+//
+// **试听片段一律不进缓存**（见 cacheable）。
 func (a *App) resolveInfo(id int64) (netease.PlayInfo, error) {
 	if v, ok := a.urls.Load(id); ok {
 		e := v.(urlEntry)
-		if time.Now().Before(e.exp) {
+		if time.Now().Before(e.exp) && cacheable(e.info) {
 			return e.info, nil
 		}
 	}
@@ -334,8 +340,23 @@ func (a *App) resolveInfo(id int64) (netease.PlayInfo, error) {
 		a.urls.Delete(id)
 		return netease.PlayInfo{}, err
 	}
+	if !cacheable(info) {
+		a.urls.Delete(id)
+		return info, nil
+	}
 	a.urls.Store(id, urlEntry{info: info, exp: time.Now().Add(time.Duration(info.Expi)*time.Second - 60*time.Second)})
 	return info, nil
+}
+
+// cacheable 决定一条 PlayInfo 能不能留在直链缓存里。
+//
+// **试听片段不缓存**：上游按「此刻账号有没有畅听权益」结算，而缓存会把
+// 「此刻没有权益」这个结论钉住接近 20 分钟（expi 1200s − 60s）。用户刚在手机上
+// 领了「看广告免费听」，这边却继续发旧的试听直链 + 旧的 freeTrialInfo，现象就是
+// 「领了权益还是只播 20 秒」。试听文件本身只有 20~60 秒，缓存它省下的那一次请求
+// （~90ms）远小于代价；不缓存之后，权益变化在**下一次取流**就生效。
+func cacheable(info netease.PlayInfo) bool {
+	return info.EndMs <= 0
 }
 
 // resolve 拿一条新鲜的网易云直链（resolveInfo 的 URL-only 包装）。
@@ -364,9 +385,12 @@ func (a *App) resolveMany(ids []int64) map[int64]netease.PlayInfo {
 		seen[id] = true
 		if v, ok := a.urls.Load(id); ok {
 			e := v.(urlEntry)
-			if now.Before(e.exp) {
+			if now.Before(e.exp) && cacheable(e.info) {
 				out[id] = e.info
 				continue
+			}
+			if !cacheable(e.info) {
+				a.urls.Delete(id) // 试听残留：下次必须重新解析（见 cacheable）
 			}
 		}
 		pending = append(pending, id)
@@ -403,6 +427,10 @@ func (a *App) resolveMany(ids []int64) map[int64]netease.PlayInfo {
 	}
 	for id, info := range m {
 		out[id] = info
+		if !cacheable(info) {
+			a.urls.Delete(id) // 试听片段不进缓存（见 cacheable）
+			continue
+		}
 		a.urls.Store(id, urlEntry{info: info, exp: time.Now().Add(time.Duration(info.Expi)*time.Second - 60*time.Second)})
 	}
 	return out

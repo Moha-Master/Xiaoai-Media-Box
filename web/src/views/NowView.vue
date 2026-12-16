@@ -161,7 +161,7 @@ const offline = computed(() => player.unreachable)
 const isTrial = computed(() => !isLive.value && player.isTrial)
 const trialTitle = computed(() =>
   isTrial.value
-    ? `VIP 试听片段：${fmtMs(player.trialStartMs)}–${fmtMs(player.playableEndMs)}（原曲 ${fmtMs(player.durationMs)}）`
+    ? `VIP 曲目：可播 ${fmtMs(player.trialStartMs)}–${fmtMs(player.playableEndMs)}（原曲 ${fmtMs(player.durationMs)}）`
     : undefined,
 )
 
@@ -396,7 +396,7 @@ async function pickLine(line: number) {
             {{ cur ? cur.name : '没有播放中的内容' }}
             <template v-if="!isLive">
               <v-chip v-if="isTrial" size="x-small" variant="tonal" color="warning" class="ml-2" :title="trialTitle">
-                试听
+                VIP
               </v-chip>
               <v-chip
                 v-if="offline"

@@ -275,9 +275,9 @@ const heroDesc = computed(() => (kind.value === 'artist' ? (artist.value?.desc |
               variant="tonal"
               color="warning"
               class="ml-1 mb-trial-chip"
-              :title="`VIP 试听片段：${fmtMs(t.trial_start_ms || 0)}–${fmtMs(t.trial_end_ms || 0)}（原曲 ${fmtMs(t.duration_ms)}）`"
+              :title="`VIP 曲目：可播 ${fmtMs(t.trial_start_ms || 0)}–${fmtMs(t.trial_end_ms || 0)}（原曲 ${fmtMs(t.duration_ms)}）`"
             >
-              试听
+              VIP
             </v-chip>
           </div>
           <div class="col-artists text-truncate">{{ t.artists || '未知歌手' }}</div>

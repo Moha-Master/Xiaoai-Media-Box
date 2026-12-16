@@ -97,7 +97,7 @@ const startFailedTitle = computed(() =>
   player.playError ? `${player.playError.reason}（${player.playError.label}）` : undefined,
 )
 
-// ---- 试听片段进度条（原曲时间轴）----
+// ---- 可播片段进度条（原曲时间轴；VIP 曲目没有畅听权益时只有片段）----
 // 底槽代表原曲总长；可播区间用 accent 色带高亮、区间外压暗。
 // v-slider 的轨道两端各让出半个 thumb（thumb-size=11 → 5.5px），overlay 用同样的
 // calc 几何对齐：left = 5.5px + (100% - 11px) * pct。
@@ -124,7 +124,7 @@ const dimRightStyle = computed(() => {
 })
 const trialTitle = computed(() =>
   isTrial.value
-    ? `VIP 试听片段：${fmtMs(player.trialStartMs)}–${fmtMs(player.playableEndMs)}（原曲 ${fmtMs(dur.value)}）`
+    ? `VIP 曲目：可播 ${fmtMs(player.trialStartMs)}–${fmtMs(player.playableEndMs)}（原曲 ${fmtMs(dur.value)}）`
     : undefined,
 )
 
@@ -264,7 +264,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
               class="ml-1"
               :title="trialTitle"
             >
-              试听
+              VIP
             </v-chip>
             <v-chip
               v-if="offline"
@@ -691,7 +691,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
 .mb-progress-time--right {
   text-align: left;
 }
-/* 试听区段 overlay：与 v-slider 轨道几何对齐（轨道两端各让出半个 11px thumb） */
+/* 可播区段 overlay：与 v-slider 轨道几何对齐（轨道两端各让出半个 11px thumb） */
 .mb-seek-wrap {
   position: relative;
   flex: 1;

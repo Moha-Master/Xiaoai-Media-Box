@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import * as api from '../../api/client'
 import type { SSHCredentialPublic } from '../../api/types'
 import SshCredentialDialog from './SshCredentialDialog.vue'
 import AdminPasswordCard from './AdminPasswordCard.vue'
-import type { AdminConfigReply } from '../../api/client'
+import type { AdminConfigReply, AdminNeteaseRights } from '../../api/client'
 import type { SpeakerConfig, XiaomiDevice } from '../../api/types'
 import { player } from '../../stores/player'
 import { adminDraft, adminDraftDirty, loadAdminDraft, markAdminDraftSaved } from '../../composables/useAdminDraft'
@@ -22,6 +22,82 @@ const emit = defineEmits<{
 
 // 表单本地可变状态：三栏共享同一份草稿（见 useAdminDraft），避免互相覆盖。
 const form = adminDraft
+
+// 免费试听权益（只读）。查询用的是**运行期生效**的 netease_identity，
+// 草稿里改了身份要保存后才会影响读数，所以保存成功后重新拉一次。
+const rights = ref<AdminNeteaseRights | null>(null)
+const rightsLoading = ref(false)
+const rightsError = ref('')
+// 倒计时锚点用**客户端**时刻：上游给的 remaining_ms 在响应到达那一刻是准的，
+// 之后按本地流逝递减即可，不依赖服务端与浏览器的时钟是否一致。
+const rightsAnchor = ref({ at: 0, remaining: 0 })
+const nowTick = ref(Date.now())
+const RIGHTS_TICK_MS = 30_000
+let rightsTimer: ReturnType<typeof setInterval> | null = null
+// 上次真正拿到读数（含失败）的时刻：避免反复切标签页把接口打爆。
+let rightsLoadedAt = 0
+const RIGHTS_MIN_GAP_MS = 30_000
+
+async function loadRights() {
+  if (props.section !== 'netease') return
+  rightsLoading.value = true
+  rightsError.value = ''
+  try {
+    const r = await api.adminNeteaseRights()
+    rights.value = r
+    rightsAnchor.value = { at: Date.now(), remaining: r.remaining_ms }
+    nowTick.value = Date.now()
+  } catch (e) {
+    rights.value = null
+    rightsError.value = (e as Error).message
+  } finally {
+    rightsLoading.value = false
+    rightsLoadedAt = Date.now()
+  }
+}
+
+const rightsRemainingMs = computed(() => {
+  if (!rights.value) return 0
+  return Math.max(0, rightsAnchor.value.remaining - (nowTick.value - rightsAnchor.value.at))
+})
+
+const rightsText = computed(() => {
+  if (!rights.value) return ''
+  const ms = rightsRemainingMs.value
+  if (ms <= 0) return '无可用时长'
+  const totalMin = Math.floor(ms / 60_000)
+  const h = Math.floor(totalMin / 60)
+  const m = totalMin % 60
+  if (h > 0) return `剩余 ${h} 小时 ${m} 分钟`
+  if (m > 0) return `剩余 ${m} 分钟`
+  return '不足 1 分钟'
+})
+
+// 页面重新可见时补查一次：在手机上领完权益切回来，读数立刻跟上。
+// 这是**事件驱动**，没有任何定时轮询；同一分钟内反复切标签页也不会重复请求。
+function onRightsVisibility() {
+  if (typeof document === 'undefined' || document.visibilityState !== 'visible') return
+  if (props.section !== 'netease') return
+  if (Date.now() - rightsLoadedAt < RIGHTS_MIN_GAP_MS) return
+  void loadRights()
+}
+
+onMounted(() => {
+  if (props.section !== 'netease') return
+  void loadRights()
+  rightsTimer = setInterval(() => {
+    nowTick.value = Date.now()
+  }, RIGHTS_TICK_MS)
+  document.addEventListener('visibilitychange', onRightsVisibility)
+})
+
+onUnmounted(() => {
+  if (rightsTimer) {
+    clearInterval(rightsTimer)
+    rightsTimer = null
+  }
+  document.removeEventListener('visibilitychange', onRightsVisibility)
+})
 
 // SSH 凭据（脱敏列表，按 speaker id）；私钥/密码不进配置文件
 const sshCreds = ref<Record<string, SSHCredentialPublic>>({})
@@ -311,6 +387,8 @@ async function submitConfig() {
     const res = await api.adminPutConfig(form.value as unknown as Record<string, unknown>)
     markAdminDraftSaved()
     emit('saved', res)
+    // 身份/账号相关项可能刚改过（netease_identity 是热生效），重新读一次权益。
+    if (props.section === 'netease') void loadRights()
   } catch (e) {
     player.error = (e as Error).message
   } finally {
@@ -399,6 +477,42 @@ async function submitConfig() {
 
     <!-- 访问密码（基本）：独立于 config.json，改完立即生效 -->
     <AdminPasswordCard v-if="section === 'basic'" />
+
+    <!-- 免费试听权益（只读）：「看广告免费听」剩余时长，决定 VIP 曲能否整首播放 -->
+    <v-card v-if="section === 'netease'" variant="flat" color="surface" rounded="lg">
+      <v-card-title class="d-flex align-center ga-2">
+        <v-icon icon="$time" size="20" color="primary" /> 免费试听权益
+        <v-spacer />
+        <v-btn
+          size="small"
+          variant="text"
+          prepend-icon="$refresh"
+          :loading="rightsLoading"
+          @click="loadRights"
+        >
+          刷新
+        </v-btn>
+      </v-card-title>
+      <v-card-text>
+        <div class="d-flex align-center flex-wrap ga-2">
+          <span v-if="rightsLoading && !rights" class="text-body-2 mb-dim">正在查询…</span>
+          <span v-else-if="rightsError" class="text-body-2 text-error">{{ rightsError }}</span>
+          <v-chip
+            v-else-if="rights"
+            size="small"
+            variant="tonal"
+            :color="rightsRemainingMs > 0 ? 'primary' : 'surface-variant'"
+          >
+            {{ rightsText }}
+          </v-chip>
+          <span v-else class="text-body-2 mb-dim">尚未查询</span>
+          <span v-if="rights && rights.upper_limit" class="text-caption mb-dim">（已达今日上限）</span>
+        </div>
+        <div class="text-caption mb-dim mt-2">
+          按当前生效的客户端身份（{{ form.netease_identity }}）查询网易云「看广告免费听」权益；额度用完后 VIP 曲只会播放试听片段。
+        </div>
+      </v-card-text>
+    </v-card>
 
     <!-- 网易云：音质 / 心动续杯 / 播放记录写回 / 认证文件 -->
     <v-card v-if="section === 'netease'" variant="flat" color="surface" rounded="lg">

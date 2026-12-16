@@ -331,6 +331,22 @@ export const adminRestore = (name: string) =>
 export const adminRestart = () => request<{ ok: boolean; restarting: boolean }>('/api/admin/restart', { method: 'POST' })
 export const adminLogs = (n = 200) => request<{ ok: boolean; lines: string[]; total: number }>(`/api/admin/logs?n=${n}`)
 
+/** 免费听权益读数（「看广告免费听」剩余时长）。只读查询，不领取。 */
+export interface AdminNeteaseRights {
+  ok: boolean
+  /** 剩余可用时长（毫秒），0=没有可用额度 */
+  remaining_ms: number
+  title: string
+  action_title: string
+  status: string
+  upper_limit: boolean
+  /** 服务端读取时刻（epoch 毫秒），仅用于展示/排查 */
+  fetched_at: number
+}
+
+export const adminNeteaseRights = () =>
+  request<AdminNeteaseRights>('/api/admin/netease/rights', {}, LONG_TIMEOUT)
+
 // ---------- 认证管理（网易云 & 小米云端）----------
 
 export const logoutNetease = () => post<{ ok: boolean }>('/api/logout')

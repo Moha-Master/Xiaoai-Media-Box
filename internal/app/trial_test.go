@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/config"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/netease"
@@ -155,4 +156,66 @@ func TestTrialEndProbeTriggerPoint(t *testing.T) {
 		t.Fatal("91000ms 应已触发临近播完")
 	}
 	_ = queue.Wrap
+}
+
+// 试听结果**不进直链缓存**（server.go 的 cacheable）。
+//
+// 缓存会把「此刻没有畅听权益」这个结论钉住近 20 分钟：用户刚在手机上领了
+// 「看广告免费听」，服务端却继续发旧的试听直链 + 旧的 freeTrialInfo，现象就是
+// 「领了权益还是只播 20 秒」。所以每次都要重新问上游。
+func TestTrialPlayInfoNotCached(t *testing.T) {
+	_, s, _ := editSession(t, 1, true)
+	calls := 0
+	s.app.songURLsFn = func(ids []int64) (map[int64]netease.PlayInfo, error) {
+		calls++
+		return trialInfoMap(ids)
+	}
+	const trialID int64 = 108914 // trialInfoMap 里这首是片段
+	const fullID int64 = 101     // 这首没有 freeTrialInfo → 全曲
+
+	s.app.resolveMany([]int64{trialID})
+	s.app.resolveMany([]int64{trialID})
+	if calls != 2 {
+		t.Fatalf("试听结果不该被缓存：两次解析打了 %d 次上游（期望 2）", calls)
+	}
+	if _, ok := s.app.urls.Load(trialID); ok {
+		t.Fatal("试听结果不该留在直链缓存里")
+	}
+
+	s.app.resolveMany([]int64{fullID})
+	s.app.resolveMany([]int64{fullID})
+	if calls != 3 {
+		t.Fatalf("全曲结果应当命中缓存：累计上游调用 %d 次（期望 3）", calls)
+	}
+}
+
+// 缓存里若还留着一条试听结论（老进程残留 / 回滚到旧版本），必须当未命中处理，
+// 重新解析后把全曲结果写回去——否则那条旧结论会一直生效到 expi。
+func TestStaleTrialCacheEntryTreatedAsMiss(t *testing.T) {
+	_, s, _ := editSession(t, 1, true)
+	const id int64 = 7
+	calls := 0
+	s.app.songURLsFn = func(ids []int64) (map[int64]netease.PlayInfo, error) {
+		calls++
+		return map[int64]netease.PlayInfo{id: {URL: "http://cdn/full", Expi: 1200, ClipMs: 259986}}, nil
+	}
+	s.app.urls.Store(id, urlEntry{
+		info: netease.PlayInfo{URL: "http://cdn/trial", Expi: 1200, ClipMs: 20000, StartMs: 1000, EndMs: 21000},
+		exp:  time.Now().Add(time.Hour), // 还没过期，但它是试听
+	})
+
+	got := s.app.resolveMany([]int64{id})
+	if calls != 1 {
+		t.Fatalf("缓存里的试听结论应当作未命中，实际上游调用 %d 次", calls)
+	}
+	if info := got[id]; info.EndMs != 0 || info.URL != "http://cdn/full" {
+		t.Fatalf("应拿到新的全曲信息，得到 %+v", info)
+	}
+	v, ok := s.app.urls.Load(id)
+	if !ok {
+		t.Fatal("全曲结果应当进缓存")
+	}
+	if e := v.(urlEntry); e.info.EndMs != 0 {
+		t.Fatalf("缓存里不该再留着试听结论：%+v", e.info)
+	}
 }

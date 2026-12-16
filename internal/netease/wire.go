@@ -166,7 +166,41 @@ func (n *Netease) weapiPost(ctx context.Context, id Identity, path string, data 
 		form.Set(k, v)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, full, strings.NewReader(form.Encode()))
+	return n.doPost(ctx, id, full, form.Encode())
+}
+
+// postPlain 发一个明文表单 POST（不签名、不加密）。
+//
+// 绝大多数接口走 weapiPost（签名），但少数端点上游同时接受明文：
+// 「看广告免费听」的权益查询（/api/ad/homepage/free/tab/extend/v2）就是其中之一
+// （2026-12-16 实测，明文在 music.163.com / interface3 上都回完整 data）。
+// 明文这条不碰库的全局 jar，也就不会踩 xeapi 的坑——那条安卓通道一旦收到登录 jar
+// 里的 os=pc cookie 会静默返回 HTTP 200 + 空体（见 wire_matrix_live_test.go）。
+// 我们只查询、不领取，所以用明文 + 自己的身份层最省事。
+func (n *Netease) postPlain(ctx context.Context, id Identity, full string, data map[string]string) ([]byte, error) {
+	form := url.Values{}
+	for k, v := range data {
+		form.Set(k, v)
+	}
+	return n.doPost(ctx, id, full, form.Encode())
+}
+
+// doPost 发送一个已编码好的表单 POST：统一负责身份 header、cookie 拼装与响应读取。
+// weapiPost（签名）与 postPlain（明文）共用这一层，保证两者发出去的 UA/Cookie 完全一致。
+func (n *Netease) doPost(ctx context.Context, id Identity, full, body string) ([]byte, error) {
+	u, err := url.Parse(full)
+	if err != nil {
+		return nil, err
+	}
+	// 注意：n.jar 是 *auth.Jar，直接传进 http.CookieJar 形参会得到「装了指针的接口」，
+	// 即使指针为 nil，接口也不等于 nil，里面的 `if jar == nil` 判不住 —— 必须在这里
+	// 用具体类型先判空（单测 TestWeapiPostRequestShape 就是踩到这个才写下的）。
+	var cookies http.CookieJar
+	if n.jar != nil {
+		cookies = n.jar
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, full, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -196,16 +230,16 @@ func (n *Netease) weapiPost(ctx context.Context, id Identity, path string, data 
 	defer resp.Body.Close()
 
 	// 上限 4MB：这些接口正常响应都在几十 KB 到几百 KB，超了就是上游异常，别让它撑爆内存。
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
 	}
 	// 错误信息只带状态码与响应片段，**绝不输出请求头/Cookie**（库在这里会泄 MUSIC_U）。
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s HTTP %d: %s", path, resp.StatusCode, util.Snippet(body))
+		return nil, fmt.Errorf("%s HTTP %d: %s", u.Path, resp.StatusCode, util.Snippet(respBody))
 	}
 	// code 字段可能是字符串（上游失败时常回 "500"），交给调用方用 flexInt 判，这里不拦。
-	return body, nil
+	return respBody, nil
 }
 
 // buildCookie 拼 Cookie 头：jar 为基础，drop 里的名字彻底移除，over 同名覆盖，

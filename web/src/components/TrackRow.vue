@@ -18,9 +18,9 @@ const emit = defineEmits<{ play: []; enqueue: []; next: [] }>()
           variant="tonal"
           color="warning"
           class="ml-1 mb-trial-chip"
-          :title="`VIP 试听片段：${fmtMs(track.trial_start_ms || 0)}–${fmtMs(track.trial_end_ms || 0)}（原曲 ${fmtMs(track.duration_ms)}）`"
+          :title="`VIP 曲目：可播 ${fmtMs(track.trial_start_ms || 0)}–${fmtMs(track.trial_end_ms || 0)}（原曲 ${fmtMs(track.duration_ms)}）`"
         >
-          试听
+          VIP
         </v-chip>
       </div>
       <div class="text-caption mb-dim text-truncate">

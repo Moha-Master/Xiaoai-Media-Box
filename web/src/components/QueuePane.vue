@@ -161,9 +161,9 @@ function nudge(i: number, delta: number) {
             variant="tonal"
             color="warning"
             class="ml-1 mb-trial-chip"
-            :title="`VIP 试听片段：${fmtMs(t.trial_start_ms || 0)}–${fmtMs(t.trial_end_ms || 0)}（原曲 ${fmtMs(t.duration_ms)}）`"
+            :title="`VIP 曲目：可播 ${fmtMs(t.trial_start_ms || 0)}–${fmtMs(t.trial_end_ms || 0)}（原曲 ${fmtMs(t.duration_ms)}）`"
           >
-            试听
+            VIP
           </v-chip>
         </div>
         <div class="text-caption mb-dim text-truncate">{{ t.artists }}<span v-if="t.album"> · {{ t.album }}</span></div>
@@ -249,7 +249,7 @@ function nudge(i: number, delta: number) {
   width: 48px;
   text-align: right;
 }
-/* 试听 chip 压扁一点，别把行高撑起来 */
+/* VIP chip 压扁一点，别把行高撑起来 */
 .mb-trial-chip {
   --v-chip-height: 16px;
   font-size: 10px;
