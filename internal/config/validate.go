@@ -17,9 +17,11 @@ var (
 	}
 	validLoop       = map[string]bool{"none": true, "list": true, "single": true, "shuffle": true}
 	validStreamMode = map[string]bool{"redirect": true, "proxy": true}
-	validControl    = map[string]bool{"ssh": true, "cloud": true, "noop": true}
-	validRuntime    = map[string]bool{"stock": true, "enhanced": true}
-	validStatusMode = map[string]bool{"cloud": true, "push": true, "ssh": true, "none": true}
+	// 取值见 internal/netease/wire.go 的 Identity 表。
+	validNeteaseIdentity = map[string]bool{"web": true, "android": true, "ios": true, "pc-client": true}
+	validControl         = map[string]bool{"ssh": true, "cloud": true, "noop": true}
+	validRuntime         = map[string]bool{"stock": true, "enhanced": true}
+	validStatusMode      = map[string]bool{"cloud": true, "push": true, "ssh": true, "none": true}
 )
 
 const (
@@ -54,6 +56,9 @@ func (c Config) Validate() error {
 	}
 	if !validLoop[c.Loop] {
 		add("loop=%q 不支持（none / list / single / shuffle）", c.Loop)
+	}
+	if !validNeteaseIdentity[c.NeteaseIdentity] {
+		add("netease_identity=%q 不支持（pc-client / android / ios / web）", c.NeteaseIdentity)
 	}
 	if !validStreamMode[c.StreamMode] {
 		add("stream_mode=%q 不支持（redirect / proxy）", c.StreamMode)

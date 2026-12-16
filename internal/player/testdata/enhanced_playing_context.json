@@ -1,0 +1,4 @@
+{
+	"code": 0,
+	"info": "{ \"status\": 1, \"volume\": 25, \"origin_volume\": 3, \"device_player_status\": { \"player_volume\": 25 }, \"player_mode\": 0, \"timed_shutoff\": 0, \"is_alarm\": 0, \"mdplay_type\": 0, \"mdplay_status\": 0, \"audio_meta\": { \"audio_id\": \"2009845320\", \"cp\": { \"name\": \"wangyiyun\" }, \"favorites_id\": 0, \"audio_type\": \"MUSIC\" } }"
+}

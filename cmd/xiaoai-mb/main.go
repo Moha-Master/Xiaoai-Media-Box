@@ -223,6 +223,11 @@ func main() {
 	jar := auth.NewJar(cfg.CookieFile, cfg.CookieKeyFile)
 	ne := netease.Init(jar)
 	ne.Quality = cfg.Quality
+	if _, ok := netease.IdentityByName(cfg.NeteaseIdentity); !ok {
+		log.Printf("netease_identity=%q 不认识，已回退 pc-client（可选：pc-client / android / ios / web）",
+			cfg.NeteaseIdentity)
+	}
+	ne.SetIdentity(cfg.NeteaseIdentity)
 
 	if *doLogin != "" {
 		switch strings.ToLower(*doLogin) {

@@ -182,6 +182,10 @@ func TestSourceIDFromQueue(t *testing.T) {
 		"daily":        0,
 		"search:周杰伦":   0,
 		"hotmode":      0,
+		// 歌手**不是**可上报资源：网易云没有「歌手」这种资源 id，
+		// 一旦把 "artist:" 加进白名单，就会在「最近播放」里造出歌单假条目
+		// （和当初「播放了歌单《1》」是同一个机制）。这条是硬约束，别放宽。
+		"artist:6452": 0,
 	}
 	for in, want := range cases {
 		if got := sourceIDFromQueue(in); got != want {

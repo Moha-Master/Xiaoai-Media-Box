@@ -24,6 +24,8 @@ type recUp struct {
 	searchType   func(q, typ string, limit int) (*netease.SearchResult, error)
 	songDetail   func(ids []int64) ([]netease.Track, error)
 	palette      func(cover string) (netease.Palette, error)
+	artistPage   func(id string) (*netease.ArtistPage, error)
+	artistSongs  func(id string, offset, limit int, order string) (*netease.ArtistSongsPage, error)
 }
 
 func (a *App) upstream() *recUp {
@@ -41,6 +43,8 @@ func (a *App) upstream() *recUp {
 		searchType:   n.SearchType,
 		songDetail:   n.SongDetail,
 		palette:      netease.CoverPalette,
+		artistPage:   n.ArtistPageOf,
+		artistSongs:  n.ArtistSongs,
 	}
 }
 
@@ -191,4 +195,75 @@ func paletteResp(id int64, cover string, p netease.Palette, fallback bool) map[s
 		out["fallback"] = true
 	}
 	return out
+}
+
+// hArtist 歌手详情页：`GET /api/artist/{id}` → 页头信息 + 热门曲目 + 专辑列表。
+//
+// 输出里曲目放在 `tracks` 而不是 `songs`，是为了和 /api/playlist、/api/album 同形，
+// 前端的曲目表与「播放全部 / 入队」逻辑能直接复用。
+func (a *App) hArtist(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !isNumericID(id) {
+		writeErr(w, 400, fmt.Errorf("歌手 id 必须是数字"))
+		return
+	}
+	up := a.upstream()
+	// 这里一次聚合了两个上游调用（详情 + 专辑），所以必须包 callUp 超时；
+	// 不包的话首页某个卡住的请求会把 WebUI 拖死。
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	page, err := callUp(ctx, func() (*netease.ArtistPage, error) { return up.artistPage(id) })
+	if err != nil {
+		writeErr(w, 502, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":     true,
+		"artist": page.Artist,
+		"tracks": page.Songs,
+		"albums": page.Albums,
+	})
+}
+
+// hArtistSongs 歌手全部曲目分页：`GET /api/artist/{id}/songs?offset=&limit=&order=`
+func (a *App) hArtistSongs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !isNumericID(id) {
+		writeErr(w, 400, fmt.Errorf("歌手 id 必须是数字"))
+		return
+	}
+	q := r.URL.Query()
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	order := q.Get("order")
+	up := a.upstream()
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	page, err := callUp(ctx, func() (*netease.ArtistSongsPage, error) {
+		return up.artistSongs(id, offset, limit, order)
+	})
+	if err != nil {
+		writeErr(w, 502, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":     true,
+		"tracks": page.Tracks,
+		"more":   page.More,
+		"offset": offset,
+	})
+}
+
+// isNumericID 挡住空串和怪字符：这些 id 会直接拼进上游 URL（/weapi/v1/artist/{id}），
+// 非数字既没有意义，也可能造出一个 500 都算友好的响应。
+func isNumericID(s string) bool {
+	if s == "" || len(s) > 20 {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }

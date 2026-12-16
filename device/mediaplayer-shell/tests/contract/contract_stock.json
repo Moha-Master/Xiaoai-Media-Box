@@ -1,0 +1,169 @@
+{
+ "_meta": {
+  "kind": "原厂 mediaplayer 的 ubus 方法契约（兼容性基线）",
+  "captured_at": "2026-12-13",
+  "captured_from": "xiaomi.wifispeaker.lx05 / bedroom 刷增强壳**之前**，ubus -v list mediaplayer",
+  "stock_binary": "md5 47bdc99b7f3108b7d6e78bd0a91a03b5, 198067 B, ROM 1.82.10",
+  "shell_binary": "md5 b5609c331d1bc3da53342f9573d59baf, 121812 B",
+  "method_count": 39,
+  "why": "自研壳必须让 App / 米家云端 / NAS 的既有调用无感，所以方法名与参数字段名是硬契约。改 shell.c 的 mp_methods[]/pol_* 后跑 `go test ./device/...` 即可发现漂移，不需要真机。",
+  "note": "原厂 player_get_latest_playlist 在空闲态会请求超时（实测 Request timed out），这是运行时行为，与本文件的 schema 无关。"
+ },
+ "methods": {
+  "get_alarm_volume": {},
+  "get_dlna_status": {},
+  "get_media_volume": {},
+  "get_playled_status": {},
+  "get_shutdown_timer": {},
+  "media_control": {
+   "action": "String",
+   "player": "String",
+   "volume": "Integer"
+  },
+  "media_control_play_status": {},
+  "notify_mdplay_status": {
+   "status": "Integer",
+   "type": "Integer"
+  },
+  "player_aux_operation": {
+   "aux_operation": "String",
+   "aux_tip": "Integer"
+  },
+  "player_get_context": {},
+  "player_get_latest_playlist": {},
+  "player_get_play_status": {},
+  "player_modify_volume": {
+   "isVolumeUp": "Integer",
+   "tts_silence": "Boolean",
+   "type": "String",
+   "unit": "String",
+   "value": "Integer"
+  },
+  "player_play_alarm_reminder": {
+   "id": "String",
+   "query": "String",
+   "reminder": "String",
+   "timeReminder": "String",
+   "type": "Integer",
+   "volume": "Integer"
+  },
+  "player_play_album_playlist": {
+   "id": "String",
+   "media": "String",
+   "startOffset": "Integer",
+   "type": "Integer"
+  },
+  "player_play_commad": {
+   "dialogid": "String",
+   "messages": "String",
+   "type": "String"
+  },
+  "player_play_index": {
+   "index": "Integer",
+   "media": "String"
+  },
+  "player_play_music": {
+   "dialog_id": "String",
+   "duration": "Integer",
+   "group": "String",
+   "id": "String",
+   "instruction_id": "String",
+   "media": "String",
+   "music": "String",
+   "src": "String",
+   "startOffset": "Integer",
+   "startaudioid": "String"
+  },
+  "player_play_operation": {
+   "action": "String",
+   "dialog_id": "String",
+   "group": "String",
+   "instruction_id": "String",
+   "media": "String",
+   "message": "String"
+  },
+  "player_play_private_fm": {},
+  "player_play_resource": {
+   "message": "String",
+   "src": "String",
+   "volume": "Integer"
+  },
+  "player_play_status": {},
+  "player_play_url": {
+   "auth": "Boolean",
+   "dialog_id": "String",
+   "duration": "Integer",
+   "group": "String",
+   "id": "String",
+   "instruction_id": "String",
+   "media": "String",
+   "src": "String",
+   "type": "Integer",
+   "url": "String"
+  },
+  "player_reset": {},
+  "player_retore_last_volume": {},
+  "player_set_continuous_volume": {
+   "media": "String",
+   "volume": "Integer"
+  },
+  "player_set_loop": {
+   "media": "String",
+   "type": "Integer"
+  },
+  "player_set_positon": {
+   "media": "String",
+   "position": "Integer"
+  },
+  "player_set_shutdown_timer": {
+   "action": "String",
+   "hour": "Integer",
+   "media": "String",
+   "minute": "Integer",
+   "second": "Integer"
+  },
+  "player_set_volume": {
+   "beep": "Integer",
+   "lednum": "Integer",
+   "media": "String",
+   "tts_silence": "Boolean",
+   "type": "String",
+   "unit": "String",
+   "volume": "Integer"
+  },
+  "player_wakeup": {
+   "action": "String",
+   "source": "String"
+  },
+  "set_dlna_status": {
+   "status": "Integer"
+  },
+  "set_mdplay_info": {
+   "audio_id": "String",
+   "audio_length": "Integer",
+   "audio_pos": "Integer",
+   "cp_id": "String",
+   "cp_name": "String",
+   "loop_type": "Integer",
+   "media_type": "Integer",
+   "play_status": "Integer",
+   "volume": "Integer"
+  },
+  "set_player_quiet": {
+   "quiet": "Boolean"
+  },
+  "set_playled_action": {
+   "action": "String"
+  },
+  "set_playled_status": {
+   "status": "Integer"
+  },
+  "set_playrate": {
+   "rate": "String"
+  },
+  "set_voip_status": {
+   "voip_status": "String"
+  },
+  "test": {}
+ }
+}

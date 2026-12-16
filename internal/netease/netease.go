@@ -1,6 +1,7 @@
 package netease
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -132,6 +133,9 @@ type Netease struct {
 	jar *auth.Jar
 	// deviceID 是 clientlog meta 里的设备标识：cookie 里没有时用进程内稳定的随机串。
 	deviceID string
+	// identity 是取直链时声明的客户端身份（见 config.NeteaseIdentity / wire.go）。
+	// 零值交给 identityOrDefault 兜底成 pc-client。
+	identity Identity
 }
 
 // Search 单曲搜索（type=1）。HA 集成在用，签名与响应解析保持不变；
@@ -356,26 +360,50 @@ func parsePlayInfo(d songURLItem) (PlayInfo, bool) {
 	return info, true
 }
 
+// IdentityByName 按名字取身份表里的条目（供配置项 netease_identity 使用）。
+// 名字不认识时回退到 pc-client，并且返回 false，调用方可以打一条日志提醒。
+func IdentityByName(name string) (Identity, bool) {
+	for _, id := range AllIdentities() {
+		if id.Name == name {
+			return id, true
+		}
+	}
+	return IdentityPCClient, false
+}
+
+// SetIdentity 指定取直链时声明的客户端身份（见 config.NeteaseIdentity）。
+// 传空串或未知名字时保持默认的 pc-client。
+func (n *Netease) SetIdentity(name string) {
+	if id, ok := IdentityByName(name); ok {
+		n.identity = id
+	}
+}
+
+// identityOrDefault 保证零值 Netease（单测里会出现）也有一个确定身份。
+func (n *Netease) identityOrDefault() Identity {
+	if n.identity.Name == "" {
+		return IdentityPCClient
+	}
+	return n.identity
+}
+
 // songURLRequest 发一次 song/enhance/player/url/v1（ids 支持逗号分隔批量，实测 20 首全回）。
-func songURLRequest(ids []int64, level service.SongQualityLevel, encode string) ([]byte, error) {
+//
+// 这里**必须**走自建的 wire 层，不能用库的 service.SongUrlV1Service：
+// 它内部是 util.CallWeapi → NewRequest，只设浏览器 UA，**不设 os/appver 两个 header**，
+// 于是上游按网页端结算，VIP 曲永远只给 20-35 秒试听（2026-12-15 实测，见 wire_factors_live_test.go）。
+// 走 wire 层声明客户端身份后，VIP 曲按账号的畅听权益给全曲（128kbps standard 档）。
+func (n *Netease) songURLRequest(ids []int64, level service.SongQualityLevel, encode string) ([]byte, error) {
 	parts := make([]string, len(ids))
 	for i, id := range ids {
 		parts[i] = strconv.FormatInt(id, 10)
 	}
-	svc := &service.SongUrlV1Service{
-		ID:         strings.Join(parts, ","),
-		Level:      level,
-		EncodeType: encode,
-		SkipUNM:    true,
-	}
-	code, body, err := svc.SongUrl()
-	if err != nil {
-		return nil, err
-	}
-	if code != 200 {
-		return nil, fmt.Errorf("song url 失败 code=%v body=%s", code, util.Snippet(body))
-	}
-	return body, nil
+	return n.weapiPost(context.Background(), n.identityOrDefault(),
+		"/weapi/song/enhance/player/url/v1", map[string]string{
+			"ids":        "[" + strings.Join(parts, ",") + "]",
+			"level":      string(level),
+			"encodeType": encode,
+		})
 }
 
 // SongURL 返回可播放直链与有效期（网易云给的 expi，通常 1200 秒）。
@@ -410,7 +438,7 @@ func (n *Netease) SongURLs(ids []int64) (map[int64]PlayInfo, error) {
 			end = len(ids)
 		}
 		batch := ids[start:end]
-		body, err := songURLRequest(batch, level, encode)
+		body, err := n.songURLRequest(batch, level, encode)
 		if err != nil {
 			return nil, err
 		}

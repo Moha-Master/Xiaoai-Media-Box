@@ -152,8 +152,18 @@ type Config struct {
 	CookieFile    string `json:"cookie_file"`
 	CookieKeyFile string `json:"cookie_key_file"`
 	Quality       string `json:"quality"`
-	Window        int    `json:"window"`
-	Loop          string `json:"loop"`
+	// NeteaseIdentity 是取直链时声明的**客户端身份**（web / android / ios / pc-client）。
+	//
+	// 这是实测出来的关键开关（2026-12-15）：上游按 `os`/`appver` 两个 header 判定客户端类型，
+	// 判定成客户端才按账号的畅听权益结算 VIP 曲；不带这两个 header 一律按网页端，只给
+	// 20-35 秒试听片段。UA 完全不影响结果。
+	//
+	// 默认 pc-client：与 jar（登录时带进来的 os=pc）和播放记录写回（桌面端身份）天然一致，
+	// 三者不会互相冲突。换别的值时注意 **同一套身份要贯穿全部请求**——
+	// 实测「安卓 xeapi 请求里混进 os=pc cookie」会让上游直接返回空响应（HTTP 200 + 空体）。
+	NeteaseIdentity string `json:"netease_identity"`
+	Window          int    `json:"window"`
+	Loop            string `json:"loop"`
 
 	// 无限心动（续杯）：队列里当前曲之后不足 HotmodeExtendBelow 首时再取一批推荐。
 	// 0 = 跟随 window；负数 = 关闭（心动模式退回"取一次、循环这一窗"）。
@@ -212,9 +222,11 @@ func Default() Config {
 		PublicBase: "http://127.0.0.1:8088",
 		CookieFile: "cookie.json",
 		Quality:    "exhigh",
-		Window:     20,
-		Loop:       "list",
-		StreamMode: "redirect",
+		// 默认与 jar / 播放记录写回保持同一套桌面端身份，见 NeteaseIdentity 的注释。
+		NeteaseIdentity: "pc-client",
+		Window:          20,
+		Loop:            "list",
+		StreamMode:      "redirect",
 
 		QueuePersist: true,
 
@@ -435,6 +447,9 @@ func Normalize(cfg *Config, path string) error {
 	}
 	if cfg.Quality == "" {
 		cfg.Quality = d.Quality
+	}
+	if cfg.NeteaseIdentity == "" {
+		cfg.NeteaseIdentity = d.NeteaseIdentity
 	}
 	if cfg.Window <= 0 {
 		cfg.Window = d.Window

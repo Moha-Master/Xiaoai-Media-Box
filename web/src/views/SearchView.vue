@@ -115,6 +115,19 @@ function openAlbum(a: SearchAlbum) {
     q: searched.value,
   })
 }
+
+/** 歌手：进歌手浏览页。cover 先带搜索结果里的头像，进页后页头信息由后端补齐 */
+function openArtist(a: SearchArtist) {
+  go('collection', {
+    kind: 'artist',
+    id: String(a.id),
+    title: a.name,
+    cover: a.pic_url || '',
+    sub: '',
+    from: 'search',
+    q: searched.value,
+  })
+}
 </script>
 
 <template>
@@ -213,12 +226,12 @@ function openAlbum(a: SearchAlbum) {
           <div v-if="!loading && !playlists.length" class="pa-6 text-center mb-dim">没搜到相关歌单</div>
         </template>
 
-        <!-- 歌手：B1 暂无歌手详情端点，仅展示不可点 -->
+        <!-- 歌手：点开进歌手浏览页（热门曲目 + 专辑） -->
         <template v-else-if="type === 'artist'">
           <div class="result-head">
-            <span class="text-body-medium mb-dim">“{{ searched }}”的歌手 · {{ artists.length }} 位（详情页待后端支持）</span>
+            <span class="text-body-medium mb-dim">“{{ searched }}”的歌手 · {{ artists.length }} 位（点开看曲目）</span>
           </div>
-          <div v-for="a in artists" :key="a.id" class="artist-row">
+          <div v-for="a in artists" :key="a.id" class="artist-row" @click="openArtist(a)">
             <v-img :src="a.pic_url" cover class="artist-avatar" />
             <div class="min-w-0 flex-1">
               <div class="text-body-medium text-truncate">
@@ -342,6 +355,11 @@ function openAlbum(a: SearchAlbum) {
   gap: 12px;
   padding: 8px 6px;
   border-bottom: 1px solid var(--mb-line-weak);
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.artist-row:hover {
+  background: var(--mb-hover);
 }
 .artist-avatar {
   flex: none;

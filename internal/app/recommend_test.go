@@ -48,6 +48,80 @@ func recHooksOK() *recUp {
 		palette: func(cover string) (netease.Palette, error) {
 			return netease.Palette{Vibrant: "#123456", Dark: "#223344", Muted: "#334455"}, nil
 		},
+		artistPage: func(id string) (*netease.ArtistPage, error) {
+			return &netease.ArtistPage{
+				Artist: netease.ArtistInfo{ID: 6452, Name: "周杰伦", PicURL: "https://img/6452.jpg", MusicSize: 591},
+				Songs:  []netease.Track{{ID: 186016, Name: "晴天", Artists: "周杰伦"}},
+				Albums: []netease.AlbumBrief{{ID: 35932, Name: "叶惠美", Artist: "周杰伦"}},
+			}, nil
+		},
+		artistSongs: func(id string, offset, limit int, order string) (*netease.ArtistSongsPage, error) {
+			return &netease.ArtistSongsPage{
+				Tracks: []netease.Track{{ID: 298317, Name: "屋顶", Artists: "温岚/周杰伦"}},
+				More:   offset == 0,
+			}, nil
+		},
+	}
+}
+
+// 歌手详情端点：happy 路径要同时给出页头、曲目、专辑三块，且曲目放在 tracks。
+func TestArtistEndpoints(t *testing.T) {
+	h := newRecApp(recHooksOK()).Routes()
+
+	code, resp := doJSON(t, h, "GET", "/api/artist/6452", "")
+	if code != 200 || resp["ok"] != true {
+		t.Fatalf("code=%d resp=%v", code, resp)
+	}
+	artist, _ := resp["artist"].(map[string]any)
+	if artist["name"] != "周杰伦" {
+		t.Fatalf("artist 块缺失或字段错：%v", resp["artist"])
+	}
+	tracks, _ := resp["tracks"].([]any)
+	if len(tracks) != 1 {
+		t.Fatalf("tracks 应为 1 首（与 playlist/album 同形）：%v", resp["tracks"])
+	}
+	if albums, _ := resp["albums"].([]any); len(albums) != 1 {
+		t.Fatalf("albums 应为 1 张：%v", resp["albums"])
+	}
+
+	// 分页端点：more 必须透传，前端据此决定要不要继续翻。
+	code, resp = doJSON(t, h, "GET", "/api/artist/6452/songs?offset=0&limit=20", "")
+	if code != 200 {
+		t.Fatalf("code=%d resp=%v", code, resp)
+	}
+	if resp["more"] != true {
+		t.Errorf("more=%v，期望 true", resp["more"])
+	}
+	if resp["offset"] != float64(0) {
+		t.Errorf("offset 应回显请求值：%v", resp["offset"])
+	}
+
+	// id 必须是数字：这些值会直接拼进上游 URL。
+	// 带 ".." 的路径不在这里测——ServeMux 会先做路径规范化（307 到干净路径），
+	// 落到 /api/artist/x/songs 后仍会被下面的数字校验拒掉，不是这个用例的职责。
+	for _, bad := range []string{"/api/artist/abc", "/api/artist/", "/api/artist/6452x", "/api/artist/-1/songs"} {
+		if code, _ := doJSON(t, h, "GET", bad, ""); code == 200 {
+			t.Errorf("%s 应当被拒（拿到 200）", bad)
+		}
+	}
+}
+
+// 上游失败必须 502，且不能让 WebUI 拿到半屏数据当成功。
+func TestArtistEndpointUpstreamError(t *testing.T) {
+	hooks := recHooksOK()
+	hooks.artistPage = func(id string) (*netease.ArtistPage, error) {
+		return nil, errors.New("歌手详情失败 code=502")
+	}
+	hooks.artistSongs = func(id string, offset, limit int, order string) (*netease.ArtistSongsPage, error) {
+		return nil, errors.New("歌手曲目失败 code=502")
+	}
+	h := newRecApp(hooks).Routes()
+
+	if code, _ := doJSON(t, h, "GET", "/api/artist/6452", ""); code != 502 {
+		t.Errorf("详情上游失败应 502，实得 %d", code)
+	}
+	if code, _ := doJSON(t, h, "GET", "/api/artist/6452/songs", ""); code != 502 {
+		t.Errorf("曲目上游失败应 502，实得 %d", code)
 	}
 }
 

@@ -439,6 +439,8 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/palette/{id}", a.hPalette)
 	mux.HandleFunc("GET /api/playlist/{id}", a.hPlaylist)
 	mux.HandleFunc("GET /api/album/{id}", a.hAlbum)
+	mux.HandleFunc("GET /api/artist/{id}", a.hArtist)
+	mux.HandleFunc("GET /api/artist/{id}/songs", a.hArtistSongs)
 	mux.HandleFunc("GET /api/daily", a.hDaily)
 	mux.HandleFunc("GET /api/user/playlists", a.hUserPlaylists)
 	mux.HandleFunc("GET /api/account", a.hAccount)
@@ -754,9 +756,13 @@ func (a *App) hAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 type playReq struct {
-	Query      string  `json:"query"`
+	Query string `json:"query"`
+	// PlaylistID / AlbumID 是**真正的资源 id**，会被写回网易云的 sourceId。
+	// ArtistID 不是：网易云没有「歌手」这种可上报资源，它只会变成 source="artist:<id>"
+	// 供队列展示，绝不能进 sourceIDFromQueue 的白名单（详见那里的注释）。
 	PlaylistID string  `json:"playlist_id"`
 	AlbumID    string  `json:"album_id"`
+	ArtistID   string  `json:"artist_id"`
 	SongIDs    []int64 `json:"song_ids"`
 	Daily      bool    `json:"daily"`
 	Index      int     `json:"index"`
@@ -803,6 +809,9 @@ func decodePlayReq(r *http.Request) (playReq, error) {
 	if v := qs.Get("album_id"); v != "" && req.AlbumID == "" {
 		req.AlbumID = v
 	}
+	if v := qs.Get("artist_id"); v != "" && req.ArtistID == "" {
+		req.ArtistID = v
+	}
 	if v := qs.Get("daily"); v == "1" || v == "true" {
 		req.Daily = true
 	}
@@ -826,6 +835,16 @@ func (a *App) resolveTracks(req playReq) ([]netease.Track, string, error) {
 	case req.AlbumID != "":
 		tracks, err = a.ne.AlbumTracks(req.AlbumID)
 		source = "album:" + req.AlbumID
+	case req.ArtistID != "":
+		// 歌手用「热门曲目」当播放列表（一次上游请求带回 50 首），与详情页同源。
+		var page *netease.ArtistPage
+		if page, err = a.ne.ArtistPageOf(req.ArtistID); err == nil {
+			tracks = page.Songs
+		}
+		// 前缀只用于队列来源展示。**不要**把 "artist:" 加进 scrobble.go 的
+		// sourceIDFromQueue 白名单：网易云没有「歌手」这种可上报资源，填了就会
+		// 在「最近播放」里造出歌单假条目（playlist/album 之外都该是 0，实测过）。
+		source = "artist:" + req.ArtistID
 	case req.Daily:
 		tracks, err = a.ne.DailySongs()
 		source = "daily"
@@ -833,7 +852,7 @@ func (a *App) resolveTracks(req playReq) ([]netease.Track, string, error) {
 		tracks, err = a.ne.Search(req.Query, 20)
 		source = "search:" + req.Query
 	default:
-		return nil, "", fmt.Errorf("需要 query / playlist_id / album_id / song_ids / daily 之一")
+		return nil, "", fmt.Errorf("需要 query / playlist_id / album_id / artist_id / song_ids / daily 之一")
 	}
 	return tracks, source, err
 }
@@ -1194,7 +1213,10 @@ func (a *App) applyConfig(in config.Config) error {
 	a.cfg.Quality = in.Quality
 	if a.ne != nil {
 		a.ne.Quality = in.Quality
+		// 身份改了立刻生效：下一次取直链就用新身份（热生效，不需要重启）。
+		a.ne.SetIdentity(in.NeteaseIdentity)
 	}
+	a.cfg.NeteaseIdentity = in.NeteaseIdentity
 	a.cfg.Window = in.Window
 	a.cfg.Loop = in.Loop
 	a.cfg.PublicBase = in.PublicBase

@@ -87,6 +87,45 @@ ssh root@<speaker> '
 
 正式镜像里用 `-DMP_OBJECT_NAME='"mediaplayer"'` 编译，替换原厂二进制。
 
+## 契约回归（不需要真机）
+
+壳是**同名替换** `/usr/bin/mediaplayer`，所以方法名和参数字段名都是硬契约：少一个方法、
+改一个字段名，表现都是「某条链路静默失灵」——没报错、没日志，只有功能不见了。
+这类问题在真机上极难归因，所以做成静态回归：
+
+```bash
+cd <repo> && go test ./device/...      # 或仓库根的 make test（= go test ./...）
+```
+
+- 基线：`tests/contract/contract_stock.json`（真机 `ubus -v list mediaplayer` 抓的原厂 39 个方法）
+- 比对对象：直接解析 `src/shell.c` 的 `mp_methods[]` 与各 `pol_*` 定义，**不编译、不连设备**
+- 覆盖三层：方法集合有无缺失/新增、每个方法的参数字段名、参数类型
+
+`tests/contract/contract_test.go` 里的 `knownDivergences` 是**双向锁死**的豁免表：
+登记了但实际已修好 → 一样失败，逼着回来删记录，不让过期豁免掩盖真实状态。
+
+### 已知偏差（登记在案）
+
+| 方法 | 原厂 | 壳 | 影响 |
+|---|---|---|---|
+| `player_play_commad` | `type` | `command` | 当前无害：`h_play_command` 是空实现（只回 `code 0`，不解析参数）。一旦实现该命令就会取不到云端下发的 `type` |
+
+注意方法名本身 `commad` 是原厂的拼写错误，**它是契约的一部分，不要顺手改成 command**。
+
+### 更新基线
+
+换 ROM 或要复核基线时，在**原厂壳**上重抓。原厂二进制随时可得（p3 分区不会被刷机影响）：
+
+```bash
+mount -t squashfs -o ro /dev/nand0p3 /mnt          # 原厂 rootfs
+cp /mnt/usr/bin/mediaplayer /tmp/mp.stock && umount /mnt
+/etc/init.d/mediaplayer stop                        # stop，不是 kill（procd 会 respawn）
+/tmp/mp.stock                                       # 前台跑，另一个终端：
+# ubus -v list mediaplayer > /tmp/ubus.txt
+```
+
+用脚本把 `ubus -v list` 转成 JSON 写回 `contract_stock.json`，**别手抄**（会漏字段）。
+
 ## 当前进度
 
 - [x] 片 0：libVLC 初始化、单 URL 播放、双播放器同时输出（probe_a/probe_b 实测通过）

@@ -277,3 +277,31 @@ func TestLiveDisplayNormalizeValidate(t *testing.T) {
 		t.Fatal("未知 display 应校验失败")
 	}
 }
+
+// netease_identity 的身份枚举必须有缺省值，且拼错要报错（不能悄悄退化成别的身份）。
+func TestNeteaseIdentityNormalizeValidate(t *testing.T) {
+	cfg := validBase()
+	cfg.NeteaseIdentity = ""
+	if err := Normalize(&cfg, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.NeteaseIdentity != "pc-client" {
+		t.Fatalf("缺省身份应为 pc-client，得到 %q", cfg.NeteaseIdentity)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("缺省配置应合法：%v", err)
+	}
+
+	for _, name := range []string{"web", "android", "ios", "pc-client"} {
+		cfg.NeteaseIdentity = name
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("%q 应合法：%v", name, err)
+		}
+	}
+
+	// 大小写不同的变体不做宽容：身份是枚举，错误的值应当被拦下而不是猜。
+	cfg.NeteaseIdentity = "PC-Client"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("未知身份应校验失败")
+	}
+}

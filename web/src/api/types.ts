@@ -304,6 +304,37 @@ export interface NewAlbum {
   artist: string
 }
 
+/**
+ * 歌手详情页头信息（GET /api/artist/{id}）。
+ * 字段与后端 netease.ArtistInfo 一一对应，改动要同时看那边。
+ */
+export interface ArtistInfo {
+  id: number
+  name: string
+  pic_url: string
+  alias?: string[]
+  desc?: string
+  music_size: number
+  album_size: number
+}
+
+/** 歌手页响应：tracks 是热门曲目（与歌单/专辑同形，曲目表可直接复用），
+ *  albums 复用 NewAlbum 形状，点击跳 kind=album */
+export interface ArtistReply {
+  ok: boolean
+  artist: ArtistInfo
+  tracks: Track[]
+  albums: NewAlbum[]
+}
+
+export interface ArtistSongsReply {
+  ok: boolean
+  tracks: Track[]
+  /** 上游还有更多（决定「加载更多」按钮是否继续出现） */
+  more: boolean
+  offset: number
+}
+
 export interface SearchPlaylist {
   id: number
   name: string
@@ -409,6 +440,8 @@ export interface AppConfig {
   cookie_file: string
   cookie_key_file?: string
   quality: string
+  /** 取直链时声明的客户端身份：pc-client / android / ios / web */
+  netease_identity?: string
   window: number
   loop: string
   stream_mode: string

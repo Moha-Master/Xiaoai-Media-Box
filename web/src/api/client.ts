@@ -1,6 +1,8 @@
 import type {
   Account,
   AppConfig,
+  ArtistReply,
+  ArtistSongsReply,
   AuthStatus,
   LiveChannelsResp,
   LiveEpgResp,
@@ -107,6 +109,13 @@ export const getDaily = () => request<{ ok: boolean; tracks: Track[] }>('/api/da
 export const getPlaylists = () => request<{ ok: boolean; playlists: Playlist[] }>('/api/user/playlists')
 export const getPlaylist = (id: number | string) => request<{ ok: boolean; tracks: Track[] }>(`/api/playlist/${id}`)
 export const getAlbum = (id: number | string) => request<{ ok: boolean; tracks: Track[] }>(`/api/album/${id}`)
+/** 歌手详情：页头 + 热门曲目 + 专辑。一次请求拿全，专辑拉失败时后端给空数组而不是报错 */
+export const getArtist = (id: number | string) => request<ArtistReply>(`/api/artist/${id}`)
+/** 歌手全部曲目分页。order 只认 hot / time，其余后端一律退回 hot */
+export const getArtistSongs = (id: number | string, offset = 0, limit = 50, order: 'hot' | 'time' = 'hot') =>
+  request<ArtistSongsReply>(
+    `/api/artist/${id}/songs?offset=${offset}&limit=${limit}&order=${order}`,
+  )
 export const search = (q: string, limit = 20) =>
   request<{ ok: boolean; tracks: Track[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`)
 
@@ -145,6 +154,12 @@ export interface PlaySource {
   query?: string
   playlist_id?: string | number
   album_id?: string | number
+  /**
+   * 歌手 id。后端会解析成「该歌手的热门曲目」入队。
+   * 注意它**不会**被写进网易云播放上报的 sourceId（网易云没有「歌手」这种资源），
+   * 这是后端的硬约束，前端不需要为此做特殊处理。
+   */
+  artist_id?: string | number
   song_ids?: number[]
   daily?: boolean
   index?: number
@@ -170,6 +185,7 @@ function normalizeSource(src: PlaySource): PlaySource {
   const out: PlaySource = { ...src }
   if (src.playlist_id !== undefined) out.playlist_id = String(src.playlist_id)
   if (src.album_id !== undefined) out.album_id = String(src.album_id)
+  if (src.artist_id !== undefined) out.artist_id = String(src.artist_id)
   return out
 }
 

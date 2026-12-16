@@ -103,8 +103,17 @@ const qualityOptions = [
   { title: '超清母带 (jymaster)', value: 'jymaster' },
 ]
 
-const loopOptions = [
-  { title: '列表循环 (list)', value: 'list' },
+// 取直链时声明的客户端身份。上游按 os/appver 两个 header 判定客户端类型，
+// 只有判成客户端才按账号的畅听权益结算 VIP 曲；网页端一律只给 20-35 秒试听。
+// 默认 pc-client：与登录 jar、播放记录写回保持同一套桌面端身份。
+const identityOptions = [
+  { title: 'PC 桌面客户端 (pc-client) —— 推荐', value: 'pc-client' },
+  { title: '安卓客户端 (android)', value: 'android' },
+  { title: 'iOS 客户端 (ios)', value: 'ios' },
+  { title: '网页端 (web) —— 仅 30 秒试听', value: 'web' },
+]
+
+const loopOptions = [  { title: '列表循环 (list)', value: 'list' },
   { title: '单曲循环 (single)', value: 'single' },
   { title: '随机播放 (shuffle)', value: 'shuffle' },
   { title: '不循环 (none)', value: 'none' },
@@ -406,7 +415,19 @@ async function submitConfig() {
               item-title="title"
               item-value="value"
               density="compact"
-              hint="网易云解析时的目标音质（试听曲会被降为标准 128k）"
+              hint="网易云解析时的目标音质（畅听权益内的 VIP 曲固定给标准 128k）"
+              persistent-hint
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-select
+              v-model="form.netease_identity"
+              label="客户端身份 (netease_identity)"
+              :items="identityOptions"
+              item-title="title"
+              item-value="value"
+              density="compact"
+              hint="决定按哪一端申领播放权益；换身份会改变可播范围，改完立即生效"
               persistent-hint
             />
           </v-col>

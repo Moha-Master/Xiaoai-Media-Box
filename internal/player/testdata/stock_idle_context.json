@@ -1,0 +1,4 @@
+{
+  "code": 0,
+  "info": "{ \"status\": 0, \"volume\": 30, \"origin_volume\": 0, \"device_player_status\": { \"player_volume\": 30 }, \"player_mode\": 1, \"timed_shutoff\": 0, \"is_alarm\": 0, \"mdplay_type\": 0, \"mdplay_status\": 0 }"
+}
