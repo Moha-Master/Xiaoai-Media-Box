@@ -757,7 +757,7 @@ func (a *App) registerLive(mux *http.ServeMux) {
 // liveNotReady 是「没配置订阅 / 还没拉取成功」的统一应答。
 func (a *App) liveNotReady(w http.ResponseWriter) bool {
 	if a.liveSvc == nil {
-		writeErr(w, 409, fmt.Errorf("尚未配置电视直播订阅（设置 → 电视直播）"))
+		writeErr(w, 409, fmt.Errorf("还没有配置电视直播订阅。请在「设置 → 电视直播」中添加"))
 		return true
 	}
 	if a.liveSvc.Snapshot() == nil {
@@ -765,7 +765,7 @@ func (a *App) liveNotReady(w http.ResponseWriter) bool {
 		if msg == "" {
 			msg = "订阅还在拉取中，请稍后刷新"
 		}
-		writeErr(w, 503, fmt.Errorf("订阅还没有拉取成功：%s", msg))
+		writeErr(w, 503, fmt.Errorf("电视直播订阅拉取失败：%s", msg))
 		return true
 	}
 	return false
@@ -813,7 +813,7 @@ func (a *App) hLiveChannels(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.liveSvc == nil {
 		writeJSON(w, 200, map[string]any{"ok": true, "groups": []any{},
-			"meta": map[string]any{"loaded": false, "err": "尚未配置电视直播订阅"}})
+			"meta": map[string]any{"loaded": false, "err": "还没有配置电视直播订阅"}})
 		return
 	}
 	pl := a.liveSvc.Snapshot()
@@ -900,7 +900,7 @@ func (a *App) hLivePlay(w http.ResponseWriter, r *http.Request) {
 	}
 	ch, ok := a.liveSvc.Snapshot().Channel(req.Key)
 	if !ok {
-		writeErr(w, 404, fmt.Errorf("频道不存在（订阅可能刚刷新过，请刷新页面）"))
+		writeErr(w, 404, fmt.Errorf("找不到该频道（订阅可能刚刷新过），请刷新页面"))
 		return
 	}
 	line := 0
@@ -949,12 +949,12 @@ func (a *App) hLiveLine(w http.ResponseWriter, r *http.Request) {
 		key = req.Key
 	}
 	if key == "" {
-		writeErr(w, 409, fmt.Errorf("当前没有在播的直播频道"))
+		writeErr(w, 409, fmt.Errorf("当前没有开播的频道"))
 		return
 	}
 	ch, ok := a.liveSvc.Snapshot().Channel(key)
 	if !ok {
-		writeErr(w, 404, fmt.Errorf("频道不存在（订阅可能刚刷新过）"))
+		writeErr(w, 404, fmt.Errorf("找不到该频道（订阅可能刚刷新过）"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -977,7 +977,7 @@ func (a *App) hLiveStop(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) hLiveRefresh(w http.ResponseWriter, r *http.Request) {
 	if a.liveSvc == nil {
-		writeErr(w, 409, fmt.Errorf("尚未配置电视直播订阅"))
+		writeErr(w, 409, fmt.Errorf("还没有配置电视直播订阅"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
@@ -1003,7 +1003,7 @@ func (a *App) hLiveEpg(w http.ResponseWriter, r *http.Request) {
 	key := r.URL.Query().Get("key")
 	ch, ok := a.liveSvc.Snapshot().Channel(key)
 	if !ok {
-		writeErr(w, 404, fmt.Errorf("频道不存在"))
+		writeErr(w, 404, fmt.Errorf("找不到该频道"))
 		return
 	}
 	from := time.Now()

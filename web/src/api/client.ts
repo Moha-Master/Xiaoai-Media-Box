@@ -67,7 +67,7 @@ async function request<T>(path: string, init: RequestInit = {}, timeout = DEFAUL
     })
   } catch (e) {
     // AbortError 的原文案没用，换成看得懂的
-    throw new ApiError(0, (e as Error).name === 'AbortError' ? '请求超时，服务可能没在跑' : `网络错误：${(e as Error).message}`)
+    throw new ApiError(0, (e as Error).name === 'AbortError' ? '请求超时，请检查服务是否运行' : `网络错误：${(e as Error).message}`)
   } finally {
     clearTimeout(timer)
   }
@@ -78,7 +78,7 @@ async function request<T>(path: string, init: RequestInit = {}, timeout = DEFAUL
     try {
       body = JSON.parse(text)
     } catch {
-      throw new ApiError(res.status, `响应不是 JSON（HTTP ${res.status}）：${text.slice(0, 120)}`)
+      throw new ApiError(res.status, `服务返回了异常响应（HTTP ${res.status}），请稍后重试。`)
     }
   }
   if (!res.ok || body.ok === false) {

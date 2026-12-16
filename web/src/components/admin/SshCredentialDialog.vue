@@ -97,7 +97,7 @@ async function test() {
 
 async function save() {
   if (!props.host.trim()) {
-    err.value = '先填音箱的地址（ssh_host）'
+    err.value = '请先填写设备地址（SSH）。'
     return
   }
   if (!canSave.value) {
@@ -137,8 +137,8 @@ async function remove() {
 }
 
 function statusText(): string {
-  if (!props.speakerId) return '先保存音箱（拿到内部 id）后再设置凭据'
-  if (!existing.value) return '尚未设置'
+  if (!props.speakerId) return '请先保存音箱，再设置凭据。'
+  if (!existing.value) return '还没有设置'
   const t = existing.value.type === 'password' ? '密码' : '私钥'
   return `已设置（${t}${existing.value.username ? ' · ' + existing.value.username : ''}）`
 }
@@ -189,9 +189,9 @@ function statusText(): string {
             rows="4"
             density="compact"
             persistent-hint
-            hint="支持 OpenSSH（BEGIN OPENSSH PRIVATE KEY）与 PEM；只发给本机服务"
+            hint="支持 OpenSSH 和 PEM 格式，仅发送到本机服务。"
           />
-          <v-text-field v-model="passphrase" label="私钥口令（没有就留空）" type="password" density="compact" />
+          <v-text-field v-model="passphrase" label="私钥口令（没有可留空）" type="password" density="compact" />
         </template>
 
         <v-text-field v-else v-model="password" label="SSH 密码" type="password" density="compact" />

@@ -7,6 +7,25 @@ import (
 
 // 把 WindowPayload 的形状钉死：这三条是实测出来的硬要求（MEDIA-ARCH §7.1.2），
 // 任何一条写错都会让设备"能播但不记账"（play_song_detail/audio_meta 全空）。
+func TestWindowStartAudioID(t *testing.T) {
+	items := []WindowTrack{
+		{SongID: 469391964},
+		{SongID: 2657613721},
+	}
+	if got := WindowStartAudioID(items, 0); got != "469391964" {
+		t.Fatalf("start=0 应取第一首，得到 %q", got)
+	}
+	if got := WindowStartAudioID(items, 1); got != "2657613721" {
+		t.Fatalf("start=1 应取第二首，得到 %q", got)
+	}
+	if got := WindowStartAudioID(items, 9); got != "469391964" {
+		t.Fatalf("start 越界应回退第一首，得到 %q", got)
+	}
+	if got := WindowStartAudioID(nil, 0); got != "" {
+		t.Fatalf("空列表应返回空串，得到 %q", got)
+	}
+}
+
 func TestWindowPayloadShape(t *testing.T) {
 	items := []WindowTrack{
 		{SongID: 469391964, Duration: 323693, URL: "http://nas:8088/s/469391964"},

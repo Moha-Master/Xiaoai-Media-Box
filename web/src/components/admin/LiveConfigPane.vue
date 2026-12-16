@@ -77,7 +77,7 @@ async function save() {
       ? '配置没有改动。'
       : res.requires_restart
         ? '已保存，需重启服务以监听新端口。'
-        : '已保存并即时热生效！'
+        : '已保存并生效。'
     if (res.live_reloaded || !res.requires_restart) void player.actions.loadLive()
   } catch (e) {
     player.error = (e as Error).message
@@ -94,7 +94,7 @@ onMounted(() => {
 <template>
   <div class="live-pane">
     <v-alert type="info" variant="tonal" density="compact" class="mb-4">
-      电视直播用 m3u 订阅接入。设备直连订阅里的播放地址（需音箱可达该来源）；台标与节目单（EPG）由服务端拉取。同一频道的多条线路会自动合并。
+      电视直播通过 m3u 订阅接入。同一频道的多条线路会自动合并。
     </v-alert>
 
     <div v-if="player.liveMeta" class="mb-4">
@@ -158,7 +158,7 @@ onMounted(() => {
           color="primary"
           density="compact"
           hide-details
-          :label="form.auto_line_switch ? '探测到线路故障时自动切换（连续两次判坏才切）' : '只探测与记录故障，不自动换线'"
+          :label="form.auto_line_switch ? '连续两次探测失败后自动换线' : '只探测并记录故障，不自动换线'"
         />
         <v-text-field
           v-model.number="form.probe_seconds"
@@ -171,21 +171,20 @@ onMounted(() => {
         />
       </div>
       <div class="text-caption mb-dim mt-1">
-        服务端每间隔对当前线路源站做一次健康探测；换线只由探测结果驱动（设备状态既慢又不可信）。
-        全部线路都失败时按 30s → 1min → 2min → 5min 退避，避免与上游限流互相加码。热生效，不需要重启。
+        服务端定期探测当前线路，连续两次失败后自动换线。全部线路不可用时逐步延长重试间隔。设置保存后立即生效。
       </div>
     </div>
 
     <div class="mt-5">
-      <div class="text-subtitle-2 mb-1">播放器里频道信息怎么显示</div>
+      <div class="text-subtitle-2 mb-1">频道信息显示方式</div>
       <v-btn-toggle :model-value="form.display" mandatory density="comfortable" color="primary" divided @update:model-value="onDisplay">
         <v-btn value="channel" size="small">频道优先</v-btn>
         <v-btn value="program" size="small">节目优先</v-btn>
       </v-btn-toggle>
       <div class="text-caption mb-dim mt-2">
-        服务端持久设置（随下方「保存订阅」写入，立即生效）；WebUI 与 Home Assistant 共用同一口径。
-        <template v-if="form.display !== 'program'">当前：频道优先 —— 标题显示频道名，副标题显示分组。</template>
-        <template v-else>当前：节目优先 —— 标题显示正在播出的节目，副标题显示频道名；没有节目单时自动回退到频道口径。</template>
+        此设置保存后立即生效，WebUI 与 Home Assistant 使用相同的显示方式。
+        <template v-if="form.display !== 'program'">频道优先：标题显示频道名，副标题显示分组。</template>
+        <template v-else>节目优先：标题显示正在播出的节目，副标题显示频道名；没有节目单时显示频道名。</template>
       </div>
     </div>
 

@@ -143,7 +143,7 @@ function nextLabel(ch: LiveChannel): string {
 
     <div v-else-if="!rows.length" class="mb-ch-empty">
       <v-icon icon="$tv" size="40" class="mb-dim" />
-      <div class="mt-2">该分类下没有频道</div>
+      <div class="mt-2">该分类下还没有频道</div>
     </div>
 
     <template v-else>
@@ -168,7 +168,7 @@ function nextLabel(ch: LiveChannel): string {
         <div class="mb-ch-main min-w-0">
           <div class="mb-ch-name">
             <span class="text-truncate">{{ r.ch.name }}</span>
-            <span v-if="r.ch.key === playingKey" class="mb-ch-dot" title="正在播放" />
+            <span v-if="r.ch.key === playingKey" class="mb-ch-dot" title="正在开播" />
             <v-chip
               v-if="r.ch.lines > 1"
               size="x-small"
@@ -195,7 +195,7 @@ function nextLabel(ch: LiveChannel): string {
           size="small"
           variant="text"
           :color="r.ch.key === playingKey ? 'accent' : 'primary'"
-          title="播放该频道"
+          title="开播该频道"
           @click.stop="play(r.ch)"
         />
       </div>
@@ -204,7 +204,7 @@ function nextLabel(ch: LiveChannel): string {
 
     <template #footer>
       <v-btn block variant="tonal" color="primary" prepend-icon="$disc" @click="openNow">
-        打开播放页
+        打开直播页
       </v-btn>
     </template>
   </MediaSequencePane>

@@ -44,9 +44,9 @@ export function useNcmQrLogin(onSuccess?: () => void | Promise<void>) {
             status.value = '二维码已过期，请刷新重试'
             stop()
           } else if (res.code === 802) {
-            status.value = `已扫码 (${res.nickname || ''})，请在手机上点击确认`
+            status.value = `已扫码${res.nickname ? `（${res.nickname}）` : ''}，请在手机上确认`
           } else if (res.code === 803) {
-            status.value = '登录成功！'
+            status.value = '登录成功'
             stop()
             await onSuccess?.()
             window.setTimeout(() => {
@@ -97,7 +97,7 @@ export function useXiaomiQrLogin(onSuccess?: () => void | Promise<void>) {
         try {
           const check = await api.checkXiaomiQR(res.session_id)
           if (check.status === 'authorized') {
-            status.value = `授权成功！User ID: ${check.user_id || ''}`
+            status.value = `授权成功。用户 ID：${check.user_id || ''}`
             stop()
             await onSuccess?.()
             window.setTimeout(() => {

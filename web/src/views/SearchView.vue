@@ -134,7 +134,7 @@ function openArtist(a: SearchArtist) {
   <div class="mb-search">
     <div class="search-head">
       <div class="search-row">
-        <v-btn icon="$down" variant="text" size="large" title="返回首页" @click="go('music')" />
+        <v-btn icon="$down" variant="text" size="large" title="返回网易云音乐" @click="go('music')" />
         <v-text-field
           v-model="q"
           placeholder="搜索歌曲 / 歌单 / 歌手 / 专辑"
@@ -208,7 +208,7 @@ function openArtist(a: SearchArtist) {
             @enqueue="player.actions.enqueueSource({ song_ids: [t.id] })"
             @next="player.actions.enqueueSource({ song_ids: [t.id] }, true)"
           />
-          <div v-if="!loading && !tracks.length" class="pa-6 text-center mb-dim">没搜到相关单曲</div>
+          <div v-if="!loading && !tracks.length" class="pa-6 text-center mb-dim">还没有找到相关的单曲</div>
         </template>
 
         <!-- 歌单 -->
@@ -223,13 +223,13 @@ function openArtist(a: SearchArtist) {
               <div class="text-caption mb-dim">{{ p.track_count }} 首</div>
             </div>
           </div>
-          <div v-if="!loading && !playlists.length" class="pa-6 text-center mb-dim">没搜到相关歌单</div>
+          <div v-if="!loading && !playlists.length" class="pa-6 text-center mb-dim">还没有找到相关的歌单</div>
         </template>
 
         <!-- 歌手：点开进歌手浏览页（热门曲目 + 专辑） -->
         <template v-else-if="type === 'artist'">
           <div class="result-head">
-            <span class="text-body-medium mb-dim">“{{ searched }}”的歌手 · {{ artists.length }} 位（点开看曲目）</span>
+            <span class="text-body-medium mb-dim">“{{ searched }}”的歌手 · {{ artists.length }} 位（点开查看曲目）</span>
           </div>
           <div v-for="a in artists" :key="a.id" class="artist-row" @click="openArtist(a)">
             <v-img :src="a.pic_url" cover class="artist-avatar" />
@@ -241,7 +241,7 @@ function openArtist(a: SearchArtist) {
               <div class="text-caption mb-dim">{{ a.music_size }} 首歌 · {{ a.album_size }} 张专辑</div>
             </div>
           </div>
-          <div v-if="!loading && !artists.length" class="pa-6 text-center mb-dim">没搜到相关歌手</div>
+          <div v-if="!loading && !artists.length" class="pa-6 text-center mb-dim">还没有找到相关的歌手</div>
         </template>
 
         <!-- 专辑：点开浏览曲目，播放按钮在弹窗里 -->
@@ -258,7 +258,7 @@ function openArtist(a: SearchArtist) {
               <div class="text-caption mb-dim text-truncate">{{ a.artist || '未知歌手' }}</div>
             </div>
           </div>
-          <div v-if="!loading && !albums.length" class="pa-6 text-center mb-dim">没搜到相关专辑</div>
+          <div v-if="!loading && !albums.length" class="pa-6 text-center mb-dim">还没有找到相关的专辑</div>
         </template>
       </template>
     </div>

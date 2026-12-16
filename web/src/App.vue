@@ -36,7 +36,7 @@ const themeTip = computed(() => {
     themeMode.value === 'auto'
       ? `跟随系统（当前${theme.global.current.value.dark ? '深色' : '浅色'}）`
       : label[themeMode.value]
-  return `主题：${now}；点击切换到${label[themeNext.value]}`
+  return `当前主题：${now}，点击切换到${label[themeNext.value]}。`
 })
 
 const drawer = ref(display.mdAndUp.value)
@@ -58,7 +58,7 @@ const TITLES: Record<RouteName, string> = {
   now: '正在播放',
   live: '电视直播',
   settings: '设置',
-  device: '设备调试',
+  device: '音箱调试',
   setup: '首次配置',
 }
 // 沉浸播放页（now）是跨内容复用的公共控件：音乐/直播/空闲都由 NowView 分支渲染。
@@ -76,7 +76,7 @@ const booted = ref(false)
 /** 侧栏音箱条目的状态文本：直播 > 曲名 > 未知 > 空闲 */
 function speakerStatus(sp: Speaker): string {
   // 设备不可达优先于一切：这时 sp.current 是"最后已知"，不能当成现状报出去
-  if (sp.unreachable) return '设备离线 · 状态未知'
+  if (sp.unreachable) return '音箱离线 · 状态未知'
   // 直播态队列是空的（current 恒空），不特殊处理就会显示"绿色圆点 + 空闲"
   if (sp.live) {
     const prog = sp.live.program?.now?.title

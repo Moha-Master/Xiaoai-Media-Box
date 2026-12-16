@@ -51,7 +51,7 @@ const loadingMore = ref(false)
 let loadSeq = 0
 async function load() {
   if (!id.value) {
-    err.value = '缺少歌单/专辑/歌手 id'
+    err.value = '缺少歌单、专辑或歌手 ID。'
     tracks.value = []
     return
   }
@@ -231,10 +231,10 @@ const heroDesc = computed(() => (kind.value === 'artist' ? (artist.value?.desc |
             rounded="pill"
             prepend-icon="$plus"
             :disabled="!tracks.length"
-            title="整单加到队尾"
+            title="把全部曲目加到播放队列末尾"
             @click="enqueueAll"
           >
-            入队
+            加入队列
           </v-btn>
         </div>
       </div>
@@ -306,10 +306,10 @@ const heroDesc = computed(() => (kind.value === 'artist' ? (artist.value?.desc |
       <div class="mt-3">
         {{
           kind === 'album'
-            ? '这张专辑没有可播放的曲目'
+            ? '这张专辑还没有可播放的曲目'
             : kind === 'artist'
-              ? '这位歌手没有可播放的曲目'
-              : '这个歌单没有可播放的曲目'
+              ? '这位歌手还没有可播放的曲目'
+              : '这个歌单还没有可播放的曲目'
         }}
       </div>
     </div>

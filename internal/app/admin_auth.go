@@ -92,7 +92,7 @@ func (a *App) hAdminXiaomiDevices(w http.ResponseWriter, r *http.Request) {
 	cloud := a.getCloudClient()
 	devs, err := cloud.DeviceList(r.Context())
 	if err != nil {
-		writeErr(w, 502, fmt.Errorf("获取小米音箱设备列表失败：%w", err))
+		writeErr(w, 502, fmt.Errorf("获取小米音箱列表失败：%w", err))
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "devices": devs})

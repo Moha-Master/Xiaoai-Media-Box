@@ -322,6 +322,13 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
   `alarm_volume_apply(req_vol)` —— 消息档位 >0 用它，否则回退 `st.alarm_volume`，仍 ≤0 不动音量；
   只改 `mysoftvol`/`notifyvol`，**不落 `volume.cfg`**（持久化只由用户主动调音量的 handler 触发）；
   覆盖层结束（`overlay_finish` / `overlay_cancel`）恢复报时前的媒体音量。
+- **同一条 `player_play_resource` 里的多段 `speak` 必须按序播放**（2026-12-16 修复）：
+  实测 `alarmd` 整点报时发来的是**一条** message 里两个 `speak`（先
+  `/usr/share/common_sound/notify.opus` 叮，再 `/data/tts_cache/chime.mp3` 语音）。
+  以前逐条直接 `overlay_start`，后一条立刻 `engine_stop` 停掉前一条，叮声被吞。
+  现在同一条 message 内的多项进 `g_ovq` 队列，`status_poll` 检测到 covered 音频自然播完后
+  依次 `overlay_play_queued()`（不恢复 stash），最后一项结束才 `overlay_finish()`；
+  跨调用的语义仍是不叠加、后覆盖前（`overlay_start`/`overlay_cancel` 清空队列）。
 - **覆盖层存续期间不许向服务端漏 `status=0`**：引擎自然播完覆盖层音频会短暂报 0，而
   `status_poll` 检出 `ended` 再走恢复又有一拍延迟，这一帧 0 会让服务端误判"设备已停止"→
   重下整窗 → 当前曲从头播（3s 的 gap 窗口盖不住重开 302 直链的 2.5~4s）。现在两层防护：

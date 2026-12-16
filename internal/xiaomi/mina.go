@@ -520,6 +520,7 @@ func (p *minaPlayer) Play(ctx context.Context, url string, t netease.Track) erro
 func (p *minaPlayer) PlayWindow(ctx context.Context, items []player.WindowTrack, start int) error {
 	_, err := p.call(ctx, "mediaplayer", "player_play_music", map[string]any{
 		"music": player.WindowPayload(items), "media": p.media,
+		"startaudioid": player.WindowStartAudioID(items, start),
 	})
 	return err
 }

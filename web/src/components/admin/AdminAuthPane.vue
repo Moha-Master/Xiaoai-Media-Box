@@ -180,7 +180,7 @@ onMounted(() => {
 
         <div v-else class="py-2">
           <v-alert type="warning" variant="tonal" density="compact" class="mb-3">
-            网易云未登录。登录后可拉取你的个人歌单、红心收藏、每日推荐以及获得完整高音质取流权限。
+            网易云未登录。登录后可查看个人歌单、红心收藏和每日推荐。
           </v-alert>
           <div class="d-flex ga-2">
             <v-btn color="primary" variant="flat" prepend-icon="$qrcode" @click="openNcmQR">网易云 App 扫码登录</v-btn>
@@ -201,7 +201,7 @@ onMounted(() => {
           variant="tonal"
           :prepend-icon="xiaomiStatus?.logged_in ? '$ok' : '$warn'"
         >
-          {{ xiaomiStatus?.logged_in ? '已授权凭据' : '未登录' }}
+          {{ xiaomiStatus?.logged_in ? '已授权' : '未登录' }}
         </v-chip>
       </v-card-title>
       <v-card-text>
@@ -209,10 +209,10 @@ onMounted(() => {
           <div class="d-flex align-center justify-space-between flex-wrap ga-3">
             <div>
               <div class="text-body-medium">
-                用户 ID: <span class="mb-mono font-weight-medium">{{ xiaomiStatus.user_id || '（已加密）' }}</span>
+                用户 ID：<span class="mb-mono font-weight-medium">{{ xiaomiStatus.user_id || '（已加密）' }}</span>
               </div>
               <div class="text-caption mb-dim mb-mono">
-                绑定设备 ID: {{ xiaomiStatus.device_id }} · 上次更新: {{ fmtTime(xiaomiStatus.updated_at || 0) }}
+                绑定设备 ID：{{ xiaomiStatus.device_id }} · 上次更新：{{ fmtTime(xiaomiStatus.updated_at || 0) }}
               </div>
             </div>
 
@@ -224,7 +224,7 @@ onMounted(() => {
                 :loading="xiaomiChecking"
                 @click="doXiaomiCheck"
               >
-                体检凭据 / 刷新设备
+                检查凭据并刷新音箱列表
               </v-btn>
               <v-btn variant="tonal" size="small" prepend-icon="$qrcode" @click="openXiaomiQR">
                 重新授权
@@ -283,7 +283,7 @@ onMounted(() => {
                 </tr>
                 <tr v-if="!xiaomiDevices.length">
                   <td colspan="5" class="text-center mb-dim py-3">
-                    {{ loadingDevices ? '正在加载设备列表…' : '暂未拉取到设备列表，可点击上方「体检凭据」刷新' }}
+                    {{ loadingDevices ? '正在加载音箱列表…' : '还没有音箱列表，请点击上方按钮刷新' }}
                   </td>
                 </tr>
               </tbody>
@@ -293,10 +293,10 @@ onMounted(() => {
 
         <div v-else class="py-2">
           <v-alert type="info" variant="tonal" density="compact" class="mb-3">
-            若您的音箱选择「小米云端控制 (cloud)」，需登录小米账号获取官方 ubus 代理调用权限（免密码、免 SSH 破解）。
+            使用小米云端控制时，需要先登录小米账号。
           </v-alert>
           <v-btn color="primary" variant="flat" prepend-icon="$qrcode" @click="openXiaomiQR">
-            扫码 / 浏览器一键授权
+            扫码或打开链接授权
           </v-btn>
         </div>
       </v-card-text>

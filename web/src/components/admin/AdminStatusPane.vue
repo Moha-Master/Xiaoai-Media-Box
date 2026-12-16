@@ -109,7 +109,7 @@ loadLogs()
                   <td class="mb-mono">{{ fmtUptime(cfg.runtime.uptime_sec) }}</td>
                 </tr>
                 <tr>
-                  <td class="mb-dim">监听 / 设备直连地址</td>
+                  <td class="mb-dim">监听 / 音箱直连地址</td>
                   <td class="mb-mono">{{ cfg.runtime.listen }} · {{ cfg.runtime.public_base }}</td>
                 </tr>
                 <tr>
@@ -128,7 +128,7 @@ loadLogs()
                 重启服务
               </v-btn>
               <v-btn variant="tonal" prepend-icon="$device" @click="go('device')">
-                设备调试面板
+                音箱调试面板
               </v-btn>
               <v-btn variant="tonal" prepend-icon="$file" @click="showRaw = !showRaw">
                 {{ showRaw ? '收起原始 JSON' : '查看原始 JSON' }}
@@ -146,7 +146,7 @@ loadLogs()
           </v-card-title>
           <v-card-text>
             <div v-if="!cfg?.backups.length" class="mb-dim text-body-medium py-2">
-              暂无历史备份（首次在网页保存或回滚后自动生成）
+              还没有历史备份（首次保存或回滚后自动生成）
             </div>
             <div v-for="b in cfg?.backups || []" :key="b.name" class="mb-bak">
               <div class="min-w-0 flex-1">
@@ -180,7 +180,7 @@ loadLogs()
           </v-card-title>
           <v-card-text>
             <div class="text-caption mb-dim mb-2">共 {{ logsTotal }} 行，展示最近 {{ logs.length }} 行</div>
-            <pre class="mb-logs mb-scroll">{{ logs.join('\n') || '（暂无日志）' }}</pre>
+            <pre class="mb-logs mb-scroll">{{ logs.join('\n') || '（还没有日志）' }}</pre>
           </v-card-text>
         </v-card>
       </div>
@@ -190,7 +190,7 @@ loadLogs()
     <v-dialog :model-value="!!confirmRestore" max-width="440" @update:model-value="confirmRestore = null">
       <v-card title="确认回滚配置？" variant="flat" color="surface">
         <v-card-text>
-          确定将配置还原至备份 <code>{{ confirmRestore?.name }}</code> 吗？当前磁盘上的配置会自动留存一份新备份，回滚后需重启生效。
+          确定将配置还原至备份 <code>{{ confirmRestore?.name }}</code> 吗？当前配置会自动备份，回滚后需要重启服务。
         </v-card-text>
         <v-card-actions>
           <v-spacer />

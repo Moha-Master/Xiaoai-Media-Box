@@ -14,7 +14,7 @@ const hot = ref<string[]>([])
 const hotIdx = ref(0)
 let hotTimer: number | undefined
 const placeholder = computed(() =>
-  hot.value.length ? `大家都在搜：${hot.value[hotIdx.value]}` : '搜索歌曲、歌单、歌手',
+  hot.value.length ? `热门搜索：${hot.value[hotIdx.value]}` : '搜索歌曲、歌单、歌手',
 )
 
 function submitSearch() {
@@ -43,7 +43,7 @@ async function playFm() {
     const r = await api.getFm()
     const ids = (r.tracks || []).map((t) => t.id).filter(Boolean)
     if (!ids.length) {
-      player.error = '私人 FM 没拿到曲目，稍后再试（未登录时不可用）'
+      player.error = '私人 FM 暂时没有可用曲目，请稍后重试。'
       return
     }
     await player.actions.playSource({ song_ids: ids })
@@ -188,8 +188,7 @@ onUnmounted(() => window.clearInterval(hotTimer))
   <div class="mb-home">
     <div v-if="!player.speakers.length" class="px-4 pt-4">
       <v-alert type="warning" variant="tonal" title="还没有可用的音箱">
-        配置里 <code>speakers[]</code> 为空，或所有音箱初始化失败。去「设置」加一台，或看
-        <code>GET /api/admin/logs</code> 里的失败原因。
+        请在「设置 → 音箱」中添加一台。如果已添加，可在「设置 → 状态与调试」查看失败原因。
       </v-alert>
     </div>
 
@@ -215,12 +214,12 @@ onUnmounted(() => window.clearInterval(hotTimer))
       <button class="entry-card grad-red" :disabled="dailyBusy" @click="playDaily">
         <v-icon icon="$daily" size="32" />
         <span class="entry-title">每日推荐</span>
-        <span class="entry-sub">{{ dailyBusy ? '正在开播…' : '30 首私人订制' }}</span>
+        <span class="entry-sub">{{ dailyBusy ? '正在加载…' : '每日 30 首' }}</span>
       </button>
       <button
         class="entry-card grad-orange"
         :disabled="heartBusy"
-        title="从红心歌单出发，无限续杯"
+        title="以红心歌曲开启心动模式"
         @click="playHeart"
       >
         <v-icon icon="$hotmode" size="32" />
@@ -230,17 +229,17 @@ onUnmounted(() => window.clearInterval(hotTimer))
       <button class="entry-card grad-purple" :disabled="busyFm" @click="playFm">
         <v-icon icon="$radio" size="32" />
         <span class="entry-title">私人 FM</span>
-        <span class="entry-sub">{{ busyFm ? '拉取曲目中…' : '随机私荐电台' }}</span>
+        <span class="entry-sub">{{ busyFm ? '拉取曲目中…' : '随机推荐' }}</span>
       </button>
       <button class="entry-card grad-blue" @click="scrollTo('sec-toplist')">
         <v-icon icon="$chart" size="32" />
         <span class="entry-title">排行榜</span>
-        <span class="entry-sub">官方权威榜单</span>
+        <span class="entry-sub">官方榜单</span>
       </button>
       <button class="entry-card grad-cyan" @click="scrollTo('sec-albums')">
         <v-icon icon="$album" size="32" />
         <span class="entry-title">新碟上架</span>
-        <span class="entry-sub">最新发行抢鲜听</span>
+        <span class="entry-sub">最近发行的专辑</span>
       </button>
     </div>
 
@@ -295,8 +294,8 @@ onUnmounted(() => window.clearInterval(hotTimer))
       <div v-else-if="!player.account && !myLoading" class="my-login">
         <v-icon icon="$account" size="26" class="mb-dim" />
         <div>
-          <div class="text-body-medium">登录网易云后可看「我的歌单」</div>
-          <div class="text-caption mb-dim mt-1">当前未登录，去设置页的「账号与认证」扫码即可</div>
+          <div class="text-body-medium">登录网易云音乐后查看「我的歌单」</div>
+          <div class="text-caption mb-dim mt-1">当前未登录，可在「设置 → 网易云」中扫码登录</div>
         </div>
         <v-btn size="small" variant="tonal" color="primary" prepend-icon="$login" @click="go('settings', { tab: 'auth' })">
           去登录
@@ -344,7 +343,7 @@ onUnmounted(() => window.clearInterval(hotTimer))
           </div>
         </div>
       </div>
-      <div v-else-if="!recLoading" class="pa-4 text-center mb-dim">推荐歌单拿不到（未登录也不影响下面板块）</div>
+      <div v-else-if="!recLoading" class="pa-4 text-center mb-dim">还没有可显示的推荐歌单</div>
     </section>
 
     <!-- 排行榜 -->
@@ -372,7 +371,7 @@ onUnmounted(() => window.clearInterval(hotTimer))
     <section id="sec-albums" class="home-sec">
       <div class="sec-head">
         <h2>新碟上架</h2>
-        <span class="text-caption mb-dim">点开浏览曲目，悬停可整张播放</span>
+        <span class="text-caption mb-dim">点开浏览曲目，悬停可播放整张专辑</span>
         <v-spacer />
         <v-btn size="small" variant="text" prepend-icon="$refresh" :loading="albumLoading" @click="loadAlbums">刷新</v-btn>
       </div>

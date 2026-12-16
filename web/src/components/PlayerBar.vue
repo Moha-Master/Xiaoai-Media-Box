@@ -53,7 +53,7 @@ const liveFault = computed(() => !!live.value?.fault)
 const liveFaultInfo = computed(() => live.value?.fault_reason === 'halted')
 const liveFaultLabel = computed(() => {
   const reason = live.value?.fault_reason
-  if (reason === 'halted') return '已停止'
+  if (reason === 'halted') return '直播已停止'
   if (reason === 'all_lines_failed') return '线路全部不可用'
   return (live.value?.line_switches ?? 0) > 0 ? '线路故障，已切换' : '线路故障'
 })
@@ -252,7 +252,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
               variant="tonal"
               color="primary"
               class="ml-1"
-              title="服务端正在合并这批操作；界面先显示预测目标，确认后会自动吸附"
+              title="操作正在合并，先显示目标曲目，确认后自动同步"
             >
               {{ player.pendingNavLabel }}
             </v-chip>
@@ -272,9 +272,9 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
               variant="flat"
               color="error"
               class="ml-1"
-              title="设备主动上报静默超时：状态、进度、歌词全部冻结显示为未知，恢复上报后自动继续"
+              title="音箱上报中断，状态暂时未知"
             >
-              设备离线
+              音箱离线
             </v-chip>
             <v-chip
               v-if="!isLive && startFailed"
@@ -289,7 +289,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
           </div>
           <div class="text-caption mb-dim text-truncate">
             <template v-if="cur">{{ cur.artists }}<span v-if="cur.album"> · {{ cur.album }}</span></template>
-            <template v-else>去「首页」挑一首，或点上面的搜索</template>
+            <template v-else>去「网易云音乐」挑一首，或使用搜索</template>
           </div>
         </div>
       </div>
@@ -345,7 +345,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
                空闲态（没有当前内容）连停止 / 模式 / 清单入口一起收掉。 -->
           <div class="mb-transport-side mb-transport-side--right">
             <template v-if="isLive">
-              <v-btn icon="$stop" variant="text" size="small" title="停止看电视" @click="player.actions.stopLive()" />
+              <v-btn icon="$stop" variant="text" size="small" title="停止直播" @click="player.actions.stopLive()" />
               <!-- 故障红标：紧跟停止键（信息列放不下长文案，操作区的 title 承载细节） -->
               <v-chip
                 v-if="liveFault"
@@ -434,7 +434,7 @@ const busyPlay = computed(() => player.busy === '继续' || player.busy === '暂
             :title="player.muted ? '取消静音' : '静音'"
             @click="player.actions.toggleMute()"
           />
-          <span v-if="!player.online" class="mb-offline-dot" title="连接中断，轮询兜底中" />
+          <span v-if="!player.online" class="mb-offline-dot" title="连接中断，正在重新连接" />
         </div>
         <v-slider
           :model-value="volDraft"

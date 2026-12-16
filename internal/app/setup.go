@@ -151,7 +151,7 @@ func (a *App) hSetupFinish(w http.ResponseWriter, r *http.Request) {
 			_, ok := a.sshCreds[sp.ID]
 			a.credMu.Unlock()
 			if !ok {
-				writeErr(w, 400, fmt.Errorf("音箱 %q 缺少 SSH 凭据（控制或状态通道用到 SSH），请先上传私钥或密码", sp.Name))
+				writeErr(w, 400, fmt.Errorf("音箱「%s」还没有 SSH 凭据。请在「设置凭据」中上传私钥或填写密码。", sp.Name))
 				return
 			}
 		}
@@ -160,7 +160,7 @@ func (a *App) hSetupFinish(w http.ResponseWriter, r *http.Request) {
 	if cfg.Listen != a.cfg.Listen {
 		ln, err := net.Listen("tcp", cfg.Listen)
 		if err != nil {
-			writeErr(w, 400, fmt.Errorf("listen=%s 当前不可用：%w", cfg.Listen, err))
+			writeErr(w, 400, fmt.Errorf("监听地址 %s 当前不可用：%w", cfg.Listen, err))
 			return
 		}
 		_ = ln.Close()
@@ -190,10 +190,10 @@ func (a *App) hSetupFinish(w http.ResponseWriter, r *http.Request) {
 func checkPublicBaseReachable(base string) error {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return fmt.Errorf("public_base=%q 必须是 http(s)://主机[:端口] 形式", base)
+		return fmt.Errorf("音箱取流地址必须是 http(s)://主机[:端口] 格式")
 	}
 	if isLoopbackHostName(u.Hostname()) {
-		return fmt.Errorf("public_base=%s 是回环地址，音箱无法访问；请填这台机器的局域网地址，例如 http://192.168.1.10:8088", base)
+		return fmt.Errorf("音箱取流地址不能是回环地址，请填写这台机器的局域网地址，例如 http://192.168.1.10:8088")
 	}
 	return nil
 }

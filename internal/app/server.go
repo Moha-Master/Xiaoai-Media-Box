@@ -916,7 +916,7 @@ func (a *App) hEnqueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(tracks) == 0 {
-		writeErr(w, 404, fmt.Errorf("没有找到可加入的歌曲"))
+		writeErr(w, 404, fmt.Errorf("还没有找到可加入播放队列的曲目"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
@@ -1031,7 +1031,7 @@ func (a *App) hHotmode(w http.ResponseWriter, r *http.Request) {
 	switch seed {
 	case "", "current", "now":
 		if v.Current == nil {
-			writeErr(w, 409, fmt.Errorf("当前没有在放的歌，没法当心动种子（可以改用 seed=liked）"))
+			writeErr(w, 409, fmt.Errorf("当前没有播放中的歌曲，无法作为心动模式的种子"))
 			return
 		}
 		seedID = v.Current.ID
@@ -1055,7 +1055,7 @@ func (a *App) hHotmode(w http.ResponseWriter, r *http.Request) {
 			pool = ids
 		}
 		if len(pool) == 0 {
-			writeErr(w, 409, fmt.Errorf("「我喜欢的音乐」是空的，先收藏几首再试"))
+			writeErr(w, 409, fmt.Errorf("「我喜欢的音乐」还没有歌曲，请先收藏几首"))
 			return
 		}
 		// 红心歌单里可能混着 VIP/版权已失效的歌，随机挑一首**放得了**的
@@ -1072,7 +1072,7 @@ func (a *App) hHotmode(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !seedPlayable {
-			writeErr(w, 409, fmt.Errorf("红心歌单里没挑到能放的歌（可能都是 VIP/版权受限）"))
+			writeErr(w, 409, fmt.Errorf("红心歌曲中没有可播放的曲目"))
 			return
 		}
 	default:
@@ -1102,7 +1102,7 @@ func (a *App) hHotmode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(recs) == 0 {
-		writeErr(w, 404, fmt.Errorf("心动模式没返回可播放的推荐"))
+		writeErr(w, 404, fmt.Errorf("心动模式暂时没有找到可播放的曲目，请稍后重试"))
 		return
 	}
 
@@ -1132,7 +1132,7 @@ func (a *App) hHotmode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(tracks) == 0 {
-		writeErr(w, 404, fmt.Errorf("推荐里没有可播放的歌"))
+		writeErr(w, 404, fmt.Errorf("推荐暂时没有可播放的曲目，请稍后重试"))
 		return
 	}
 	// 种子被筛掉的话，就没有"恢复进度"这回事了
@@ -1697,7 +1697,7 @@ func (a *App) hLike(w http.ResponseWriter, r *http.Request) {
 	if id == 0 {
 		cur, _, ok := s.q.Current()
 		if !ok {
-			writeErr(w, 409, fmt.Errorf("当前没有在播的歌"))
+			writeErr(w, 409, fmt.Errorf("当前没有播放中的歌曲"))
 			return
 		}
 		id = cur.ID

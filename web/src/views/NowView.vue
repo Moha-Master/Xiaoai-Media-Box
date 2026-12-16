@@ -113,7 +113,7 @@ watch(
 )
 
 // ---- 左侧：信息与按钮 ----
-const hotBusy = computed(() => player.busy === '心动模式' || player.busy === '心动停止')
+const hotBusy = computed(() => player.busy === '心动模式' || player.busy === '退出心动模式')
 const hotOn = computed(() => !!player.hotmode?.on)
 
 // ---- 可读的列表高亮色 ----
@@ -338,7 +338,7 @@ onMounted(scrollToActive)
 onUnmounted(clearHoldTimer)
 
 const backLabel = computed(() => (isLive.value ? '回到当前节目' : '回到当前歌词'))
-const backTitle = computed(() => (isLive.value ? '返回电视直播' : '返回首页'))
+const backTitle = computed(() => (isLive.value ? '返回电视直播' : '返回网易云音乐'))
 
 // ---- 线路切换 ----
 const lineMenu = ref(false)
@@ -404,9 +404,9 @@ async function pickLine(line: number) {
                 variant="flat"
                 color="error"
                 class="ml-2"
-                title="设备主动上报静默超时，状态与进度冻结为未知"
+                title="音箱上报中断，状态暂时未知"
               >
-                设备离线 · 状态未知
+                音箱离线 · 状态未知
               </v-chip>
             </template>
           </div>
@@ -439,7 +439,7 @@ async function pickLine(line: number) {
               :icon="hotOn ? '$heartPulse' : '$hotmode'"
               variant="tonal"
               :color="hotOn ? 'error' : 'secondary'"
-              :title="hotOn ? '退出心动模式' : '以当前曲为种子无限续杯'"
+              :title="hotOn ? '退出心动模式' : '根据当前曲开启心动模式'"
               :loading="hotBusy"
               @click="toggleHotmode"
             />
@@ -452,7 +452,7 @@ async function pickLine(line: number) {
         <!-- 空闲 -->
         <div v-if="!cur" class="now-list-empty">
           <v-icon icon="$musicNote" size="40" class="mb-dim" />
-          <div class="mt-3 text-body-large">无内容</div>
+          <div class="mt-3 text-body-large">没有播放中的内容</div>
         </div>
 
         <!-- 直播节目单：只有列表，没有标题栏/按钮 -->
@@ -467,8 +467,8 @@ async function pickLine(line: number) {
           </div>
           <div v-else-if="!programs.length" class="now-list-empty">
             <v-icon icon="$time" size="40" class="mb-dim" />
-            <div class="mt-3 text-body-large">该频道暂无节目单</div>
-            <div class="text-caption mb-dim mt-1">直播照常进行，只是没有节目单可显示</div>
+            <div class="mt-3 text-body-large">这个频道还没有节目单</div>
+            <div class="text-caption mb-dim mt-1">直播仍在进行，只是没有节目单。</div>
           </div>
           <template v-else>
             <div
@@ -511,12 +511,12 @@ async function pickLine(line: number) {
         <template v-else>
           <div v-if="offline" class="now-list-empty">
             <v-icon icon="$musicNote" size="40" class="mb-dim" />
-            <div class="mt-3 text-body-large">设备离线，歌词未知</div>
-            <div class="text-caption mb-dim mt-1">音箱恢复上报后自动继续（不会拿冻结位置硬猜行号）</div>
+            <div class="mt-3 text-body-large">音箱离线，歌词未知</div>
+            <div class="text-caption mb-dim mt-1">音箱恢复上报后继续显示歌词。</div>
           </div>
           <div v-else-if="!lines.length" class="now-list-empty">
             <v-icon icon="$musicNote" size="40" class="mb-dim" />
-            <div class="mt-3 text-body-large">暂无歌词</div>
+            <div class="mt-3 text-body-large">还没有歌词</div>
             <div v-if="cur.album" class="text-caption mb-dim mt-1">专辑 · {{ cur.album }}</div>
           </div>
           <template v-else>

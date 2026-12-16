@@ -503,17 +503,34 @@ func (p *ubusSSHPlayer) Play(ctx context.Context, url string, t netease.Track) e
 	})
 }
 
+// WindowStartAudioID 返回整窗下发的 startaudioid：窗口第 start 首的 audio_id。
+//
+// 为什么不能省：`REPLACE_ALL` 时设备会优先保留旧当前曲在新列表里的位置
+// （原厂同款语义），新列表如果仍包含正在播的那首歌，设备就不重起引擎、继续播旧曲；
+// 随后上报回读会把服务端队列也对齐回旧曲（表现为「换歌单后不从新列表开头播」）。
+// 显式指定起始曲就能让设备从窗口第一首开始。start 越界或列表为空时回退到第 0 首。
+func WindowStartAudioID(items []WindowTrack, start int) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if start < 0 || start >= len(items) {
+		start = 0
+	}
+	return strconv.FormatInt(items[start].SongID, 10)
+}
+
 // PlayWindow 推整窗，走 AIVS payload 分支（`docs/MEDIA-ARCH.md` §7.1.2）。
 //
 // 为什么不是 musics[]：那个分支的 `global_id` 只有 int32 宽，网易云新歌 id 会被钳成
 // 2147483647，多首撞车后队列就跟不住；而 payload 的 `audio_id` 是字符串，64 位无压力，
 // 还能顺带上报 `cp`，回读到的 `track_list` 也是真实 id。
 //
-// 窗口是**旋转过**的（当前曲排第一），所以不需要 `startaudioid`。
+// 窗口是**旋转过**的（当前曲排第一），仍要显式带 `startaudioid`——见 WindowStartAudioID。
 func (p *ubusSSHPlayer) PlayWindow(ctx context.Context, items []WindowTrack, start int) error {
 	raw, err := json.Marshal(map[string]any{
-		"music": WindowPayload(items),
-		"media": p.media,
+		"music":        WindowPayload(items),
+		"media":        p.media,
+		"startaudioid": WindowStartAudioID(items, start),
 	})
 	if err != nil {
 		return err

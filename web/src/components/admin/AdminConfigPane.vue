@@ -115,15 +115,15 @@ async function loadSSHCreds() {
 
 function sshCredLabel() {
   const c = sshCreds.value[speakerForm.value.id]
-  if (!c) return '未设置凭据'
+  if (!c) return '还没有设置凭据'
   const who = c.username || speakerForm.value.ssh_user || 'root'
   return c.type === 'password' ? `密码 · ${who}` : `私钥 · ${who}`
 }
 
 function openSSHDialog() {
   if (!speakerForm.value.ssh_host?.trim()) {
-    speakerDialogError.value = '先填设备地址（ssh_host），再设置 SSH 凭据'
-    player.error = '先填设备地址（ssh_host），再设置 SSH 凭据'
+    speakerDialogError.value = '请先填写设备地址（SSH），再设置 SSH 凭据。'
+    player.error = '请先填写设备地址（SSH），再设置 SSH 凭据。'
     return
   }
   if (!speakerForm.value.id) {
@@ -183,10 +183,10 @@ const qualityOptions = [
 // 只有判成客户端才按账号的畅听权益结算 VIP 曲；网页端一律只给 20-35 秒试听。
 // 默认 pc-client：与登录 jar、播放记录写回保持同一套桌面端身份。
 const identityOptions = [
-  { title: 'PC 桌面客户端 (pc-client) —— 推荐', value: 'pc-client' },
+  { title: 'PC 桌面客户端 (pc-client) - 推荐', value: 'pc-client' },
   { title: '安卓客户端 (android)', value: 'android' },
   { title: 'iOS 客户端 (ios)', value: 'ios' },
-  { title: '网页端 (web) —— 仅 30 秒试听', value: 'web' },
+  { title: '网页端 (web) - VIP 曲可能无法播放', value: 'web' },
 ]
 
 const loopOptions = [  { title: '列表循环 (list)', value: 'list' },
@@ -196,13 +196,13 @@ const loopOptions = [  { title: '列表循环 (list)', value: 'list' },
 ]
 
 const streamModeOptions = [
-  { title: '302 重定向到 CDN (redirect - 推荐，NAS 零带宽消耗)', value: 'redirect' },
+  { title: '重定向到 CDN (redirect - 推荐)', value: 'redirect' },
   { title: '代理转发音频流 (proxy - 适合音箱与外网隔离环境)', value: 'proxy' },
 ]
 
 const controlOptions = [
-  { title: '小米云端控制 (cloud - 官方通道，免 SSH/免破解固件)', value: 'cloud' },
-  { title: '局域网 SSH 控制 (ssh - 直接 ubus 指令，需音箱 root)', value: 'ssh' },
+  { title: '小米云端控制 (cloud - 官方通道)', value: 'cloud' },
+  { title: '局域网 SSH 控制 (ssh - 需要音箱 root 权限)', value: 'ssh' },
 ]
 
 const runtimeOptions = [
@@ -211,10 +211,10 @@ const runtimeOptions = [
 ]
 
 const statusModeOptions = [
-  { title: '设备主动推送 (push - 需增强固件/上报脚本，毫秒级感知)', value: 'push' },
-  { title: '小米云端轮询 (cloud - 官方通道，每 60 秒稳态回读)', value: 'cloud' },
-  { title: 'SSH 定时轮询 (ssh - 传统 SSH 轮询通道)', value: 'ssh' },
-  { title: '关闭状态感知 (none - 纯本地推算计时)', value: 'none' },
+  { title: '音箱主动推送 (push - 需要增强固件或上报脚本)', value: 'push' },
+  { title: '小米云端轮询 (cloud - 每 60 秒回读状态)', value: 'cloud' },
+  { title: 'SSH 定时轮询 (ssh)', value: 'ssh' },
+  { title: '关闭状态感知 (none - 仅本地计时)', value: 'none' },
 ]
 
 watch(
@@ -287,7 +287,7 @@ function saveSpeaker() {
   sp.name = sp.name.trim()
 
   if (!sp.name) {
-    speakerDialogError.value = '必须填写音箱显示名称'
+    speakerDialogError.value = '必须填写音箱名称。'
     return
   }
   if (!sp.id) {
@@ -297,7 +297,7 @@ function saveSpeaker() {
   // 检查 ID 重复
   const duplicate = form.value.speakers.some((item, i) => i !== editingIndex.value && item.id === sp.id)
   if (duplicate) {
-    speakerDialogError.value = `音箱内部 ID 重复: ${sp.id}`
+    speakerDialogError.value = `音箱内部 ID 重复：${sp.id}`
     return
   }
 
@@ -310,18 +310,18 @@ function saveSpeaker() {
   // 只要有一根轴用到 SSH（控制或状态），就必须有地址和凭据。
   if (sp.control === 'ssh' || sp.status_mode === 'ssh') {
     if (!sp.ssh_host?.trim()) {
-      speakerDialogError.value = '当前音箱的控制或状态通道使用 SSH，但未填写设备地址 (ssh_host)'
+      speakerDialogError.value = '当前音箱的控制或状态通道使用 SSH，请填写设备地址（SSH）。'
       return
     }
     // 凭据状态严格门禁：缺凭据绝对不允许退出音箱配置
     const cred = sshCreds.value[sp.id]
     if (!cred || !cred.type) {
-      speakerDialogError.value = '当前音箱未设置 SSH 凭据（私钥或密码）。请点击下方「设置 SSH 凭据」完成设置后方可确定退出。'
+      speakerDialogError.value = '当前音箱还没有 SSH 凭据。请在下方点击「设置 SSH 凭据」完成设置。'
       return
     }
   }
   if (sp.status_mode === 'cloud' && sp.control !== 'cloud' && !sp.device_id?.trim()) {
-    speakerDialogError.value = '状态感知选了「云端轮询」但控制方式不是云端，需要填写小米 Device ID'
+    speakerDialogError.value = '状态感知选择云端轮询时，需要填写小米 Device ID。'
     return
   }
 
@@ -335,7 +335,7 @@ function saveSpeaker() {
 
 function removeSpeaker(idx: number) {
   if (form.value.speakers.length <= 1) {
-    player.error = '至少需要保留一台音箱'
+    player.error = '至少需要保留一台音箱。'
     return
   }
   form.value.speakers.splice(idx, 1)
@@ -351,33 +351,33 @@ function moveSpeaker(idx: number, delta: number) {
 async function submitConfig() {
   // 基础校验
   if (!form.value.speakers.length) {
-    player.error = '音箱列表不能为空'
+    player.error = '还没有音箱，至少添加一台。'
     return
   }
   const seenIds = new Set<string>()
   for (const sp of form.value.speakers) {
     if (!sp.id) {
-      player.error = '音箱 ID 不能为空'
+      player.error = '音箱 ID 不能为空。'
       return
     }
     if (seenIds.has(sp.id)) {
-      player.error = `音箱 ID 重复: ${sp.id}`
+      player.error = `音箱 ID 重复：${sp.id}`
       return
     }
     seenIds.add(sp.id)
     if (sp.control === 'ssh' || sp.status_mode === 'ssh') {
       if (!sp.ssh_host?.trim()) {
-        player.error = `音箱 ${sp.name} 的控制或状态通道使用 SSH，但未填写 SSH 目标主机`
+        player.error = `音箱 ${sp.name} 的控制或状态通道使用 SSH，请填写设备地址（SSH）。`
         return
       }
       const cred = sshCreds.value[sp.id]
       if (!cred || !cred.type) {
-        player.error = `音箱 ${sp.name} 未设置 SSH 凭据，请点击卡片上的「设置 SSH 凭据」设置后再保存`
+        player.error = `音箱 ${sp.name} 还没有 SSH 凭据，请在卡片上点击「设置 SSH 凭据」。`
         return
       }
     }
     if (sp.status_mode === 'cloud' && sp.control !== 'cloud' && !sp.device_id?.trim()) {
-      player.error = `音箱 ${sp.name} 的状态感知选了云端轮询，需要填写小米 Device ID`
+      player.error = `音箱 ${sp.name} 的状态感知选择了云端轮询，需要填写小米 Device ID。`
       return
     }
   }
@@ -418,9 +418,9 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-text-field
               v-model="form.public_base"
-              label="设备访问基地址 (public_base)"
+              label="音箱取流地址 (public_base)"
               density="compact"
-              hint="音箱拉取歌曲流访问的 HTTP 地址，如 http://192.168.1.10:8088"
+              hint="音箱访问音频流使用的地址，例如 http://192.168.1.10:8088"
               persistent-hint
             />
           </v-col>
@@ -433,7 +433,7 @@ async function submitConfig() {
               item-title="title"
               item-value="value"
               density="compact"
-              hint="初始播放列表模式"
+              hint="新音箱使用的默认循环模式。"
               persistent-hint
             />
           </v-col>
@@ -452,11 +452,11 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.window"
               type="number"
-              label="设备播放窗口大小 (window)"
+              label="音箱播放窗口大小 (window)"
               density="compact"
               min="1"
               max="200"
-              hint="一次下发给设备的曲目数，默认 20 首（与小爱硬件容量一致）"
+              hint="一次下发给音箱的曲目数，默认 20 首。"
               persistent-hint
             />
           </v-col>
@@ -467,7 +467,7 @@ async function submitConfig() {
               label="播放队列快照持久化 (queue_persist)"
               color="primary"
               density="compact"
-              hint="重启后自动恢复列表与进度（恢复时不自动出声）"
+              hint="重启后恢复播放队列和进度，不自动开始播放。"
               persistent-hint
             />
           </v-col>
@@ -509,7 +509,7 @@ async function submitConfig() {
           <span v-if="rights && rights.upper_limit" class="text-caption mb-dim">（已达今日上限）</span>
         </div>
         <div class="text-caption mb-dim mt-2">
-          按当前生效的客户端身份（{{ form.netease_identity }}）查询网易云「看广告免费听」权益；额度用完后 VIP 曲只会播放试听片段。
+          按当前客户端身份查询网易云「看广告免费听」权益；额度用完后 VIP 曲只提供试听片段。
         </div>
       </v-card-text>
     </v-card>
@@ -529,7 +529,7 @@ async function submitConfig() {
               item-title="title"
               item-value="value"
               density="compact"
-              hint="网易云解析时的目标音质（畅听权益内的 VIP 曲固定给标准 128k）"
+              hint="设置希望获得的最高音质；实际音质取决于歌曲和账号权益。"
               persistent-hint
             />
           </v-col>
@@ -541,7 +541,7 @@ async function submitConfig() {
               item-title="title"
               item-value="value"
               density="compact"
-              hint="决定按哪一端申领播放权益；换身份会改变可播范围，改完立即生效"
+              hint="请求网易云直链时使用的客户端身份。影响可播放的曲目与音质，保存后立即生效。"
               persistent-hint
             />
           </v-col>
@@ -559,9 +559,9 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.hotmode_extend_below"
               type="number"
-              label="心动续杯触发阈值 (hotmode_extend_below)"
+              label="心动模式追加阈值 (hotmode_extend_below)"
               density="compact"
-              hint="当前曲之后剩余歌曲不足该数值时自动追加一批推荐，0=跟随 window"
+              hint="剩余曲目不足该数量时自动追加推荐。填 0 时使用播放窗口大小。"
               persistent-hint
             />
           </v-col>
@@ -569,9 +569,9 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.hotmode_extend_max_fail"
               type="number"
-              label="心动续杯最大重试 (hotmode_extend_max_fail)"
+              label="心动模式最大重试次数 (hotmode_extend_max_fail)"
               density="compact"
-              hint="推荐 API 连续失败达此前缀次后退出续杯，默认 3"
+              hint="推荐接口连续失败达到该次数后停止心动模式，默认 3 次。"
               persistent-hint
             />
           </v-col>
@@ -582,7 +582,7 @@ async function submitConfig() {
               label="写回播放记录 (scrobble)"
               color="primary"
               density="compact"
-              hint="把真实播放写入网易云「最近播放 / 听歌排行」；走桌面客户端 NCBL 通道，非官方接口"
+              hint="将播放记录写入网易云「最近播放 / 听歌排行」。"
               persistent-hint
             />
           </v-col>
@@ -594,7 +594,7 @@ async function submitConfig() {
               density="compact"
               min="1"
               max="3600"
-              hint="不足该时长的切歌/试听不计入，默认 30 秒（网易云的计数口径）；整首不足该时长的按完整播完算"
+              hint="播放达到该时长后计入记录，默认 30 秒。"
               persistent-hint
             />
           </v-col>
@@ -637,7 +637,7 @@ async function submitConfig() {
                       云端通道 · {{ sp.device_id || '（自动匹配在线音箱）' }} · 通道: {{ sp.media || 'app_ios' }}
                     </span>
                     <span v-else-if="sp.control === 'ssh'">
-                      SSH 局域网 · 目标: {{ sp.ssh_host || '—' }} · 通道: {{ sp.media || 'common' }}
+                      SSH 局域网 · 目标：{{ sp.ssh_host || '—' }} · 通道：{{ sp.media || 'common' }}
                     </span>
                     <span v-else>
                       虚拟模式 (noop)
@@ -648,7 +648,7 @@ async function submitConfig() {
                       class="ml-1"
                       :color="sp.status_mode === 'push' ? 'accent' : sp.status_mode === 'none' ? 'surface-variant' : 'primary'"
                     >
-                      {{ sp.status_mode === 'push' ? '主动推送' : sp.status_mode === 'none' ? '关闭回读' : sp.status_mode === 'ssh' ? 'SSH轮询' : '云端轮询' }}
+                      {{ sp.status_mode === 'push' ? '主动推送' : sp.status_mode === 'none' ? '关闭回读' : sp.status_mode === 'ssh' ? 'SSH 轮询' : '云端轮询' }}
                     </v-chip>
                   </div>
                 </div>
@@ -685,7 +685,7 @@ async function submitConfig() {
       <span v-if="adminDraftDirty" class="text-caption" style="color: rgb(var(--v-theme-warning))">
         有未保存的改动
       </span>
-      <span class="text-caption mb-dim">保存会写入全部分栏；除修改监听地址外均即时热生效</span>
+      <span class="text-caption mb-dim">保存会提交全部分栏的配置。修改监听地址后需要重启服务。</span>
       <v-btn color="primary" variant="flat" size="large" prepend-icon="$ok" :loading="saving" @click="submitConfig">
         保存配置
       </v-btn>
@@ -712,7 +712,7 @@ async function submitConfig() {
                 v-model="speakerForm.id"
                 label="内部 ID（一般不用改）"
                 density="compact"
-                hint="自动生成的内部标识，仅 HA 与快照文件名使用"
+                hint="自动生成，用于 HA 集成和快照文件名。"
                 persistent-hint
               />
             </v-col>
@@ -734,7 +734,7 @@ async function submitConfig() {
                 item-title="title"
                 item-value="value"
                 density="compact"
-                hint="设备上跑的是什么固件；增强固件才支持增量加歌"
+                hint="音箱上运行的固件类型。增强固件支持增量加歌。"
                 persistent-hint
               />
             </v-col>
@@ -746,7 +746,7 @@ async function submitConfig() {
                 item-title="title"
                 item-value="value"
                 density="compact"
-                hint="指令走哪条路：小米云 / 局域网 SSH"
+                hint="控制指令通过小米云端或局域网 SSH 下发。"
                 persistent-hint
               />
             </v-col>
@@ -761,13 +761,13 @@ async function submitConfig() {
                 density="compact"
                 :hint="speakerForm.status_mode === 'push'
                   ? (speakerForm.runtime === 'enhanced'
-                      ? '增强壳自带内置上报，免轮询、机身按键当拍跟手；需在音箱填 /data/etc/mediaplayer_shell.conf 的 report_url / report_token（值不要加引号），该 conf 同时开启窗口主动拉取；缺失时固件会退回 shell 脚本'
-                      : '原厂壳不会自己推，靠音箱端运行 scripts/state_reporter.sh，免轮询、机身按键 1~2s 跟手；配置在 /data/etc/state_reporter.conf')
+                      ? '增强固件内置状态上报。请在音箱的 /data/etc/mediaplayer_shell.conf 中填写 report_url 和 report_token。'
+                      : '原厂固件需要在音箱上运行 scripts/state_reporter.sh，配置位于 /data/etc/state_reporter.conf。')
                   : speakerForm.status_mode === 'cloud'
-                  ? '通过小米云端回读（每 60 秒稳态；刚操作过会临时加密到 5 秒）'
+                  ? '通过小米云端每 60 秒回读一次状态。'
                   : speakerForm.status_mode === 'ssh'
-                  ? '服务端定时通过 SSH 发起 ubus 轮询（需要 ssh_host 与凭据）'
-                  : '彻底关闭状态感知，仅依赖服务端本地计时'"
+                  ? '通过 SSH 定时回读状态，需要填写设备地址（SSH）和凭据。'
+                  : '关闭状态回读，仅按服务端本地计时估算。'"
                 persistent-hint
               />
             </v-col>
@@ -783,7 +783,7 @@ async function submitConfig() {
                   item-value="value"
                   :return-object="false"
                   density="compact"
-                  hint="可从下拉列表选择名下音箱，或直接粘贴 UUID；留空在只有 1 台在线时自动选"
+                  hint="可从列表选择名下音箱，或直接填写 UUID。留空时自动选择唯一在线的音箱。"
                   persistent-hint
                   :loading="loadingDevices"
                 >
@@ -833,7 +833,7 @@ async function submitConfig() {
                   </v-btn>
                 </div>
                 <div class="text-caption mb-dim mt-1">
-                  私钥/密码加密保存在服务端 ssh.json，不再使用磁盘上的 ssh_key 路径
+                  私钥和密码加密保存在服务端，不会写入配置文件。
                 </div>
               </v-col>
               <v-col cols="12" md="4">
@@ -877,7 +877,7 @@ async function submitConfig() {
                   label="整窗下发 (use_window)"
                   color="primary"
                   density="compact"
-                  hint="开启后一次下发整组播放列表（推荐开启）"
+                  hint="开启后一次下发整组曲目。默认开启。"
                   persistent-hint
                 />
               </v-col>
@@ -889,10 +889,10 @@ async function submitConfig() {
                   density="compact"
                   :disabled="speakerForm.status_mode === 'push' || speakerForm.status_mode === 'none'"
                   :hint="speakerForm.status_mode === 'push'
-                    ? '主动推送模式下无需配置回读间隔（由音箱心跳保活）'
+                    ? '主动推送模式由音箱心跳保活，无需回读。'
                     : speakerForm.status_mode === 'none'
-                    ? '已关闭回读'
-                    : '0=跟随通道默认 (60s)，-1=彻底关闭探测'"
+                    ? '状态回读已关闭。'
+                    : '填 0 使用通道默认间隔 60 秒；填 -1 关闭探测。'"
                   persistent-hint
                 />
               </v-col>
@@ -902,7 +902,7 @@ async function submitConfig() {
                   type="number"
                   label="操作后加密回读间隔秒数 (poll_burst)"
                   density="compact"
-                  hint="0=默认 5 秒；仅轮询模式生效"
+                  hint="填 0 使用默认值 5 秒。仅轮询模式生效。"
                   persistent-hint
                 />
               </v-col>
@@ -912,7 +912,7 @@ async function submitConfig() {
                   type="number"
                   label="加密回读轮数 (poll_rounds)"
                   density="compact"
-                  hint="0=默认 3 轮；仅轮询模式生效"
+                  hint="填 0 使用默认值 3 轮。仅轮询模式生效。"
                   persistent-hint
                 />
               </v-col>
@@ -922,17 +922,17 @@ async function submitConfig() {
               <template v-if="speakerForm.status_mode === 'push'">
                 <v-col cols="12">
                   <div class="text-caption mb-dim">
-                    设备上报节奏（需与音箱 <code>/data/etc/state_reporter.conf</code> 一致；静默阈值由心跳推出 =
-                    max(3×播放心跳, 2×空闲心跳)）
+                    音箱上报节奏需与 <code>/data/etc/state_reporter.conf</code> 一致。静默判离线阈值按
+                    max(3×播放心跳, 2×空闲心跳) 计算。
                   </div>
                 </v-col>
                 <v-col cols="12" md="6">
                   <v-text-field
                     v-model.number="speakerForm.report_interval"
                     type="number"
-                    label="daemon 采样间隔秒数 (report_interval)"
+                    label="上报脚本采样间隔秒数 (report_interval)"
                     density="compact"
-                    hint="0=默认 5 秒"
+                    hint="填 0 使用默认值 5 秒。"
                     persistent-hint
                   />
                 </v-col>
@@ -942,7 +942,7 @@ async function submitConfig() {
                     type="number"
                     label="播放中心跳秒数 (report_hb_play)"
                     density="compact"
-                    hint="0=默认 15 秒"
+                    hint="填 0 使用默认值 15 秒。"
                     persistent-hint
                   />
                 </v-col>
@@ -952,7 +952,7 @@ async function submitConfig() {
                     type="number"
                     label="暂停/空闲心跳秒数 (report_hb_idle)"
                     density="compact"
-                    hint="0=默认 30 秒"
+                    hint="填 0 使用默认值 30 秒。"
                     persistent-hint
                   />
                 </v-col>
@@ -962,7 +962,7 @@ async function submitConfig() {
                     type="number"
                     label="位置异常容差毫秒 (report_seek_tol_ms)"
                     density="compact"
-                    hint="0=默认 8000；seek 复核的允许偏差"
+                    hint="填 0 使用默认值 8 秒。用于校正位置偏差。"
                     persistent-hint
                   />
                 </v-col>

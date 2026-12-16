@@ -91,7 +91,7 @@ function nudge(i: number, delta: number) {
   <MediaSequencePane closable :open="open" @close="emit('close')">
     <template #head>
       <v-icon icon="$queue" size="18" class="mb-dim" />
-      <span class="text-body-large font-weight-medium">播放列表</span>
+      <span class="text-body-large font-weight-medium">播放队列</span>
       <span class="text-caption mb-dim mb-mono">{{ total }} 首</span>
       <v-chip v-if="player.queue?.shuffle" size="x-small" variant="tonal" color="primary">随机</v-chip>
       <v-chip v-if="player.hotmode?.on" size="x-small" variant="tonal" color="error" prepend-icon="$heartPulse">
@@ -103,9 +103,9 @@ function nudge(i: number, delta: number) {
         variant="tonal"
         color="secondary"
         prepend-icon="$heartPulse"
-        :title="`心动已停止：${player.hotmode.stop_reason}`"
+        :title="`心动模式已停止：${player.hotmode.stop_reason}`"
       >
-        心动已停止
+        心动模式已停止
       </v-chip>
     </template>
 
@@ -127,7 +127,7 @@ function nudge(i: number, delta: number) {
 
     <div ref="listEl" class="mb-queue">
     <v-alert v-if="!total" type="info" variant="tonal" density="compact" class="ma-3">
-      队列是空的。去「发现」里点歌单 / 每日推荐，或者用心动模式 ♾
+      还没有曲目。去「网易云音乐」选择歌曲或歌单。
     </v-alert>
 
     <div
@@ -187,7 +187,7 @@ function nudge(i: number, delta: number) {
           size="x-small"
           variant="text"
           color="error"
-          title="从队列删除"
+          title="从播放队列删除"
           @click.stop="player.actions.removeAt(i)"
         />
       </div>

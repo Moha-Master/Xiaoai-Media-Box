@@ -75,7 +75,7 @@ func (a *App) hQueueRemove(w http.ResponseWriter, r *http.Request) {
 	wasPlaying := s.q.View(0).Playing
 	removed, _, currentRemoved, ok := s.q.RemoveAt(req.Index)
 	if !ok {
-		writeErr(w, 400, fmt.Errorf("队列为空或下标越界（index=%d）", req.Index))
+		writeErr(w, 400, fmt.Errorf("播放队列已变化，请刷新后再试"))
 		return
 	}
 	// 删除已播部分不影响设备未来播放；删除当前曲由 applyQueueEdit 走立即重推。
@@ -118,7 +118,7 @@ func (a *App) hQueueMove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.From < 0 || req.From >= s.q.Len() || req.To < 0 || req.To >= s.q.Len() {
-		writeErr(w, 400, fmt.Errorf("下标越界（from=%d to=%d，队列 %d 首）", req.From, req.To, s.q.Len()))
+		writeErr(w, 400, fmt.Errorf("播放队列已变化，请刷新后再试"))
 		return
 	}
 
@@ -127,7 +127,7 @@ func (a *App) hQueueMove(w http.ResponseWriter, r *http.Request) {
 	posBefore := s.q.PositionMs()
 	wasPlaying := s.q.View(0).Playing
 	if _, ok := s.q.MoveAt(req.From, req.To); !ok {
-		writeErr(w, 400, fmt.Errorf("移动失败（from=%d to=%d）", req.From, req.To))
+		writeErr(w, 400, fmt.Errorf("排序失败，请刷新后重试"))
 		return
 	}
 	// 只动已播部分（from/to 都在当前曲之前）对设备没有影响；

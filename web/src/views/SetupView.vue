@@ -123,7 +123,7 @@ const runtimeOptions = [
 ]
 
 const statusModeOptions = [
-  { title: '设备主动推送', value: 'push' },
+  { title: '音箱主动推送', value: 'push' },
   { title: '小米云端轮询', value: 'cloud' },
   { title: 'SSH 轮询', value: 'ssh' },
 ]
@@ -149,7 +149,7 @@ async function loadCreds() {
 
 function openSSH(sp: SpeakerConfig) {
   if (!sp.ssh_host?.trim()) {
-    err.value = '先填 SSH 地址（如 192.168.1.201）'
+    err.value = '请先填写设备地址（SSH），例如 192.168.1.201'
     return
   }
   sshTarget.value = sp
@@ -158,7 +158,7 @@ function openSSH(sp: SpeakerConfig) {
 
 function credLabel(sp: SpeakerConfig) {
   const c = sshCreds.value[sp.id]
-  if (!c) return '未设置凭据'
+  if (!c) return '还没有设置凭据'
   const who = c.username || sp.ssh_user || 'root'
   return c.type === 'password' ? `密码 · ${who}` : `私钥 · ${who}`
 }
@@ -190,9 +190,9 @@ function isLoopback(base: string) {
 }
 
 function baseProblem(base: string): string {
-  if (!base.trim()) return '请填写设备能访问到的地址'
-  if (!/^https?:\/\//.test(base.trim())) return 'public_base 必须以 http:// 或 https:// 开头'
-  if (isLoopback(base)) return '不能填回环地址：音箱访问不到 127.0.0.1，请填这台机器的局域网地址'
+  if (!base.trim()) return '请填写音箱能访问到的地址'
+  if (!/^https?:\/\//.test(base.trim())) return '地址必须以 http:// 或 https:// 开头'
+  if (isLoopback(base)) return '请填写音箱可访问的局域网地址，不要使用回环地址'
   return ''
 }
 
@@ -202,14 +202,14 @@ function speakersProblem(): string {
     if (!sp.name?.trim()) return '每台音箱都要填名称'
     if (sp.control === 'ssh' || sp.status_mode === 'ssh') {
       if (!sp.ssh_host?.trim()) {
-        return `「${sp.name}」的控制或状态通道使用 SSH，必须填设备地址（如 192.168.1.201）`
+        return `「${sp.name}」的控制或状态通道使用 SSH，请填写设备地址（SSH），例如 192.168.1.201。`
       }
       if (!sshCreds.value[sp.id]) {
         return `「${sp.name}」还没有 SSH 凭据：点「设置凭据」上传私钥或填密码（会先测试连通性）`
       }
     }
     if (sp.status_mode === 'cloud' && sp.control !== 'cloud' && !sp.device_id?.trim()) {
-      return `「${sp.name}」的状态感知选了云端轮询，需要选择或填写小米云端设备`
+      return `「${sp.name}」的状态感知选了云端轮询，需要选择或填写小米云端音箱`
     }
   }
   // 云端（控制或状态）需要小米凭据：否则服务重启时 CheckCloudReady 会直接退出。
@@ -217,7 +217,7 @@ function speakersProblem(): string {
     speakers.value.some((s) => s.control === 'cloud' || s.status_mode === 'cloud') &&
     !xiaomiLoggedIn.value
   ) {
-    return '有音箱使用小米云端（控制或状态），需要先登录小米账号（否则服务重启后会启动失败）'
+    return '使用小米云端通道时，需要先登录小米账号，否则服务重启会失败。'
   }
   return ''
 }
@@ -378,7 +378,7 @@ onMounted(async () => {
               label="监听地址 (listen)"
               density="compact"
               persistent-hint
-              hint="本服务在哪个端口接受连接；浏览器和反向代理都连这里。改端口后向导会自动跳转"
+              hint="浏览器和反向代理通过此地址访问服务。修改端口后，向导会自动跳转到新地址。"
             />
             <div class="d-flex align-center ga-2 mt-2">
               <v-btn size="small" variant="tonal" :loading="probeState.checking" @click="doProbe">
@@ -400,12 +400,11 @@ onMounted(async () => {
             label="音箱取流地址 (public_base)"
             density="compact"
             persistent-hint
-            :hint="`音箱实际请求的是 ${form.public_base || '<这里填的地址>'}/s/<songID>`"
+            hint="音箱从该地址获取音频。"
           />
           <v-alert type="info" variant="tonal" density="compact">
-            这个地址是给<strong>音箱</strong>用的，必须是音箱能访问到的位置：直连填
-            <code>http://&lt;本机局域网IP&gt;:端口</code>；走反向代理填对外域名（如
-            <code>https://music.example.com</code>）。填 127.0.0.1 一定会播放失败。
+            这个地址必须由<strong>音箱</strong>访问。直连时填本机局域网地址；通过反向代理时填对外域名（如
+            <code>https://music.example.com</code>）。不要填回环地址。
           </v-alert>
 
           <v-select
@@ -413,12 +412,12 @@ onMounted(async () => {
             :items="[
               { title: '标准 (standard)', value: 'standard' },
               { title: '较高 (higher)', value: 'higher' },
-              { title: '极高 (exhigh，推荐)', value: 'exhigh' },
+              { title: '极高 (exhigh)', value: 'exhigh' },
               { title: '无损 (lossless，需会员)', value: 'lossless' },
             ]"
             label="音质"
             density="compact"
-            hint="试听曲会被服务端降到 128k，这是上游行为"
+            hint="实际音质取决于歌曲和账号权益。"
             persistent-hint
           />
         </v-card-text>
@@ -435,7 +434,7 @@ onMounted(async () => {
         </v-card-title>
         <v-card-text class="d-flex flex-column ga-4">
           <v-alert v-if="ncmLoggedIn" type="success" variant="tonal" density="compact">
-            已登录。可以继续下一步；需要换号就在设置页重新扫码。
+            已登录，可以继续下一步。
           </v-alert>
 
           <template v-else>
@@ -443,14 +442,14 @@ onMounted(async () => {
               <v-btn color="primary" variant="flat" prepend-icon="$qrcode" @click="openNcmQR">
                 用网易云 App 扫码登录
               </v-btn>
-              <span class="text-caption mb-dim">扫码后手机点确认，通常 3 秒内完成</span>
+              <span class="text-caption mb-dim">扫码后请在手机上确认。</span>
             </div>
             <div v-if="ncmImage" class="bg-white pa-2 rounded-lg" style="width: fit-content">
               <img :src="ncmImage" width="220" height="220" alt="网易云登录二维码" style="display: block" />
             </div>
             <div v-if="ncmStatus" class="text-caption">{{ ncmStatus }}</div>
             <v-alert type="warning" variant="tonal" density="compact">
-              不登录也能继续，但完成配置后无法播放网易云音乐（设置页可随时补登录）。
+              不登录也能完成配置，但无法播放网易云音乐。可在设置页补充登录。
             </v-alert>
           </template>
         </v-card-text>
@@ -468,11 +467,11 @@ onMounted(async () => {
             density="compact"
             class="d-flex align-center flex-wrap ga-3"
           >
-            <span>原厂音箱走云端通道，需要小米账号授权（刷机音箱可用 SSH，不需要）。</span>
+            <span>使用云端通道的原厂音箱需要小米账号授权。刷机音箱可使用 SSH。</span>
             <v-btn size="small" variant="tonal" prepend-icon="$qrcode" @click="openXiaomiQR">登录小米账号</v-btn>
           </v-alert>
           <v-alert v-else type="success" variant="tonal" density="compact">
-            小米账号已授权，可选 {{ xiaomiDevices.length }} 台云端设备。
+            小米账号已授权，可以选择 {{ xiaomiDevices.length }} 台云端音箱。
           </v-alert>
 
           <div v-for="(sp, i) in speakers" :key="i" class="setup-speaker">
@@ -484,7 +483,7 @@ onMounted(async () => {
             </div>
             <v-row dense>
               <v-col cols="12" md="4">
-                <v-text-field v-model="sp.name" label="名称（显示用）" density="compact" />
+                <v-text-field v-model="sp.name" label="名称" density="compact" />
               </v-col>
               <v-col cols="12" md="2">
                 <v-select
@@ -512,14 +511,14 @@ onMounted(async () => {
                   :items="statusModeOptions"
                   label="状态感知"
                   density="compact"
-                  :hint="sp.status_mode === 'push' && sp.runtime !== 'enhanced' ? '需在设备上安装上报脚本' : undefined"
+                  :hint="sp.status_mode === 'push' && sp.runtime !== 'enhanced' ? '需在音箱上安装上报脚本' : undefined"
                 />
               </v-col>
               <template v-if="sp.control === 'ssh' || sp.status_mode === 'ssh'">
                 <v-col cols="12" md="4">
                   <v-text-field
                     v-model="sp.ssh_host"
-                    label="设备地址"
+                    label="设备地址（SSH）"
                     placeholder="192.168.1.201"
                     density="compact"
                     persistent-hint
@@ -544,10 +543,10 @@ onMounted(async () => {
                 <v-combobox
                   v-model="sp.device_id"
                   :items="xiaomiChoices"
-                  label="云端设备"
+                  label="云端音箱"
                   density="compact"
                   :loading="loadingDevices"
-                  hint="登录小米后自动列出；留空则由服务端自动选在线设备"
+                  hint="登录小米后自动列出在线音箱。留空时自动选择一台在线音箱。"
                   persistent-hint
                 />
               </v-col>
@@ -591,7 +590,7 @@ onMounted(async () => {
             </span>
           </div>
           <v-alert type="info" variant="tonal" density="compact">
-            点击「开始使用」会写入配置并<strong>自动重启</strong>服务（约 1~2 秒）。如果改了监听端口，页面会自动跳到新地址。
+            开始使用后会保存配置并<strong>重启</strong>服务。如果修改了监听端口，页面会跳转到新地址。
           </v-alert>
         </v-card-text>
       </v-card>
@@ -602,7 +601,7 @@ onMounted(async () => {
           <template v-if="!restartMsg">
             <v-progress-circular indeterminate color="primary" size="48" />
             <div>配置已保存，正在重启服务…</div>
-            <div class="text-caption mb-dim">完成后会自动进入首页</div>
+            <div class="text-caption mb-dim">完成后进入网易云音乐</div>
           </template>
           <template v-else>
             <v-icon icon="$warn" color="warning" size="42" />

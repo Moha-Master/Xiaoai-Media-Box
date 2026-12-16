@@ -37,7 +37,7 @@ async function savePassword() {
   try {
     await auth.setPassword(pwdNew.value, pwdCurrent.value)
     pwdDialog.value = false
-    note.value = '访问密码已更新；其它设备上的登录已全部失效，HA / daemon 需要同步改密码'
+    note.value = '访问密码已更新。其他客户端需要重新登录，HA 集成与音箱端守护进程需要同步更新密码。'
   } catch (e) {
     pwdError.value = (e as Error).message
   } finally {
@@ -69,14 +69,14 @@ async function doLogout() {
       </div>
       <div v-if="auth.noPassword" class="text-body-medium">
         服务以 <code>-no-password</code> 启动：WebUI 与所有接口都不需要认证。
-        请确认这台机器只暴露在可信网络（或有反代认证）之后；去掉该启动参数并重启即可恢复。
+        请只在可信网络中使用，或配置反向代理认证。去掉该启动参数并重启即可恢复。
       </div>
       <template v-else>
         <div class="text-body-medium">
           密码保存在 <code>auth.json</code>（AES-256-GCM，0600），登录状态保持 30 天。
         </div>
         <div class="text-caption mb-dim">
-          HA 集成与设备 daemon 使用 <code>Authorization: Bearer &lt;密码&gt;</code> 访问接口；
+          HA 集成与音箱端守护进程使用 <code>Authorization: Bearer &lt;密码&gt;</code> 访问接口；
           改密码后它们需要同步更新。
         </div>
         <div class="d-flex align-center ga-2 flex-wrap">
@@ -105,7 +105,7 @@ async function doLogout() {
         <v-text-field v-model="pwdConfirm" label="再输入一次新密码" type="password" density="compact" />
         <v-alert v-if="pwdError" type="error" variant="tonal" density="compact">{{ pwdError }}</v-alert>
         <div class="text-caption mb-dim">
-          保存后所有已登录设备都会退出（会话密钥轮换），需要用新密码重新登录。
+          保存后所有已登录客户端都会退出，需要用新密码重新登录。
         </div>
       </v-card-text>
       <v-card-actions>

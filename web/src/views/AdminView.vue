@@ -55,7 +55,7 @@ async function doRestart() {
   confirmRestart.value = false
   try {
     await api.adminRestart()
-    restartSuccessNote.value = '已触发原地自重启（PID 保持不变），各音箱状态已先行落盘。'
+    restartSuccessNote.value = '已请求重启服务，音箱状态已保存。'
     setTimeout(() => {
       load()
       restartSuccessNote.value = ''
@@ -71,7 +71,7 @@ function onConfigSaved(reply: AdminPutReply) {
   if (reply.requires_restart) {
     confirmRestart.value = true
   } else {
-    restartSuccessNote.value = '配置已保存并即时热生效，服务未中断！'
+    restartSuccessNote.value = '配置已保存并生效，服务未中断。'
     setTimeout(() => {
       restartSuccessNote.value = ''
     }, 3500)
@@ -171,15 +171,11 @@ load()
             density="compact"
             class="mb-3"
           >
-            这些 SSH 音箱还没有凭据：<strong>{{ missingCreds.join('、') }}</strong>。
-            现在重启会直接失败（服务不再自动降级为 noop）。请先关闭此对话框，在音箱卡片上
-            「设置 SSH 凭据」后再重启。
+            这些音箱还没有 SSH 凭据：<strong>{{ missingCreds.join('、') }}</strong>。
+            请在「音箱」中填写凭据后再重启。
           </v-alert>
           <p class="mb-2">
-            监听地址（端口）需要在服务启动期完成 TCP 绑定，需要重启服务以监听新地址。
-          </p>
-          <p class="text-caption mb-dim mb-0">
-            重启走 <code>syscall.Exec</code> 原地替换：PID 不变，systemd 无感，根 context 会先取消并完整刷写播放队列快照。
+            修改监听地址后需要重启服务才能生效。
           </p>
         </v-card-text>
         <v-card-actions>

@@ -72,7 +72,7 @@ function createPlayerStore() {
     return {
       id: 0,
       name: ext.label || '外部内容',
-      artists: ext.source && ext.source !== 'unknown' ? `音箱外部播放 (${ext.source})` : '音箱外部播放',
+      artists: ext.source && ext.source !== 'unknown' ? `音箱外部播放（${ext.source}）` : '音箱外部播放',
       album: ext.audio_id ? `ID: ${ext.audio_id}` : '',
       cover: '',
       duration_ms: 0,
@@ -466,7 +466,7 @@ function createPlayerStore() {
   const pendingNavLabel = computed(() => {
     const o = optimistic.value
     if (!o) return ''
-    if (o.kind === 'play') return '正在打开…'
+    if (o.kind === 'play') return '正在播放…'
     if (o.kind === 'live') return '换台中…'
     if (o.jump != null) return `切换中 · 第 ${o.jump + 1} 首`
     if (o.delta > 0) return `切换中 · +${o.delta}`
@@ -550,11 +550,11 @@ function createPlayerStore() {
       armOptimisticTimeout()
       return sendIntent(() => api.play(src, speakerId.value))
     },
-    enqueueSource: (src: api.PlaySource, nextNow = false) => act('添加队列', () => api.enqueue(src, nextNow, speakerId.value)),
+    enqueueSource: (src: api.PlaySource, nextNow = false) => act('加入播放队列', () => api.enqueue(src, nextNow, speakerId.value)),
     startHotmode: (seed: 'current' | 'liked' | string) => act('心动模式', () => api.hotmode(seed, speakerId.value)),
-    stopHotmode: () => act('心动停止', () => api.hotmodeStop(speakerId.value)),
+    stopHotmode: () => act('退出心动模式', () => api.hotmodeStop(speakerId.value)),
     removeAt: (i: number) => act('删除', () => api.removeTrack(i, speakerId.value)),
-    clear: () => act('清空', () => api.clearQueue(speakerId.value)),
+    clear: () => act('清空播放队列', () => api.clearQueue(speakerId.value)),
     moveTo: (from: number, to: number) => act('排序', () => api.moveTrack(from, to, speakerId.value)),
     setAlarmVolume: (v: number) => act('闹钟音量', () => api.setAlarmVolume(v, speakerId.value), { resync: false }),
 

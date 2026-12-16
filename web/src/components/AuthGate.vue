@@ -90,7 +90,7 @@ async function submit() {
             autofocus
             density="comfortable"
             hide-details
-            :hint="`至少 ${MinPasswordLen} 个字符；请记牢，忘记后只能删掉工作目录里的 auth.json 重置`"
+            :hint="`至少 ${MinPasswordLen} 个字符。忘记后需删除工作目录中的 auth.json 重置。`"
             persistent-hint
           />
           <v-text-field
@@ -123,13 +123,13 @@ async function submit() {
 
         <div class="text-caption mb-dim text-center">
           密码使用 AES-256-GCM 加密保存在本机（<code>auth.json</code>）；<br />
-          登录状态默认保持 30 天，改密码会让所有设备重新登录。
+          登录状态默认保持 30 天，改密码会让所有客户端重新登录。
         </div>
       </v-card-text>
     </v-card>
 
     <div class="text-caption mb-dim text-center mt-4">
-      HA 集成与设备 daemon 使用 <code>Authorization: Bearer &lt;密码&gt;</code> 访问接口
+      HA 集成与音箱端守护进程使用 <code>Authorization: Bearer &lt;密码&gt;</code> 访问接口
     </div>
   </div>
 </template>

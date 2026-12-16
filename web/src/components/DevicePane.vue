@@ -33,7 +33,7 @@ function row(value: unknown) {
 <template>
   <div class="mb-scroll mb-device pa-3">
     <div class="d-flex align-center ga-2 mb-2 flex-wrap">
-      <v-btn size="small" variant="text" prepend-icon="$refresh" :loading="loading" @click="load">重新回读设备</v-btn>
+      <v-btn size="small" variant="text" prepend-icon="$refresh" :loading="loading" @click="load">重新回读音箱</v-btn>
       <v-chip size="small" variant="tonal" :color="player.online ? 'primary' : 'warning'">
         {{ player.online ? 'SSE 已连接' : 'SSE 断开' }}
       </v-chip>
@@ -47,9 +47,9 @@ function row(value: unknown) {
         <tr>
           <th colspan="2">
             <template v-if="device?.stale">
-              设备回读 · 最后一次已知（{{ device?.age_sec }}s 前，设备当前不可达）
+              音箱回读 · 最后一次已知（{{ device?.age_sec }} 秒前，音箱当前不可达）
             </template>
-            <template v-else>设备回读（探针看到的真相）</template>
+            <template v-else>音箱回读（最近一次探针结果）</template>
           </th>
         </tr>
       </thead>
@@ -70,7 +70,7 @@ function row(value: unknown) {
           </td>
         </tr>
         <tr>
-          <td class="mb-dim">设备音量 / 循环 / 通道</td>
+          <td class="mb-dim">音箱音量 / 循环 / 通道</td>
           <td class="mb-mono">
             {{ row(device?.volume) }} / {{ row(device?.loop_type) }} /
             {{ row(device?.media_type) }}
@@ -79,7 +79,7 @@ function row(value: unknown) {
         <tr>
           <td class="mb-dim">回读间隔</td>
           <td class="mb-mono">
-            <span v-if="player.state?.poll?.mode === 'push'">已关闭轮询（设备主动推送）</span>
+            <span v-if="player.state?.poll?.mode === 'push'">已关闭轮询（音箱主动推送）</span>
             <span v-else>{{ row(device?.poll_sec) }} 秒</span>
           </td>
         </tr>
@@ -94,9 +94,9 @@ function row(value: unknown) {
                 ({{ player.state.poll.last_age_sec }}s 前上报 · 静默 {{ player.state.poll.offline_after }}s 判离线)
               </span>
               <div class="text-caption mb-dim">
-                daemon 节奏：采样 {{ player.state.poll.sample_sec }}s · 心跳
+                守护进程节奏：采样 {{ player.state.poll.sample_sec }}s · 心跳
                 {{ player.state.poll.hb_play_sec }}s/{{ player.state.poll.hb_idle_sec }}s
-                · seek 容差 {{ player.state.poll.seek_tol_ms }}ms
+                · 定位容差 {{ player.state.poll.seek_tol_ms }} 毫秒
               </div>
             </template>
             <template v-else>
@@ -119,7 +119,7 @@ function row(value: unknown) {
       </thead>
       <tbody>
         <tr>
-          <td class="mb-dim">队列</td>
+          <td class="mb-dim">播放队列</td>
           <td class="mb-mono">
             第 {{ (player.state?.queue.index ?? 0) + 1 }} / {{ player.state?.queue.total ?? 0 }} 首 ·
             {{ row(player.queue?.source) }}
@@ -134,23 +134,23 @@ function row(value: unknown) {
           <td class="mb-mono">{{ player.repeat }} / {{ player.shuffle ? '开' : '关' }}</td>
         </tr>
         <tr>
-          <td class="mb-dim">心动续杯</td>
+          <td class="mb-dim">心动模式</td>
           <td class="mb-mono">
             <template v-if="player.hotmode">
               {{ player.hotmode.on ? '进行中' : `已停${player.hotmode.stop_reason ? `（${player.hotmode.stop_reason}）` : ''}` }}
-              · 已续 {{ player.hotmode.extended }} 次 · 接口失败 {{ player.hotmode.fails }} · 补货阈值 {{ player.hotmode.below }}
+              · 已追加 {{ player.hotmode.extended }} 次 · 接口失败 {{ player.hotmode.fails }} · 追加阈值 {{ player.hotmode.below }}
             </template>
             <template v-else>未开启</template>
           </td>
         </tr>
         <tr>
-          <td class="mb-dim">队列快照</td>
+          <td class="mb-dim">播放队列快照</td>
           <td class="mb-mono">
             <template v-if="player.state?.persist">
               {{ player.state.persist.path }}<br />
-              {{ player.state.persist.had_queue ? `上次落盘 ${fmtTime(player.state.persist.saved_at || 0)}` : '还没落过盘' }}
+              {{ player.state.persist.had_queue ? `上次保存 ${fmtTime(player.state.persist.saved_at || 0)}` : '还没有保存过快照' }}
             </template>
-            <template v-else>持久化已关闭（queue_persist=false）</template>
+            <template v-else>快照已关闭</template>
           </td>
         </tr>
       </tbody>

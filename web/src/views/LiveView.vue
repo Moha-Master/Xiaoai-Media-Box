@@ -108,7 +108,7 @@ watch(
         </div>
       </div>
       <div v-if="!group" class="live-empty">
-        <div>这个分组不存在（订阅可能刚刷新过）</div>
+        <div>找不到这个分组（订阅可能刚刷新过）</div>
         <v-btn class="mt-3" variant="text" prepend-icon="$back" @click="back">返回分组</v-btn>
       </div>
       <div v-else class="ch-list">
@@ -126,7 +126,7 @@ watch(
           <div class="ch-info">
             <div class="ch-name">
               <span class="text-truncate">{{ ch.name }}</span>
-              <span v-if="ch.key === playingKey" class="ch-live-dot" title="正在播放" />
+              <span v-if="ch.key === playingKey" class="ch-live-dot" title="正在开播" />
             </div>
             <div class="ch-now mb-dim text-truncate">
               <template v-if="nowTitle(ch)">
@@ -140,7 +140,7 @@ watch(
             <v-chip v-if="ch.lines > 1" size="x-small" variant="tonal" class="mr-1" :title="`共 ${ch.lines} 条线路，默认第 1 条`">
               {{ ch.lines }}线
             </v-chip>
-            <v-btn icon="$play" size="small" variant="text" color="primary" title="播放该频道" @click.stop="play(ch)" />
+            <v-btn icon="$play" size="small" variant="text" color="primary" title="开播该频道" @click.stop="play(ch)" />
           </div>
         </div>
       </div>

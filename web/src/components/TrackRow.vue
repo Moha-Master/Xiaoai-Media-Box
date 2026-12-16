@@ -29,8 +29,8 @@ const emit = defineEmits<{ play: []; enqueue: []; next: [] }>()
     </div>
     <div class="text-caption mb-dim mb-mono flex-none">{{ fmtMs(track.duration_ms) }}</div>
     <div class="d-flex ga-1 flex-none">
-      <v-btn size="x-small" variant="text" icon="$play" title="立即播放（替换队列）" @click="emit('play')" />
-      <v-btn size="x-small" variant="text" icon="$plus" title="加到队尾" @click="emit('enqueue')" />
+      <v-btn size="x-small" variant="text" icon="$play" title="立即播放（替换播放队列）" @click="emit('play')" />
+      <v-btn size="x-small" variant="text" icon="$plus" title="加到播放队列末尾" @click="emit('enqueue')" />
       <v-btn size="x-small" variant="text" icon="$playlist" title="下一首播放" @click="emit('next')" />
     </div>
   </div>

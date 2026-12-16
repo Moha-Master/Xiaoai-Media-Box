@@ -642,6 +642,32 @@ static int g_resume_seek_ms = -1;
 static int g_resume_pause;
 static int g_alarm;
 static char g_alarm_url[QT_URL_MAX];
+
+/* 同一条 player_play_resource 里的多段覆盖层（整点报时 = notify.opus 叮 + TTS）
+ * 必须按顺序播：逐条直接 overlay_start 会让后一段立刻停掉前一段（叮声消失）。
+ * 这只管单条 message 内的排队；跨调用的语义仍是不叠加、后覆盖前
+ * （overlay_start / overlay_cancel 会清空队列）。 */
+#define OV_QUEUE_MAX 8
+struct ov_item {
+    char url[QT_URL_MAX];
+    char audio_id[QT_ID_MAX];
+    int media_type;
+    int alarm;
+};
+static struct ov_item g_ovq[OV_QUEUE_MAX];
+static int g_ovq_len;
+
+static void overlay_queue_clear(void) { g_ovq_len = 0; }
+
+static void overlay_queue_push(const char *url, int media_type,
+                               const char *audio_id, int alarm) {
+    if (!url || !*url || g_ovq_len >= OV_QUEUE_MAX) return;
+    struct ov_item *it = &g_ovq[g_ovq_len++];
+    snprintf(it->url, sizeof(it->url), "%s", url);
+    snprintf(it->audio_id, sizeof(it->audio_id), "%s", audio_id ? audio_id : "");
+    it->media_type = media_type;
+    it->alarm = alarm;
+}
 /* 闹钟/报时用独立的音量档位，结束后恢复媒体音量（原厂行为）。
  * 档位是临时的：只改 mixer，不写 volume.cfg（落盘只由 schedule_persist_volume
  * 在用户主动调音量的 handler 里触发，闹钟路径不碰它）。 */
@@ -663,6 +689,7 @@ static void alarm_volume_apply(int req_vol) {
  * 与 overlay_finish 的区别：finish 是“覆盖层正常结束 → 回到原内容”，
  * cancel 是“原内容已被替换/用户另起了内容 → 旧 stash 作废”。 */
 static void overlay_cancel(void) {
+    overlay_queue_clear();
     if (!g_overlay && !g_stash.valid && !g_alarm) return;
     g_overlay = 0;
     g_stash.valid = 0;
@@ -676,6 +703,7 @@ static void overlay_cancel(void) {
 
 static int overlay_start(const char *url, int media_type, const char *audio_id) {
     if (!url || !*url) return 0;
+    overlay_queue_clear();
     int cur_status = engine_get_status();
     /* 只有主播放器真的在播/暂停时才值得 stash。
      * 空闲（0）时队列里还留着上一首的 URL（stop 不清队列），若照样 stash，
@@ -730,6 +758,26 @@ static int overlay_start(const char *url, int media_type, const char *audio_id) 
     st.media_type = media_type;
     st.status = 1;
     g_overlay = 1;
+    reset_edge();
+    return 1;
+}
+
+/* 覆盖层队列里还有下一段时接着播，返回 1；队空返回 0 交给 overlay_finish 收尾。 */
+static int overlay_play_queued(void) {
+    if (g_ovq_len <= 0) return 0;
+    struct ov_item it = g_ovq[0];
+    g_ovq_len--;
+    if (g_ovq_len > 0)
+        memmove(&g_ovq[0], &g_ovq[1], (size_t)g_ovq_len * sizeof(g_ovq[0]));
+    engine_stop();
+    engine_play_url(it.url);
+    snprintf(st.audio_id, sizeof(st.audio_id), "%s", it.audio_id);
+    st.media_type = it.media_type;
+    st.status = 1;
+    g_overlay = 1;
+    g_alarm = it.alarm;
+    if (it.alarm)
+        snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", it.url);
     reset_edge();
     return 1;
 }
@@ -953,6 +1001,7 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
     } else if (!strcasecmp(act, "stop")) {
         g_live_paused = 0;
         g_gap_until = 0; /* 主动停止：过渡窗口作废，如实报 0 */
+        overlay_queue_clear();
         if (g_alarm) {
             g_alarm = 0;
             overlay_finish();
@@ -1325,7 +1374,11 @@ static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
     cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "command");
     if (!cJSON_IsArray(cmd)) { cJSON_Delete(root); reply_code(ctx, req, 135); return 0; }
 
-    int handled = 0;
+    /* 先收集整条 message 里的 speak / audio_player，再按顺序播放：
+     * 原厂把数组内每条依次播完（整点报时 = notify.opus 叮 + chime.mp3 语音）。 */
+    struct ov_item items[OV_QUEUE_MAX];
+    memset(items, 0, sizeof(items));
+    int n_items = 0;
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, cmd) {
         const cJSON *name = cJSON_GetObjectItemCaseSensitive(it, "name");
@@ -1339,28 +1392,31 @@ static int h_play_resource(struct ubus_context *ctx, struct ubus_object *obj,
             if (cJSON_IsString(u)) url = u->valuestring;
         }
         if (!url) continue;
-        if (!strcmp(n, "speak")) {
-            if (overlay_start(url, 1, did))
-                set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
-            g_alarm = 0; /* 整点报时只应用档位，不循环响铃 */
-            if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
-                alarm_volume_apply(req_vol);
-            handled = 1;
-        } else if (!strcmp(n, "audio_player")) {
-            if (overlay_start(url, 0, did))
-                set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
-            if (!strcmp(src, "alarm")) {
-                g_alarm = 1;
-                snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", url);
-            } else {
-                g_alarm = 0;
-            }
-            if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
-                alarm_volume_apply(req_vol);
-            handled = 1;
-        }
+        int is_speak = !strcmp(n, "speak");
+        int is_ap = !strcmp(n, "audio_player");
+        if ((!is_speak && !is_ap) || n_items >= OV_QUEUE_MAX) continue;
+        struct ov_item *qi = &items[n_items++];
+        snprintf(qi->url, sizeof(qi->url), "%s", url);
+        snprintf(qi->audio_id, sizeof(qi->audio_id), "%s", did);
+        qi->media_type = is_speak ? 1 : 0;
+        /* 整点报时（speak）只应用档位不循环；alarm 的 audio_player 才循环响铃 */
+        qi->alarm = (!is_speak && !strcmp(src, "alarm")) ? 1 : 0;
     }
     cJSON_Delete(root);
+    int handled = 0;
+    if (n_items > 0 && overlay_start(items[0].url, items[0].media_type, items[0].audio_id)) {
+        set_source(!strcmp(src, "alarm") ? "alarm" : "tts", "TTS");
+        g_alarm = items[0].alarm;
+        if (items[0].alarm)
+            snprintf(g_alarm_url, sizeof(g_alarm_url), "%s", items[0].url);
+        if (!strcmp(src, "chimehourly") || !strcmp(src, "alarm"))
+            alarm_volume_apply(req_vol);
+        int i;
+        for (i = 1; i < n_items; i++)
+            overlay_queue_push(items[i].url, items[i].media_type,
+                               items[i].audio_id, items[i].alarm);
+        handled = 1;
+    }
     reply_code(ctx, req, handled ? 0 : 1);
     return 0;
 }
@@ -1547,6 +1603,8 @@ static void status_poll(struct uloop_timeout *t) {
                 /* 循环响铃重放的是本地缓存文件，不走 302 现取直链，3s 足够；
                  * 且循环间隙短，不无故拉长过渡伪装以免掩盖真实的停止态。 */
                 gap_hold();
+            } else if (overlay_play_queued()) {
+                /* 同一条 message 的下一段（如报时：叮 → 语音） */
             } else {
                 overlay_finish(); /* TTS 结束 → 恢复主播放器 */
             }
