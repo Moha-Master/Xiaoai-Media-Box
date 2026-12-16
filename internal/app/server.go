@@ -112,33 +112,22 @@ type App struct {
 	liveSvc *live.Service
 	bootCtx context.Context // Start 时记下，供热更新后新建 Service 挂刷新循环用
 
-	// 直播自动换线的两个热更新参数。运行期 a.cfg 是只读的（拓扑改动一律重启），
-	// 而这两个值要能改完即生效：用原子快照而不是写 a.cfg.Live，
-	// 否则管理页 PUT 与 500ms 调度器的读取构成数据竞态。
+	// 直播的运行时参数快照（目前只有展示口径）：运行期 a.cfg 是只读的，
+	// 而管理页保存后要立即生效，用原子快照避免与 500ms 调度器构成数据竞态。
 	liveKnobs atomic.Pointer[liveKnobs]
 }
 
-// liveKnobs 是直播自动换线的运行时参数快照。
+// liveKnobs 是直播的运行时参数快照。
 type liveKnobs struct {
-	probe      time.Duration
-	autoSwitch bool
-	display    string
+	display string
 }
 
-// newLiveKnobs 把配置折算成运行时参数；nil 配置按默认值（开启、20 秒、频道优先）。
+// newLiveKnobs 把配置折算成运行时参数；nil 配置按默认值（频道优先）。
 func newLiveKnobs(lv *config.LiveConfig) *liveKnobs {
-	k := &liveKnobs{
-		probe:      time.Duration(config.DefaultLiveProbeSeconds) * time.Second,
-		autoSwitch: true,
-		display:    config.LiveDisplayChannel,
-	}
+	k := &liveKnobs{display: config.LiveDisplayChannel}
 	if lv == nil {
 		return k
 	}
-	if lv.ProbeSeconds > 0 {
-		k.probe = time.Duration(lv.ProbeSeconds) * time.Second
-	}
-	k.autoSwitch = lv.AutoLineSwitchEnabled()
 	if lv.Display != "" {
 		k.display = lv.Display
 	}

@@ -66,6 +66,12 @@ type WindowPlayer interface {
 	PlayWindow(ctx context.Context, items []WindowTrack, start int) error
 }
 
+// LiveSourcesPlayer 是可选的「多线路直播」能力：把整组线路下发给增强壳，
+// 由设备自己看播放结果切源。原厂/旧壳不实现，服务端退回单 URL + 手动切线路。
+type LiveSourcesPlayer interface {
+	PlayLive(ctx context.Context, url string, sources []string, key string, t netease.Track) error
+}
+
 // LoopSetter 是可选能力：设置设备侧循环模式。
 //
 // payload 建立的列表**播完即停**（不像 musics[] 的 `play_mode: LoopSequence` 会自己循环），
@@ -155,7 +161,13 @@ type DeviceStatus struct {
 	AudioType string // "MUSIC" | "TTS" ...
 	Overlay   bool   // true 表示 TTS/报时等覆盖层正在播放
 	Loadmore  string // "cloud" | "server" | "none"
-	Raw       map[string]any
+	// 增强壳直播多线路自管状态（旧壳/原厂不报，LiveState 为空）
+	LiveState        string // playing | switching | backoff | paused | stopped
+	LiveLine         int    // 当前线路下标（0 起）
+	LiveLines        int    // 会话线路总数
+	LiveLineSwitches int    // 设备侧自动换线累计次数
+	LiveTriedMask    int    // 本轮已失败线路位图
+	Raw              map[string]any
 }
 
 func (s DeviceStatus) Playing() bool { return s.Status == 1 }
@@ -503,6 +515,39 @@ func (p *ubusSSHPlayer) Play(ctx context.Context, url string, t netease.Track) e
 	})
 }
 
+// PlayLive 把整组线路（live_sources JSON 数组）和频道 Key 一并下发；
+// 增强壳据此本地切源、失败时再按 Key 拉最新线路。原厂壳忽略这两个额外字段，
+// 只播 url（表现为仅手动选线）。
+func (p *ubusSSHPlayer) PlayLive(ctx context.Context, url string, sources []string, key string, t netease.Track) error {
+	srcJSON, err := json.Marshal(sources)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(map[string]any{
+		"url":          url,
+		"type":         p.playTyp,
+		"media":        p.media,
+		"id":           strconv.FormatInt(t.ID, 10),
+		"duration":     t.Duration,
+		"auth":         false,
+		"live_sources": string(srcJSON),
+		"live_key":     key,
+	})
+	if err != nil {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if len(raw) < 6000 {
+		return p.run(callCtx, fmt.Sprintf("ubus -t %d call mediaplayer player_play_url '%s'", p.timeout, raw))
+	}
+	remote := fmt.Sprintf(
+		`f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT INT TERM; cat > "$f" && ubus -t %d call mediaplayer player_play_url "$(cat "$f")"`,
+		p.timeout)
+	_, err = p.runOutInput(callCtx, remote, raw)
+	return err
+}
+
 // WindowStartAudioID 返回整窗下发的 startaudioid：窗口第 start 首的 audio_id。
 //
 // 为什么不能省：`REPLACE_ALL` 时设备会优先保留旧当前曲在新列表里的位置
@@ -732,19 +777,24 @@ func ParseStatus(raw []byte) (DeviceStatus, error) {
 		}
 	}
 	st := DeviceStatus{
-		Status:    util.AsInt(m["status"]),
-		Volume:    util.AsInt(m["volume"]),
-		LoopType:  util.AsInt(m["loop_type"]),
-		MediaType: util.AsInt(m["media_type"]),
-		AudioID:   util.AsString(m["audio_id"]),
-		GlobalID:  asInt64(m["global_id"]),
-		Position:  util.AsInt(m["position"]),
-		Duration:  util.AsInt(m["duration"]),
-		Source:    util.AsString(m["source"]),
-		AudioType: util.AsString(m["audio_type"]),
-		Overlay:   parseBoolish(m["overlay"]),
-		Loadmore:  util.AsString(m["loadmore"]),
-		Raw:       m,
+		Status:           util.AsInt(m["status"]),
+		Volume:           util.AsInt(m["volume"]),
+		LoopType:         util.AsInt(m["loop_type"]),
+		MediaType:        util.AsInt(m["media_type"]),
+		AudioID:          util.AsString(m["audio_id"]),
+		GlobalID:         asInt64(m["global_id"]),
+		Position:         util.AsInt(m["position"]),
+		Duration:         util.AsInt(m["duration"]),
+		Source:           util.AsString(m["source"]),
+		AudioType:        util.AsString(m["audio_type"]),
+		Overlay:          parseBoolish(m["overlay"]),
+		Loadmore:         util.AsString(m["loadmore"]),
+		Raw:              m,
+		LiveState:        util.AsString(m["live_state"]),
+		LiveLine:         util.AsInt(m["live_line"]),
+		LiveLines:        util.AsInt(m["live_lines"]),
+		LiveLineSwitches: util.AsInt(m["live_line_switches"]),
+		LiveTriedMask:    util.AsInt(m["live_tried_mask"]),
 	}
 	if v, ok := m["window_pull"]; ok {
 		st.WindowPullSet = true

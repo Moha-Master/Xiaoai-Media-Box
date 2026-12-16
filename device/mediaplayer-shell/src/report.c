@@ -103,13 +103,15 @@ static void on_post(struct http_txn *t, int ok, const char *body, size_t len, vo
 /* ---------------- 触发判断 ---------------- */
 
 void report_check(int status, int volume, const char *audio_id,
-                  int position_ms, const char *(*body_fn)(void)) {
+                  int position_ms, const char *aux_key,
+                  const char *(*body_fn)(void)) {
     if (!http_ready(&H)) return;
     if (http_busy(&H)) return; /* 在途 */
     if (R.fail_retry_at && mono_now() < R.fail_retry_at) return;
 
-    char key[192];
-    snprintf(key, sizeof(key), "%d|%d|%s", status, volume, audio_id ? audio_id : "");
+    char key[256];
+    snprintf(key, sizeof(key), "%d|%d|%s|%s", status, volume,
+             audio_id ? audio_id : "", aux_key ? aux_key : "");
 
     int send = 0;
     if (R.first || strcmp(key, R.last_key) != 0) {

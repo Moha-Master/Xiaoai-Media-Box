@@ -135,7 +135,7 @@
 4. 上一首 / 下一首 = **在当前分类内换台**（环形）；暂停后点播放会重新拉最新流，
    而不是从暂停点续播（直播没有暂停点）；
 5. 同一频道的多条线路由服务端探测并自动换线，实体属性里能看到
-   `live_line` / `live_lines` / `live_fault` / `live_line_switches` / `live_probe_state`。
+   `live_line` / `live_lines` / `live_fault` / `live_line_switches` / `live_state`。
 
 `play_media` 也可以直接指定频道：
 

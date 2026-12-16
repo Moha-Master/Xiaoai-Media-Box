@@ -95,11 +95,9 @@ func (s *Session) stateSig() string {
 	// v.Unreachable 已经通过 v.Playing 的冻结间接变了，但这里显式带上：
 	// 判离线的那一刻必须保证签名变，否则 HA 收不到 available=false 那一帧。
 	// 直播状态也要进签名：换频道/换线路/播放态翻转都必须推帧（见 live.go）。
-	// 直播故障标记（fault / fault_reason）与自动换线计数（line_switches）必须在内——
-	// 自动换线靠它们把「线路故障，已切换」推给前端；fault_reason 单独进签名是因为
-	// source_dead → halted（用户停播）时 fault 与计数都不变，只变原因，少了它会推不出去。
-	// probe_checked_at 这类时间戳**不许**进签名（每次探测都变，会变成秒级刷帧）。
-	liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveNowTitle := "", 0, false, false, "", 0, ""
+	// 直播故障标记（fault / fault_reason）、设备侧状态（state）与自动换线计数
+	// （line_switches）必须在内——它们变化时要推帧给 WebUI / HA。
+	liveKey, liveLine, livePlaying, liveFault, liveFaultReason, liveSwitches, liveState, liveNowTitle := "", 0, false, false, "", 0, "", ""
 	liveDisplay := s.app.liveDisplayMode()
 	if lv, ok := s.livePayload(); ok {
 		liveKey, _ = lv["key"].(string)
@@ -110,6 +108,7 @@ func (s *Session) stateSig() string {
 		liveFault, _ = lv["fault"].(bool)
 		liveFaultReason, _ = lv["fault_reason"].(string)
 		liveSwitches, _ = lv["line_switches"].(int)
+		liveState, _ = lv["state"].(string)
 		if prog, isMap := lv["program"].(map[string]any); isMap {
 			if now, isMap := prog["now"].(map[string]any); isMap {
 				liveNowTitle, _ = now["title"].(string)
@@ -126,7 +125,7 @@ func (s *Session) stateSig() string {
 		}
 		extAudioID, _ = ext["audio_id"].(string)
 	}
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s",
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s|%s",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
 		playErrSong, playErr,
@@ -138,7 +137,7 @@ func (s *Session) stateSig() string {
 		// 设备拉取能力位：决定服务端推窗还是设备自拉，是对外路由语义的变化。
 		// winIDs 是内部记账，绝不进这个签名（否则每次拉取都会推一帧空状态）。
 		s.devWindowPull.Load(),
-		extActive, extSource, extPlaying, extStatus, extAudioID)
+		extActive, extSource, extPlaying, extStatus, extAudioID, liveState)
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。

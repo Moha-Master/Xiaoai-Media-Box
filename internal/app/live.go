@@ -35,18 +35,10 @@ import (
 
 // liveRef 是一台音箱当前的直播运行态。nil = 不在直播模式。
 //
-// 健康机（probeState）的迁移：
-//
-//	probing   刚起播/刚换线，还没探测
-//	healthy   最近一次探测判 live
-//	suspect   探测连续判坏 1 次（一次抖动不换线）
-//	switching 已发起换线，等新线路的探测
-//	halted    探测判 live 但设备 status != 1 → 判定用户主动停 → 停止探测与一切自动动作
-//
-// 为什么换线触发只看服务端探测、绝不看设备 status：LX05 真机实测（7 轮故障注入）
-// 直播态设备只报 {"status":1}、断流后 81 秒不回落、起播当秒就报 1；而 status!=1
-// 也可能是用户主动停（面板/语音/崩溃都落 0，无通道可区分）。拿 status!=1 当触发
-// 会在用户关掉电视后自作主张重放——产品红线。详见 internal/live/probe.go。
+// 自动换线的判据完全在增强壳（设备侧）：壳持有本频道的整组线路，根据真实播放
+// 结果决定切源，失败时再向 /api/device/live-sources 拉一次最新线路；服务端只
+// 镜像壳上报的 live_state / 当前线路 / 换线次数 / 已试线路，不再探测源站。
+// 原厂壳没有这套协议（reported=false），只能手动选线，服务端不做自动动作。
 type liveRef struct {
 	ch        *live.Channel
 	line      int
@@ -55,66 +47,35 @@ type liveRef struct {
 	track     netease.Track // 下发用的合成曲目（暂停后恢复时原样重发）
 	startedAt time.Time
 
-	// 设备对账结果（liveSync 维护）。直播态真机只报 status，没有 audio_id/进度
-	// 可对账（LX05 实测），所以这里只留两个事实：
-	//   playing    —— 最近一帧设备真值说它在播（起播时乐观置 true，避免把
-	//                 「刚下发还没开始」误判成停播）；
-	//   sawPlaying —— 本场直播里**曾经**报过在播。halting 必须依赖它：
-	//                 起播失败时 status 也是 0，那种情况要换线（switch 是本意），
-	//                 只有「先报过在播、后来又不播」才是用户主动停，不能重放。
+	// 设备对账结果（liveSync 维护）
 	playing    bool
 	sawPlaying bool
+	reported   bool // 设备壳上报了 live_state（增强壳多源协议）
 
-	// —— 健康机 / 自动换线（写点：liveProbeTick 的探测 goroutine、liveSync；
-	//    读点：livePayload / SSE。全部在 liveMu 之内，持锁期间不做网络）——
-	probeState    string       // probing|healthy|suspect|switching|halted
-	fault         bool         // 故障标记（换线过 / 全部失败 / 已暂停 / halted 时为真）
-	faultReason   string       // source_dead|zombie|unreachable|all_lines_failed|halted|""
-	lineSwitches  int          // 自动换线次数
-	lastSwitchAt  int64        // 最近一次自动换线的 unix 秒；0=从未
-	linesTried    []int        // 本轮故障里已经换过、失败过的线路下标（环形选线时跳过）
-	badStreak     int          // 对当前线路连续判坏的次数（连续 2 次才换线）
-	probeInFlight bool         // 同一 session 同时只允许一个在途探测
-	probeDue      time.Time    // 下次探测时间
-	backoffUntil  time.Time    // 全部线路失败后的退避截止；期间不再探测
-	backoffStep   int          // 退避阶梯档位（30s→1min→2min→5min 封顶）
-	lastProbeAt   time.Time    // 最近一次探测完成时间（probe_checked_at）
-	lastSeq       live.SeqMemo // 上次探测的序号备忘（zombie 判定用；Seq=-1=尚无）
+	state        string // playing|switching|backoff|paused|stopped
+	fault        bool
+	faultReason  string // source_failed|all_lines_failed|halted|""
+	lineSwitches int    // 本场直播自动换线累计次数（跨 ResumeLive 保留）
+	devSwitches  int    // 设备本次壳会话上报的 switches 基线（算增量用）
+	lastSwitchAt int64
+	linesTried   []int
+	lastSyncAt   time.Time
 }
-
-// live 探测状态机的取值（liveRef.probeState）。
-const (
-	liveProbeProbing   = "probing"
-	liveProbeHealthy   = "healthy"
-	liveProbeSuspect   = "suspect"
-	liveProbeSwitching = "switching"
-	liveProbeHalted    = "halted"
-)
-
-// liveBackoffSteps 是「全部线路都试过失败」后的退避阶梯，封顶 5 分钟。
-// 退避期间不再探测：实测聚合器故障会自报"30 秒内暂停向官方请求"的暂时性限流，
-// 探得太勤等于和限流互相加码。
-var liveBackoffSteps = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
 
 // liveSwitchSettle 是直播换线/重播前「停旧管线 → 再下发」之间的等待。
 // 设备侧换 URL 时旧管线若还占着 ALSA，新管线会 open 失败（ENOMEM）并卡死；
 // 0.4 秒足够 ubus 的停播指令落地并释放音频子流，对观感只是短暂静音。
 const liveSwitchSettle = 400 * time.Millisecond
 
-// resetProbeLocked 把健康机拨回「刚起播」状态。不清 lineSwitches/lastSwitchAt：
-// ResumeLive 复用同一个 ref，自动换线的记账要延续（StartLive 造新 ref，天然归零）。
-func (r *liveRef) resetProbeLocked() {
-	r.probeState = liveProbeProbing
-	r.fault = false
-	r.faultReason = ""
-	r.badStreak = 0
-	r.linesTried = nil
-	r.probeInFlight = false
-	r.probeDue = time.Now()
-	r.backoffUntil = time.Time{}
-	r.backoffStep = 0
-	r.lastProbeAt = time.Time{}
-	r.lastSeq = live.SeqMemo{Seq: -1}
+// liveTriedFromMask 把设备上报的尝试位图转成下标列表（给 UI tooltip 用）。
+func liveTriedFromMask(mask, count int) []int {
+	out := make([]int, 0, count)
+	for i := 0; i < count && i < 31; i++ {
+		if mask&(1<<i) != 0 {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 func (s *Session) isLive() bool {
@@ -164,12 +125,6 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	// 之后播放器卡在 status=1 但不出声，只能等下一次全新 Play 才恢复。
 	// 先 Stop 能把旧管线/音频子流释放掉；代价是换线时多约 0.4 秒静音。
 	if s.isLive() {
-		s.liveMu.Lock()
-		if s.live != nil {
-			// 换线期间别让探测插进来动旧 ref。
-			s.live.probeDue = time.Now().Add(2 * time.Second)
-		}
-		s.liveMu.Unlock()
 		if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 			log.Printf("[%s] 换直播前停旧管线失败（继续尝试下发）：%v", s.speaker.Name, err)
 		}
@@ -188,7 +143,11 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		Cover:    ch.Logo(),
 		Duration: 0, // 直播没有「总时长」
 	}
-	if err := s.dev(func() error { return s.player.Play(ctx, url, t) }); err != nil {
+	sources := make([]string, 0, len(ch.Lines))
+	for _, l := range ch.Lines {
+		sources = append(sources, l.URL)
+	}
+	if err := s.dev(func() error { return s.livePlay(ctx, url, sources, ch.Key, t) }); err != nil {
 		return fmt.Errorf("下发直播失败：%w", err)
 	}
 
@@ -196,14 +155,21 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	s.live = &liveRef{
 		ch: ch, line: line, url: url, synthID: t.ID, track: t,
 		startedAt: time.Now(), playing: true, sawPlaying: false,
-		lastSeq: live.SeqMemo{Seq: -1},
+		state: "playing",
 	}
-	s.live.resetProbeLocked()
 	s.liveMu.Unlock()
 	// 不走 expectStart：startack 的补发路径是 startCurrent（音乐语义），直播必须另走 liveSync
 	log.Printf("[%s] 📺 直播开播：%s（%s / %s，线路 %d/%d）", s.speaker.Name, ch.Name, ch.Sub, ch.Group, line+1, len(ch.Lines))
 	s.probeSoon("起播直播")
 	return nil
+}
+
+// livePlay 优先走多线路接口（增强壳会本地切源）；原厂/旧壳退回单 URL。
+func (s *Session) livePlay(ctx context.Context, url string, sources []string, key string, t netease.Track) error {
+	if lp, ok := s.player.(player.LiveSourcesPlayer); ok {
+		return lp.PlayLive(ctx, url, sources, key, t)
+	}
+	return s.player.Play(ctx, url, t)
 }
 
 // StopLive 停止直播并释放设备。返回 true 表示确实从直播态切出来（调用方据此
@@ -239,9 +205,9 @@ func (s *Session) PauseLive(ctx context.Context) error {
 	s.liveMu.Lock()
 	if s.live == ref {
 		ref.playing = false
-		// 我们自己按的暂停：停掉探测与一切自动动作。否则暂停期间源探测照跑，
-		// 而恢复判据（设备在播）又恒不成立，会把「暂停」误当成故障。
-		s.haltLiveLocked("已暂停（暂停期间不做源探测）")
+		ref.state = "paused"
+		ref.fault = true
+		ref.faultReason = "halted"
 	}
 	s.liveMu.Unlock()
 	s.probeSoon("暂停直播")
@@ -270,20 +236,41 @@ func (s *Session) ResumeLive(ctx context.Context) error {
 		return fmt.Errorf("当前不在直播")
 	}
 	url := fallback
-	if ch, ok := s.app.liveChannelByKey(key); ok && line >= 0 && line < len(ch.Lines) {
+	sources := []string{fallback}
+	ch, ok := s.app.liveChannelByKey(key)
+	if ok && len(ch.Lines) > 0 {
+		if line < 0 || line >= len(ch.Lines) {
+			line = 0
+		}
 		url = ch.Lines[line].URL
+		sources = sources[:0]
+		for _, l := range ch.Lines {
+			sources = append(sources, l.URL)
+		}
 	} else {
 		log.Printf("[%s] ⚠️ 恢复直播回查频道失败，退回旧地址（可能已过期）", s.speaker.Name)
 	}
-	if err := s.dev(func() error { return s.player.Play(ctx, url, t) }); err != nil {
+	s.liveMu.Lock()
+	key = ref.ch.Key
+	s.liveMu.Unlock()
+	if err := s.dev(func() error { return s.livePlay(ctx, url, sources, key, t) }); err != nil {
 		return err
 	}
 	s.liveMu.Lock()
 	if s.live == ref {
 		ref.playing = true
 		ref.url = url
-		// 清 halted（用户显式动作）；健康机拨回 probing，探测重新开始
-		ref.resetProbeLocked()
+		ref.line = line
+		if ok {
+			ref.ch = ch
+		}
+		ref.state = "playing"
+		ref.fault = false
+		ref.faultReason = ""
+		ref.linesTried = nil
+		ref.reported = false // 新壳会话会重新上报；原厂壳保持旧路径
+		ref.devSwitches = 0
+		ref.lastSyncAt = time.Now()
 	}
 	s.liveMu.Unlock()
 	s.probeSoon("恢复直播")
@@ -292,64 +279,80 @@ func (s *Session) ResumeLive(ctx context.Context) error {
 
 // liveSync 是直播模式的「设备真值对账」，由调度器在拿到新一帧设备状态时调用。
 //
-// 直播态真机只回 {"status":1,...}（LX05 七轮故障注入实测：无 audio_id/position/
-// duration），没有任何对账依据可言，所以这里只记录「设备最近一帧说它在播」。
-// 该事实仅用于 halted 判定：探测判 live 但设备已不在播 → 用户主动停，自动动作
-// 全停。status != 1 绝不参与换线触发——面板键/语音/崩溃都落 0，区分不了
-// 「用户停」和「故障」，误判会让服务在用户关掉电视后自作主张重放。
+// 增强壳会上报 live_state / live_line / live_lines / live_line_switches /
+// live_tried_mask：设备侧自己判活切源，服务端只镜像这些事实给 UI / HA。
+// 原厂/旧壳不报 live_state，只能沿用旧事实（是否在播），不做自动动作。
 func (s *Session) liveSync(st player.DeviceStatus) {
+	now := time.Now()
 	s.liveMu.Lock()
-	if ref := s.live; ref != nil {
-		ref.playing = st.Playing()
-		if ref.playing {
-			ref.sawPlaying = true
-		}
-	}
-	s.liveMu.Unlock()
-}
-
-// haltLiveLocked 进入 halted：停止探测与一切自动动作（调用方须持 liveMu）。
-func (s *Session) haltLiveLocked(why string) {
+	defer s.liveMu.Unlock()
 	ref := s.live
-	if ref == nil || ref.probeState == liveProbeHalted {
+	if ref == nil {
 		return
 	}
-	ref.probeState = liveProbeHalted
-	ref.fault = true
-	ref.faultReason = "halted"
-	ref.probeInFlight = false
-	log.Printf("[%s] 📺 直播自动动作停止：%s", s.speaker.Name, why)
-}
-
-// ---------- 源探测与自动换线 ----------
-
-// liveFaultReason 把探测结论映射成对外的 fault_reason。
-func liveFaultReason(v live.Verdict) string {
-	switch v {
-	case live.VerdictDead:
-		return "source_dead"
-	case live.VerdictZombie:
-		return "zombie"
-	case live.VerdictUnreach:
-		return "unreachable"
+	ref.lastSyncAt = now
+	ref.playing = st.Playing()
+	if st.LiveState != "" && st.LiveState == "playing" && st.Status == 3 {
+		ref.playing = true // 增强壳过渡态（起播/换线缓冲）也算在播，避免 UI 闪暂停
 	}
-	return ""
-}
-
-// liveProbeInterval 取探测间隔（live 配置块热生效：读原子快照而不是 a.cfg）。
-func (a *App) liveProbeInterval() time.Duration {
-	if k := a.liveKnobs.Load(); k != nil && k.probe > 0 {
-		return k.probe
+	if ref.playing {
+		ref.sawPlaying = true
 	}
-	return time.Duration(config.DefaultLiveProbeSeconds) * time.Second
-}
-
-// liveAutoSwitch 取自动换线开关（热生效，同上）。
-func (a *App) liveAutoSwitch() bool {
-	if k := a.liveKnobs.Load(); k != nil {
-		return k.autoSwitch
+	if st.LiveState == "" {
+		// 原厂/旧壳：没有显式 stop_reason，用「曾播过又停」保守标记 halted
+		if ref.sawPlaying && !ref.playing {
+			ref.state = "stopped"
+			ref.fault = true
+			ref.faultReason = "halted"
+		} else if ref.state == "" {
+			ref.state = "playing"
+		}
+		return
 	}
-	return true
+
+	ref.reported = true
+	prevState := ref.state
+	ref.state = st.LiveState
+	if st.LiveLines > 0 && len(ref.ch.Lines) > 0 {
+		if st.LiveLineSwitches > ref.devSwitches {
+			ref.lineSwitches += st.LiveLineSwitches - ref.devSwitches
+			ref.lastSwitchAt = now.Unix()
+		}
+		ref.devSwitches = st.LiveLineSwitches
+		maxLines := st.LiveLines
+		if maxLines > len(ref.ch.Lines) {
+			maxLines = len(ref.ch.Lines)
+		}
+		if st.LiveLine >= 0 && st.LiveLine < maxLines && st.LiveLine != ref.line {
+			log.Printf("[%s] 📺 设备自动换线：%s 第 %d/%d 条 → 第 %d 条",
+				s.speaker.Name, ref.ch.Name, ref.line+1, len(ref.ch.Lines), st.LiveLine+1)
+			ref.line = st.LiveLine
+		}
+		ref.linesTried = liveTriedFromMask(st.LiveTriedMask, maxLines)
+	}
+	if ch, ok := s.app.liveChannelByKey(ref.ch.Key); ok && ref.line >= 0 && ref.line < len(ch.Lines) {
+		ref.url = ch.Lines[ref.line].URL
+	}
+	switch ref.state {
+	case "playing":
+		ref.fault = false
+		ref.faultReason = ""
+	case "switching":
+		ref.fault = true
+		ref.faultReason = "source_failed"
+	case "backoff":
+		ref.fault = true
+		ref.faultReason = "all_lines_failed"
+	case "paused":
+		ref.fault = true
+		ref.faultReason = "halted"
+	case "stopped":
+		ref.fault = true
+		ref.faultReason = "halted"
+		if prevState != "stopped" {
+			log.Printf("[%s] 📺 直播自动动作停止：设备上报已停止（用户主动停止）", s.speaker.Name)
+		}
+	}
 }
 
 // liveChannelByKey 用频道 Key 从**当前**订阅快照回查 Channel。
@@ -362,235 +365,6 @@ func (a *App) liveChannelByKey(key string) (*live.Channel, bool) {
 	return a.liveSvc.Snapshot().Channel(key)
 }
 
-// pickLiveLine 环形选下一条线路：从 from+1 起遍历，跳过本轮 tried 过的与当前
-// 正在失败的线路。全部试过 → ok=false（调用方清空 tried 回到第 1 条并进入退避）。
-func pickLiveLine(n, from int, tried []int) (int, bool) {
-	if n <= 0 {
-		return -1, false
-	}
-	if from < 0 || from >= n {
-		from = 0
-	}
-	skip := make(map[int]bool, len(tried)+1)
-	skip[from] = true // 当前线路就是坏的那个，绝不能再选中它自己
-	for _, v := range tried {
-		if v >= 0 && v < n {
-			skip[v] = true
-		}
-	}
-	for k := 1; k <= n; k++ {
-		c := (from + k) % n
-		if !skip[c] {
-			return c, true
-		}
-	}
-	return -1, false
-}
-
-// liveProbeTick 由调度器每 500ms 调一次：到期且没有在途探测时，起一个 goroutine
-// 去探测源站。网络 I/O 全在锁外——探测结果经 liveApplyProbe 写回。
-func (s *Session) liveProbeTick() {
-	s.liveMu.Lock()
-	ref := s.live
-	if ref == nil || ref.probeInFlight || ref.probeState == liveProbeHalted {
-		s.liveMu.Unlock()
-		return
-	}
-	now := time.Now()
-	if now.Before(ref.backoffUntil) || now.Before(ref.probeDue) {
-		s.liveMu.Unlock()
-		return
-	}
-	key := ref.ch.Key
-	line := ref.line
-	prev := ref.lastSeq
-	ref.probeInFlight = true
-	s.liveMu.Unlock()
-
-	go s.liveProbeRun(key, line, prev)
-}
-
-// liveProbeRun 锁外执行：回查 Channel → 探测当前线路 → 写回结果。
-// 全程不持 liveMu（探测是网络 I/O，不得阻塞 500ms 调度器）。
-func (s *Session) liveProbeRun(key string, line int, prev live.SeqMemo) {
-	ch, ok := s.app.liveChannelByKey(key)
-	if !ok {
-		s.liveMu.Lock()
-		// 订阅刚刷新 / 频道改名换 Key：旧频道已无从探测，halted 交给用户处置
-		if ref := s.live; ref != nil && ref.ch.Key == key {
-			s.haltLiveLocked("频道已不在订阅快照里（订阅刷新或频道改名），请重新起播")
-		} else if ref := s.live; ref != nil {
-			ref.probeInFlight = false
-		}
-		s.liveMu.Unlock()
-		return
-	}
-	if line < 0 || line >= len(ch.Lines) {
-		if len(ch.Lines) == 0 {
-			s.liveMu.Lock()
-			if ref := s.live; ref != nil && ref.ch.Key == key {
-				s.haltLiveLocked("频道快照里没有线路")
-			} else if ref := s.live; ref != nil {
-				ref.probeInFlight = false
-			}
-			s.liveMu.Unlock()
-			return
-		}
-		line = 0
-	}
-	url := ch.Lines[line].URL
-
-	ctx, cancel := context.WithTimeout(context.Background(), probeCtxTimeout)
-	defer cancel()
-	res, memo := liveProber.Probe(ctx, url, prev)
-	s.liveApplyProbe(key, line, ch, res, memo)
-}
-
-// liveProber 是无状态探测器（http.Client 并发安全），全局共用一份以复用连接。
-var liveProber = live.NewProber()
-
-// probeCtxTimeout 包住单次探测的兜底超时（探测器自身超时 8s，这里再加余量）。
-const probeCtxTimeout = 12 * time.Second
-
-// liveApplyProbe 把探测结论写回健康机。锁内只做状态迁移；换线动作（StartLive，
-// 要走设备通道）在锁外执行。
-func (s *Session) liveApplyProbe(key string, line int, ch *live.Channel, res live.ProbeResult, memo live.SeqMemo) {
-	now := time.Now()
-	s.liveMu.Lock()
-	ref := s.live
-	if ref == nil || ref.ch.Key != key {
-		s.liveMu.Unlock()
-		return // 期间已退出直播或换了频道：这帧结果作废
-	}
-	ref.probeInFlight = false
-	ref.lastProbeAt = now
-	ref.probeDue = now.Add(s.app.liveProbeInterval())
-
-	// 设备「先报过在播、现在又不播」有两种可能：用户主动停（面板键/语音/关电视），
-	// 或者断流把播放器打停了（订阅源重启、CDN 短暂 403 等）。
-	// **只有源探测健康时才敢归因成用户停手**；源也坏的时候继续走下面的判坏→换线→
-	// 重播逻辑，否则「源短暂故障 → 设备停 → 源恢复」会永久卡在 halted（2026-12-04
-	// 实测：IPTV 订阅源重启把设备打停，10 分钟后才发现，退避根本没机会跑）。
-	// 代价是极小概率「用户关电视时源正好也坏」会重播一次；这是为了自动恢复做的取舍。
-	// 注意必须用 sawPlaying：起播失败时 status 也是 0，那种情况正是要换线的时候。
-	if ref.sawPlaying && !ref.playing {
-		if res.Verdict == live.VerdictLive {
-			s.haltLiveLocked(fmt.Sprintf("设备曾报在播、现在已停（status!=1），判定用户主动停止（%s）", res.Reason))
-			s.liveMu.Unlock()
-			return
-		}
-		log.Printf("[%s] 📺 设备已停但源也判坏（%s），按断流处理，继续换线/重播",
-			s.speaker.Name, res.Reason)
-	}
-
-	if res.Verdict == live.VerdictLive {
-		ref.lastSeq = memo
-		ref.badStreak = 0
-		ref.backoffStep = 0
-		ref.backoffUntil = time.Time{}
-		ref.probeState = liveProbeHealthy
-		// 源已恢复：故障标记必须跟着作废，否则红标会永久挂在正常播放的频道上
-		// （同「失败结论跟着当前曲作废」那条约定）。lineSwitches 作为历史保留。
-		ref.fault = false
-		ref.faultReason = ""
-		ref.linesTried = nil
-		s.liveMu.Unlock()
-		return
-	}
-
-	// 判坏：dead / zombie / unreach
-	ref.badStreak++
-	reason := liveFaultReason(res.Verdict)
-	log.Printf("[%s] 📺 直播源探测判坏（第 %d 次）：%s 线路 %d/%d verdict=%s（%s）",
-		s.speaker.Name, ref.badStreak, ch.Name, line+1, len(ch.Lines), res.Verdict, res.Reason)
-	// 只记录故障；换线要等对同一线路连续 2 次判坏（一次抖动不切），且总开关
-	// 关闭时只探测+记录、永不换线。
-	if ref.badStreak < 2 || !s.app.liveAutoSwitch() {
-		ref.probeState = liveProbeSuspect
-		ref.fault = true
-		ref.faultReason = reason
-		s.liveMu.Unlock()
-		return
-	}
-
-	from := ref.line
-	tried := append([]int(nil), ref.linesTried...)
-	ref.probeState = liveProbeSwitching
-	ref.fault = true
-	ref.faultReason = reason
-	s.liveMu.Unlock()
-
-	s.liveSwitchLine(key, from, tried, ch, reason)
-}
-
-// liveSwitchLine 执行一次自动换线（调用方不持 liveMu）。决策需要的计数在成功后
-// 搬进 StartLive 造出的新 liveRef。
-func (s *Session) liveSwitchLine(key string, from int, tried []int, ch *live.Channel, reason string) {
-	n := len(ch.Lines)
-	to, ok := pickLiveLine(n, from, tried)
-	fullRound := !ok
-	if fullRound {
-		to = 0 // 全部失败：清空 tried 回到第 1 条继续
-	}
-	log.Printf("[%s] 📺 直播自动换线：%s 第 %d/%d 条 → 第 %d 条（%s）",
-		s.speaker.Name, ch.Name, from+1, n, to+1, reason)
-
-	// lineSwitches / backoffStep 等计数活在新旧两个 liveRef 上：StartLive 会造新 ref，
-	// 必须先把旧值带过来，否则计数每换一次线就归零一次。
-	s.liveMu.Lock()
-	prevSwitches, prevStep := 0, 0
-	if old := s.live; old != nil && old.ch.Key == key {
-		prevSwitches, prevStep = old.lineSwitches, old.backoffStep
-	}
-	s.liveMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	if err := s.StartLive(ctx, ch, to); err != nil {
-		log.Printf("[%s] 📺 自动换线失败（第 %d → 第 %d 条）：%v", s.speaker.Name, from+1, to+1, err)
-		s.liveMu.Lock()
-		if ref := s.live; ref != nil && ref.ch.Key == key {
-			// 不 halted：下一轮探测继续试。恢复 suspect 并补回 tried 记账。
-			ref.probeState = liveProbeSuspect
-			ref.fault = true
-			ref.faultReason = reason
-			ref.linesTried = append(tried, from)
-			ref.probeDue = time.Now().Add(s.app.liveProbeInterval())
-		}
-		s.liveMu.Unlock()
-		return
-	}
-
-	switchAt := time.Now().Unix()
-	s.liveMu.Lock()
-	ref := s.live
-	if ref != nil && ref.ch.Key == key {
-		ref.probeState = liveProbeSwitching // probing 的重置发生在 StartLive，这里保留换线语义
-		ref.fault = true
-		ref.faultReason = reason
-		ref.lineSwitches = prevSwitches + 1
-		ref.lastSwitchAt = switchAt
-		ref.backoffStep = prevStep // StartLive 重置过，先带回来；fullRound 再 +1
-		if fullRound {
-			// 环形一圈全部失败：退避阶梯 +1（封顶），期间不再探测
-			ref.linesTried = nil
-			ref.backoffStep++
-			if ref.backoffStep > len(liveBackoffSteps) {
-				ref.backoffStep = len(liveBackoffSteps)
-			}
-			wait := liveBackoffSteps[ref.backoffStep-1]
-			ref.backoffUntil = time.Now().Add(wait)
-			ref.probeDue = ref.backoffUntil
-			ref.faultReason = "all_lines_failed"
-			log.Printf("[%s] 📺 %s 全部 %d 条线路都失败，回到第 1 条，退避 %s 后继续",
-				s.speaker.Name, ch.Name, n, wait)
-		} else {
-			ref.linesTried = append(tried, from)
-		}
-	}
-	s.liveMu.Unlock()
-}
-
 // livePayload 给 /api/state 与 SSE 用。第二返回值 false = 不在直播。
 func (s *Session) livePayload() (map[string]any, bool) {
 	display := s.app.liveDisplayMode()
@@ -600,28 +374,23 @@ func (s *Session) livePayload() (map[string]any, bool) {
 	if ref != nil {
 		tried := make([]int, 0, len(ref.linesTried))
 		tried = append(tried, ref.linesTried...)
-		var checkedAt int64
-		if !ref.lastProbeAt.IsZero() {
-			checkedAt = ref.lastProbeAt.Unix()
-		}
 		out = map[string]any{
-			"key":              ref.ch.Key,
-			"name":             ref.ch.Name,
-			"group":            ref.ch.Group,
-			"sub":              ref.ch.Sub,
-			"logo":             ref.ch.Logo(),
-			"line":             ref.line,
-			"lines":            len(ref.ch.Lines),
-			"started_at":       ref.startedAt.Unix(),
-			"playing":          ref.playing,
-			"fault":            ref.fault,
-			"fault_reason":     ref.faultReason,
-			"line_switches":    ref.lineSwitches,
-			"last_switch_at":   ref.lastSwitchAt,
-			"probe_state":      ref.probeState,
-			"probe_checked_at": checkedAt,
-			"lines_tried":      tried,
-			"display":          display,
+			"key":            ref.ch.Key,
+			"name":           ref.ch.Name,
+			"group":          ref.ch.Group,
+			"sub":            ref.ch.Sub,
+			"logo":           ref.ch.Logo(),
+			"line":           ref.line,
+			"lines":          len(ref.ch.Lines),
+			"started_at":     ref.startedAt.Unix(),
+			"playing":        ref.playing,
+			"fault":          ref.fault,
+			"fault_reason":   ref.faultReason,
+			"line_switches":  ref.lineSwitches,
+			"last_switch_at": ref.lastSwitchAt,
+			"state":          ref.state,
+			"lines_tried":    tried,
+			"display":        display,
 		}
 	}
 	ch := (*live.Channel)(nil)
@@ -752,6 +521,43 @@ func (a *App) registerLive(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/live/line", a.hLiveLine)
 	mux.HandleFunc("POST /api/live/refresh", a.hLiveRefresh)
 	mux.HandleFunc("GET /api/live/epg", a.hLiveEpg)
+	mux.HandleFunc("GET /api/device/live-sources", a.hDeviceLiveSources)
+}
+
+// hDeviceLiveSources 是增强壳在触发自动换线时拉取最新线路列表的端点。
+// 鉴权走 gate 的 Bearer（壳复用 report_token；不接受 ?token= 老固件兼容路径）。
+// 返回当前订阅快照里该频道的最新线路地址（订阅刷新/签名轮换后设备也能拿到新地址）。
+func (a *App) hDeviceLiveSources(w http.ResponseWriter, r *http.Request) {
+	s, err := a.pickSession(r, "")
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	key := r.URL.Query().Get("key")
+	if key == "" {
+		writeErr(w, 400, fmt.Errorf("需要 key（频道标识）"))
+		return
+	}
+	s.liveMu.Lock()
+	activeKey := ""
+	if s.live != nil {
+		activeKey = s.live.ch.Key
+	}
+	s.liveMu.Unlock()
+	if activeKey == "" || activeKey != key {
+		writeErr(w, 409, fmt.Errorf("当前没有开播这个频道"))
+		return
+	}
+	ch, ok := a.liveChannelByKey(key)
+	if !ok {
+		writeErr(w, 404, fmt.Errorf("找不到该频道（订阅可能刚刷新过）"))
+		return
+	}
+	lines := make([]string, 0, len(ch.Lines))
+	for _, l := range ch.Lines {
+		lines = append(lines, l.URL)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "key": key, "lines": lines})
 }
 
 // liveNotReady 是「没配置订阅 / 还没拉取成功」的统一应答。
@@ -1040,7 +846,7 @@ func liveSubsOf(lv *config.LiveConfig) []live.Subscription {
 // applyLiveConfig 在管理页保存后热生效直播订阅：只动 live.Service 的订阅列表，
 // 不碰 Session/播放器拓扑，所以不需要重启（这是全配置里唯一的例外，见 admin.go 注释）。
 func (a *App) applyLiveConfig(lv *config.LiveConfig) {
-	// 探测间隔与自动换线开关改完即生效（原子快照，运行期不写 a.cfg）。
+	// 展示口径改完即生效（原子快照，运行期不写 a.cfg）。
 	a.liveKnobs.Store(newLiveKnobs(lv))
 	subs := liveSubsOf(lv)
 	if len(subs) == 0 {

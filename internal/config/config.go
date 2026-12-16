@@ -117,11 +117,6 @@ type LiveConfig struct {
 	Subscriptions []LiveSubscription `json:"subscriptions,omitempty"`
 	// 订阅（含 EPG）自动刷新间隔（分钟）。0 = 默认 360，负数 = 只手动刷新。
 	RefreshMinutes int `json:"refresh_minutes,omitempty"`
-	// 断流自动换线总开关。用 *bool：老配置没有这个键，nil 视为开启
-	//（与 scrobble 同理——plain bool 会让所有升级用户静默丢掉自动换线）。
-	AutoLineSwitch *bool `json:"auto_line_switch,omitempty"`
-	// 源探测间隔（秒）。0/负 = 默认 20（Normalize 补齐），上限 600（Validate 拒）。
-	ProbeSeconds int `json:"probe_seconds,omitempty"`
 	// 直播播放器里的信息展示口径：channel（频道优先）或 program（节目优先）。
 	// 空 = 默认 channel。以前只存在 WebUI 的 localStorage，现在落服务端，
 	// 让 WebUI 与 HA 集成共用同一个口径（见 app.livePayload 的 live.media）。
@@ -136,15 +131,6 @@ const (
 
 // DefaultLiveRefreshMinutes 是订阅自动刷新间隔缺省值。
 const DefaultLiveRefreshMinutes = 360
-
-// DefaultLiveProbeSeconds 是源探测间隔缺省值（秒）。
-const DefaultLiveProbeSeconds = 20
-
-// MaxLiveProbeSeconds 是源探测间隔上限（秒）。
-const MaxLiveProbeSeconds = 600
-
-// AutoLineSwitchEnabled 判断是否自动换线：没写这个键的老配置一律视为开启。
-func (c LiveConfig) AutoLineSwitchEnabled() bool { return c.AutoLineSwitch == nil || *c.AutoLineSwitch }
 
 type Config struct {
 	Listen        string `json:"listen"`
@@ -511,14 +497,6 @@ func Normalize(cfg *Config, path string) error {
 		}
 		if lv.RefreshMinutes == 0 {
 			lv.RefreshMinutes = DefaultLiveRefreshMinutes
-		}
-		// 探测间隔 0/负 → 默认；总开关 nil → 显式置开（写回配置时键可见，语义同 scrobble）。
-		if lv.ProbeSeconds <= 0 {
-			lv.ProbeSeconds = DefaultLiveProbeSeconds
-		}
-		if lv.AutoLineSwitch == nil {
-			v := true
-			lv.AutoLineSwitch = &v
 		}
 		if lv.Display == "" {
 			lv.Display = LiveDisplayChannel

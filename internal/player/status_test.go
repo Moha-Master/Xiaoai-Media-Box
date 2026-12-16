@@ -165,3 +165,15 @@ func TestParseStatusEmpty(t *testing.T) {
 		t.Fatalf("空状态得到 %+v", st)
 	}
 }
+
+func TestParseStatusLiveFields(t *testing.T) {
+	raw := []byte(`{"code":0,"info":"{\"status\":0,\"live_state\":\"switching\",\"live_line\":1,\"live_lines\":3,\"live_line_switches\":2,\"live_tried_mask\":5}"}`)
+	st, err := ParseStatus(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LiveState != "switching" || st.LiveLine != 1 || st.LiveLines != 3 ||
+		st.LiveLineSwitches != 2 || st.LiveTriedMask != 5 {
+		t.Fatalf("直播字段解析不符：%+v", st)
+	}
+}

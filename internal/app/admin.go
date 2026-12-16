@@ -129,17 +129,10 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	// Live 是 *LiveConfig，坑与 Speakers 同源：json.Decode 对非 nil 指针是「原地复用」，
 	// 浅拷贝会让 cur.Live 跟着被改，ChangedKeys 就查不出变动、热更新也不触发。
-	// 注意 *bool 字段（auto_line_switch）还有第二层：解码是「写进指针指向的值」，
-	// 结构体浅拷贝时指针仍然共享——必须连指针目标一起换新，否则关→开的翻转
-	// 会被写进磁盘现值，ChangedKeys 一样查不出变动。
 	if cur.Live != nil {
 		lv := *cur.Live
 		if cur.Live.Subscriptions != nil {
 			lv.Subscriptions = append([]config.LiveSubscription(nil), cur.Live.Subscriptions...)
-		}
-		if cur.Live.AutoLineSwitch != nil {
-			v := *cur.Live.AutoLineSwitch
-			lv.AutoLineSwitch = &v
 		}
 		in.Live = &lv
 	}

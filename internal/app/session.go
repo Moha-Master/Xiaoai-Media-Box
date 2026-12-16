@@ -1190,9 +1190,7 @@ func (s *Session) runScheduler(ctx context.Context) {
 				// 直播模式整体旁路音乐推进：不自动接歌、不续杯、不累计播放时长
 				// （否则会把直播当歌唱到点切歌，还会把时长写回网易云）、不推歌词。
 				// 落盘照常：接管时队列已清空，这里只会把「空队列」这一事实记下去。
-				// 源探测/自动换线的到期检查也挂在这个 tick 上——它只做闸门判断，
-				// 真正的网络探测在锁外 goroutine 里跑，不会卡住调度器。
-				s.liveProbeTick()
+				// 自动换线在增强壳侧（设备看真实播放结果），服务端只等上报。
 				s.emitStateIfChanged()
 				s.saveStateIfChanged()
 				continue

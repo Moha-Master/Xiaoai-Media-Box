@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,19 +20,29 @@ import (
 
 // livePlayer 记录设备侧 Play/Stop，并暴露一个可控的 DeviceStatus 供 liveSync 对账。
 type livePlayer struct {
-	mu      sync.Mutex
-	plays   []string
-	stops   int
-	pauses  int
-	resumes int
-	status  player.DeviceStatus
-	stDelay bool // 忽略 player 是 noop 检查
+	mu          sync.Mutex
+	plays       []string
+	liveSources [][]string
+	liveKeys    []string
+	stops       int
+	pauses      int
+	resumes     int
+	status      player.DeviceStatus
+	stDelay     bool // 忽略 player 是 noop 检查
 }
 
 func (p *livePlayer) Play(ctx context.Context, url string, t netease.Track) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.plays = append(p.plays, url)
+	return nil
+}
+func (p *livePlayer) PlayLive(ctx context.Context, url string, sources []string, key string, t netease.Track) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.plays = append(p.plays, url)
+	p.liveSources = append(p.liveSources, append([]string(nil), sources...))
+	p.liveKeys = append(p.liveKeys, key)
 	return nil
 }
 func (p *livePlayer) Pause(ctx context.Context) error {
@@ -229,8 +242,8 @@ func TestLiveSyncTracksPlaying(t *testing.T) {
 	if !s.live.playing {
 		t.Fatalf("status=1 应记为在播：%+v", s.live)
 	}
-	if s.live.probeState == liveProbeHalted {
-		t.Fatal("设备在播不该 halted")
+	if s.live.fault {
+		t.Fatal("设备在播不该有故障标记")
 	}
 }
 
@@ -296,5 +309,126 @@ func TestLiveSwitchStopsOldPipelineFirst(t *testing.T) {
 	}
 	if len(lp.plays) != 2 || lp.plays[1] != "https://x/cctv1-b.m3u8" {
 		t.Fatalf("第二条线路应正常下发：%v", lp.plays)
+	}
+}
+
+func TestLiveStartSendsAllSources(t *testing.T) {
+	s, lp := newLiveSession(t)
+	ch := sampleChannel(t)
+	if err := s.StartLive(context.Background(), ch, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(lp.liveSources) != 1 || len(lp.liveSources[0]) != 2 {
+		t.Fatalf("应把整组线路下发：%v", lp.liveSources)
+	}
+	if lp.liveSources[0][0] != "https://x/cctv1.m3u8" || lp.liveSources[0][1] != "https://x/cctv1-b.m3u8" {
+		t.Fatalf("线路顺序不符：%v", lp.liveSources[0])
+	}
+	if lp.liveKeys[0] != ch.Key {
+		t.Fatalf("应带频道 Key：%q != %q", lp.liveKeys[0], ch.Key)
+	}
+	if lp.plays[0] != "https://x/cctv1-b.m3u8" {
+		t.Fatalf("起播 URL 应为指定线路：%v", lp.plays)
+	}
+}
+
+func TestLiveSyncDeviceReportedFailover(t *testing.T) {
+	s, _ := newLiveSession(t)
+	ch := sampleChannel(t)
+	if err := s.StartLive(context.Background(), ch, 0); err != nil {
+		t.Fatal(err)
+	}
+	// 设备切到第 2 条、正在切源中
+	s.liveSync(player.DeviceStatus{
+		Status: 0, LiveState: "switching", LiveLine: 1, LiveLines: 2,
+		LiveLineSwitches: 1, LiveTriedMask: 1,
+	})
+	lv, _ := s.livePayload()
+	if lv["line"] != 1 || lv["state"] != "switching" || lv["line_switches"] != 1 {
+		t.Fatalf("切源状态镜像不符：%v", lv)
+	}
+	if lv["fault"] != true || lv["fault_reason"] != "source_failed" {
+		t.Fatalf("切源故障标记不符：%v", lv)
+	}
+	if tried, _ := lv["lines_tried"].([]int); len(tried) != 1 || tried[0] != 0 {
+		t.Fatalf("已试线路不符：%v", lv["lines_tried"])
+	}
+	// 新线路恢复播放：故障清除，切换计数保留
+	s.liveSync(player.DeviceStatus{
+		Status: 1, LiveState: "playing", LiveLine: 1, LiveLines: 2,
+		LiveLineSwitches: 1, LiveTriedMask: 1,
+	})
+	lv, _ = s.livePayload()
+	if lv["playing"] != true || lv["fault"] != false || lv["fault_reason"] != "" {
+		t.Fatalf("恢复播放后状态不符：%v", lv)
+	}
+	if lv["line_switches"] != 1 {
+		t.Fatalf("换线计数应保留：%v", lv["line_switches"])
+	}
+	// 全部失败退避
+	s.liveSync(player.DeviceStatus{
+		Status: 0, LiveState: "backoff", LiveLine: 1, LiveLines: 2,
+		LiveLineSwitches: 1, LiveTriedMask: 3,
+	})
+	lv, _ = s.livePayload()
+	if lv["fault"] != true || lv["fault_reason"] != "all_lines_failed" {
+		t.Fatalf("退避故障标记不符：%v", lv)
+	}
+	// 用户主动停：halted
+	s.liveSync(player.DeviceStatus{Status: 0, LiveState: "stopped", LiveLine: 1, LiveLines: 2, LiveLineSwitches: 1})
+	lv, _ = s.livePayload()
+	if lv["state"] != "stopped" || lv["fault_reason"] != "halted" {
+		t.Fatalf("用户停止状态不符：%v", lv)
+	}
+	// 恢复播放后 line_switches 增量累计（设备新会话计数从 0 重新涨回 1 不重复计）
+	s.liveSync(player.DeviceStatus{
+		Status: 1, LiveState: "playing", LiveLine: 1, LiveLines: 2, LiveLineSwitches: 1,
+	})
+	if lv, _ = s.livePayload(); lv["line_switches"] != 1 {
+		t.Fatalf("同会话重报不应重复累加：%v", lv["line_switches"])
+	}
+}
+
+func TestDeviceLiveSourcesEndpoint(t *testing.T) {
+	s, _ := newLiveSession(t)
+	m3u := "#EXTM3U\n" +
+		"#EXTINF:-1 tvg-id=\"CCTV1\" group-title=\"央视\",CCTV1\nhttps://x/a.m3u8\n" +
+		"#EXTINF:-1 tvg-id=\"CCTV1\" group-title=\"央视\",CCTV1\nhttps://x/b.m3u8\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(m3u))
+	}))
+	defer srv.Close()
+	s.app.liveSvc = live.NewService([]live.Subscription{{Name: "测试源", URL: srv.URL + "/sub.m3u"}})
+	if err := s.app.liveSvc.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ch := s.app.liveSvc.Snapshot().Channels()[0]
+	if err := s.StartLive(context.Background(), ch, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.app.sessions = map[string]*Session{"sp": s}
+	s.app.order = []string{"sp"}
+	req := httptest.NewRequest("GET", "/api/device/live-sources?speaker=sp&key="+ch.Key, nil)
+	rec := httptest.NewRecorder()
+	s.app.hDeviceLiveSources(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK    bool     `json:"ok"`
+		Lines []string `json:"lines"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || len(out.Lines) != 2 || out.Lines[1] != "https://x/b.m3u8" {
+		t.Fatalf("响应不符：%+v", out)
+	}
+	// 当前不在播的频道 Key → 409
+	bad := httptest.NewRequest("GET", "/api/device/live-sources?speaker=sp&key=other", nil)
+	rec2 := httptest.NewRecorder()
+	s.app.hDeviceLiveSources(rec2, bad)
+	if rec2.Code != 409 {
+		t.Fatalf("非在播频道应 409，得到 %d", rec2.Code)
 	}
 }

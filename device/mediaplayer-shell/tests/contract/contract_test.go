@@ -53,6 +53,11 @@ type divergence struct {
 }
 
 var knownDivergences = map[string]divergence{
+	"player_play_url": {
+		extraOnShell: map[string]string{"live_sources": "String", "live_key": "String"},
+		reason: "增强壳扩展：直播多线路由设备侧自动换线，服务端下发整组线路（live_sources）" +
+			"与频道 Key（live_key）；原厂壳忽略这两个额外字段，只播 url（仅手动选线）。",
+	},
 	"player_play_commad": {
 		missingOnShell: map[string]string{"type": "String"},
 		extraOnShell:   map[string]string{"command": "String"},

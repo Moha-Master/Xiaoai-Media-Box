@@ -517,6 +517,19 @@ func (p *minaPlayer) Play(ctx context.Context, url string, t netease.Track) erro
 	return err
 }
 
+// PlayLive 见 player.LiveSourcesPlayer：多源字段原厂壳会忽略，只播 url。
+func (p *minaPlayer) PlayLive(ctx context.Context, url string, sources []string, key string, t netease.Track) error {
+	srcJSON, err := json.Marshal(sources)
+	if err != nil {
+		return err
+	}
+	_, err = p.call(ctx, "mediaplayer", "player_play_url", map[string]any{
+		"url": url, "type": p.playType, "media": p.media,
+		"live_sources": string(srcJSON), "live_key": key,
+	})
+	return err
+}
+
 func (p *minaPlayer) PlayWindow(ctx context.Context, items []player.WindowTrack, start int) error {
 	_, err := p.call(ctx, "mediaplayer", "player_play_music", map[string]any{
 		"music": player.WindowPayload(items), "media": p.media,

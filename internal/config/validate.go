@@ -144,10 +144,6 @@ func (c Config) Validate() error {
 			add("live.refresh_minutes=%d 不合法（-1=只手动刷新，0=默认 %d，上限 %d 分钟）",
 				c.Live.RefreshMinutes, DefaultLiveRefreshMinutes, 7*24*60)
 		}
-		if c.Live.ProbeSeconds < 1 || c.Live.ProbeSeconds > MaxLiveProbeSeconds {
-			add("live.probe_seconds=%d 不合法（0=默认 %d，上限 %d 秒）",
-				c.Live.ProbeSeconds, DefaultLiveProbeSeconds, MaxLiveProbeSeconds)
-		}
 		if c.Live.Display != LiveDisplayChannel && c.Live.Display != LiveDisplayProgram {
 			add("live.display=%q 不合法（只能是 %q 或 %q）",
 				c.Live.Display, LiveDisplayChannel, LiveDisplayProgram)

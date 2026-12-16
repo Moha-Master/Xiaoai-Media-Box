@@ -25,8 +25,6 @@ function defaults(): AppConfig {
     live: {
       subscriptions: [],
       refresh_minutes: 360,
-      auto_line_switch: true,
-      probe_seconds: 20,
       display: 'channel',
     },
   }
@@ -72,8 +70,6 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
     live: {
       subscriptions: (live.subscriptions || []).map((x) => ({ ...x })),
       refresh_minutes: live.refresh_minutes ?? 360,
-      auto_line_switch: live.auto_line_switch ?? true,
-      probe_seconds: live.probe_seconds && live.probe_seconds > 0 ? live.probe_seconds : 20,
       display: live.display === 'program' ? 'program' : 'channel',
     },
   }

@@ -20,8 +20,10 @@
 int report_init(const char *conf_path);
 int report_active(void);
 
-/* 每拍调用；内部判断触发，命中才通过 body_fn 构造 POST 体并发送。 */
+/* 每拍调用；内部判断触发（事件/位置异常/心跳，aux_key 变化也算事件），
+ * 命中才通过 body_fn 构造 POST 体并发送。aux_key 可为空串。 */
 void report_check(int status, int volume, const char *audio_id,
-                  int position_ms, const char *(*body_fn)(void));
+                  int position_ms, const char *aux_key,
+                  const char *(*body_fn)(void));
 
 #endif

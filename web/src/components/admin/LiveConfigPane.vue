@@ -19,8 +19,6 @@ const form = computed<LiveCfg>({
       adminDraft.value.live = {
         subscriptions: [],
         refresh_minutes: 360,
-        auto_line_switch: true,
-        probe_seconds: 20,
         display: 'channel',
       }
     }
@@ -150,29 +148,8 @@ onMounted(() => {
       class="mt-4"
     />
 
-    <div class="mt-5">
-      <div class="text-subtitle-2 mb-1">线路故障自动换线</div>
-      <div class="d-flex align-center ga-6 flex-wrap">
-        <v-switch
-          v-model="form.auto_line_switch"
-          color="primary"
-          density="compact"
-          hide-details
-          :label="form.auto_line_switch ? '连续两次探测失败后自动换线' : '只探测并记录故障，不自动换线'"
-        />
-        <v-text-field
-          v-model.number="form.probe_seconds"
-          type="number"
-          label="源探测间隔（秒，默认 20，上限 600）"
-          density="compact"
-          variant="outlined"
-          hide-details
-          style="max-width: 280px"
-        />
-      </div>
-      <div class="text-caption mb-dim mt-1">
-        服务端定期探测当前线路，连续两次失败后自动换线。全部线路不可用时逐步延长重试间隔。设置保存后立即生效。
-      </div>
+    <div class="text-caption mb-dim mt-5">
+      自动换线由增强固件在设备侧完成（根据实际播放结果切换，触发时拉取最新线路列表）；原厂固件仅支持手动切换线路。
     </div>
 
     <div class="mt-5">

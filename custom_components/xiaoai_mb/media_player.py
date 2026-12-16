@@ -500,7 +500,7 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
                     "live_fault": bool(live.get("fault")),
                     "live_fault_reason": live.get("fault_reason") or None,
                     "live_line_switches": live.get("line_switches") or 0,
-                    "live_probe_state": live.get("probe_state"),
+                    "live_state": live.get("state") or None,
                 }
             )
         return attrs

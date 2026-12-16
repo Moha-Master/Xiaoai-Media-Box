@@ -191,68 +191,6 @@ func validBase() Config {
 	}
 }
 
-// 直播探测/自动换线两个字段：默认值、0/负数归一、越界被 Validate 拒、显式 false 保留。
-func TestLiveProbeFieldsNormalizeValidate(t *testing.T) {
-	// 老配置（没有这两个键）：
-	//   - probe_seconds 缺省 → 默认 20
-	//   - auto_line_switch 缺省 → 开启（*bool 语义，与 scrobble 同理）
-	cfg := validBase()
-	cfg.Live = &LiveConfig{Subscriptions: []LiveSubscription{{Name: "a", URL: "http://x/s.m3u"}}}
-	if err := Normalize(&cfg, "/tmp/x.json"); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Live.ProbeSeconds != DefaultLiveProbeSeconds {
-		t.Fatalf("probe_seconds 缺省应为 %d，得到 %d", DefaultLiveProbeSeconds, cfg.Live.ProbeSeconds)
-	}
-	if !cfg.Live.AutoLineSwitchEnabled() {
-		t.Fatal("auto_line_switch 缺省应视为开启")
-	}
-	if cfg.Live.AutoLineSwitch == nil || !*cfg.Live.AutoLineSwitch {
-		t.Fatal("Normalize 应把开关显式置真（写回配置时键可见）")
-	}
-
-	// 0 / 负数 → 默认 20
-	for _, v := range []int{0, -5} {
-		c := validBase()
-		c.Live = &LiveConfig{ProbeSeconds: v}
-		if err := Normalize(&c, "/tmp/x.json"); err != nil {
-			t.Fatal(err)
-		}
-		if c.Live.ProbeSeconds != DefaultLiveProbeSeconds {
-			t.Fatalf("probe_seconds=%d 应归一成 %d，得到 %d", v, DefaultLiveProbeSeconds, c.Live.ProbeSeconds)
-		}
-	}
-
-	// 合法区间内保留；越界被 Validate 拒
-	c := validBase()
-	c.Live = &LiveConfig{ProbeSeconds: MaxLiveProbeSeconds}
-	if err := Normalize(&c, ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("probe_seconds=%d 应合法：%v", MaxLiveProbeSeconds, err)
-	}
-	c.Live.ProbeSeconds = MaxLiveProbeSeconds + 1
-	if err := c.Validate(); err == nil {
-		t.Fatal("probe_seconds 超上限应校验失败")
-	}
-	c.Live.ProbeSeconds = -3
-	if err := c.Validate(); err == nil {
-		t.Fatal("负数 probe_seconds（未经 Normalize）应校验失败")
-	}
-
-	// 显式 false 保留（用户真的关掉了自动换线）
-	off := false
-	c.Live.AutoLineSwitch = &off
-	c.Live.ProbeSeconds = DefaultLiveProbeSeconds
-	if c.Live.AutoLineSwitchEnabled() {
-		t.Fatal("显式 false 不该被覆盖成开启")
-	}
-	if err := c.Validate(); err != nil {
-		t.Fatalf("合法配置不该报错：%v", err)
-	}
-}
-
 // 直播信息展示口径：缺省 = 频道优先；只接受 channel/program。
 func TestLiveDisplayNormalizeValidate(t *testing.T) {
 	cfg := validBase()

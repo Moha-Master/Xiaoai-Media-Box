@@ -25,6 +25,7 @@
 #include "volume.h"
 #include "report.h"
 #include "loadmore.h"
+#include "http.h"
 #include "cJSON.h"
 
 #ifndef MP_OBJECT_NAME
@@ -221,6 +222,8 @@ static void set_source(const char *src, const char *type) {
 static void start_current(void);
 static void overlay_cancel(void);
 static void maybe_loadmore(void);
+static void live_status_suffix(char *out, size_t n);
+static void live_report_sig(char *out, size_t n);
 
 /* 覆盖层 stash 前置定义：play_status_json 要在覆盖层期间读主曲位置/audio_id。 */
 struct stash_state {
@@ -235,6 +238,7 @@ struct stash_state {
     int position_ms;
     int status;
     int media_type;
+    int direct; /* 1=被覆盖的是直连内容（含直播），结束后要恢复 g_direct */
 };
 static struct stash_state g_stash;
 
@@ -351,7 +355,8 @@ static const struct blobmsg_policy pol_operation[] = {
     [O_INSTR] = {.name = "instruction_id", .type = BLOBMSG_TYPE_STRING},
 };
 
-enum { U_URL, U_TYPE, U_GROUP, U_MEDIA, U_SRC, U_DIALOG, U_ID, U_INSTR, U_DUR, U_AUTH, __U_MAX };
+enum { U_URL, U_TYPE, U_GROUP, U_MEDIA, U_SRC, U_DIALOG, U_ID, U_INSTR, U_DUR, U_AUTH,
+       U_LIVE_SOURCES, U_LIVE_KEY, __U_MAX };
 static const struct blobmsg_policy pol_play_url[] = {
     [U_URL] = {.name = "url", .type = BLOBMSG_TYPE_STRING},
     [U_TYPE] = {.name = "type", .type = BLOBMSG_TYPE_INT32},
@@ -363,6 +368,8 @@ static const struct blobmsg_policy pol_play_url[] = {
     [U_INSTR] = {.name = "instruction_id", .type = BLOBMSG_TYPE_STRING},
     [U_DUR] = {.name = "duration", .type = BLOBMSG_TYPE_INT32},
     [U_AUTH] = {.name = "auth", .type = BLOBMSG_TYPE_BOOL},
+    [U_LIVE_SOURCES] = {.name = "live_sources", .type = BLOBMSG_TYPE_STRING},
+    [U_LIVE_KEY] = {.name = "live_key", .type = BLOBMSG_TYPE_STRING},
 };
 
 enum { L_STATUS, __L_MAX };
@@ -549,6 +556,8 @@ static const char *play_status_json(void) {
         rep_pos = g_stash.position_ms;
         snprintf(rep_id, sizeof(rep_id), "%s", g_stash.audio_id);
     }
+    char lsuf[224];
+    live_status_suffix(lsuf, sizeof(lsuf));
     if (status == 1 || status == 2) {
         char tl[512] = "";
         if (g_q.count > 0) {
@@ -562,17 +571,17 @@ static const char *play_status_json(void) {
                  "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d, \"media_type\": %d, "
                  "\"play_song_detail\": { \"audio_id\": \"%s\", \"position\": %d, \"duration\": %d }%s, "
                  "\"window_pull\": 1, \"source\": \"%s\", \"audio_type\": \"%s\", "
-                 "\"overlay\": %d, \"loadmore\": \"%s\" }",
+                 "\"overlay\": %d, \"loadmore\": \"%s\"%s }",
                  status, st.volume, st.loop_type, st.media_type,
                  rep_id, rep_pos, dur, tl,
-                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm));
+                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm), lsuf);
     } else {
         snprintf(g_info, sizeof(g_info),
                  "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d, "
                  "\"window_pull\": 1, \"source\": \"%s\", \"audio_type\": \"%s\", "
-                 "\"overlay\": %d, \"loadmore\": \"%s\" }",
+                 "\"overlay\": %d, \"loadmore\": \"%s\"%s }",
                  status, st.volume, st.loop_type,
-                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm));
+                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm), lsuf);
     }
     return g_info;
 }
@@ -685,10 +694,342 @@ static void alarm_volume_apply(int req_vol) {
     g_alarm_vol_active = 1;
 }
 
+/* ---------------- 直播多线路：设备侧切源（增强壳） ----------------
+ * 服务端通过 player_play_url 的 live_sources（JSON 数组，顺序与快照一致）
+ * 下发整组线路；url 是本次起播线路。设备自己看真实播放结果判活，失败时
+ * 先把当前线路标失败、立即 GET /api/device/live-sources?key=… 拉一次最新线路，
+ * 再切下一条不在本轮已试集合里的线路；全失败本地退避。原厂/旧壳没有这套字段，
+ * 仍走服务端单 URL（仅手动选线）。 */
+#define LIVE_MAX_SOURCES 8
+#define LIVE_STALL_MS 15000
+#define LIVE_STABLE_MS 60000
+
+enum { LS_IDLE = 0, LS_PLAYING, LS_SWITCHING, LS_BACKOFF, LS_PAUSED, LS_STOPPED };
+
+static struct {
+    int active;            /* 1=有直播会话（含 stopped，供上报） */
+    int gen;               /* 世代：新会话/停止后作废在途拉取回调 */
+    char key[QT_ID_MAX];   /* 频道 Key，拉最新线路时带回去 */
+    char audio_id[QT_ID_MAX];
+    int media_type;
+    int count;
+    char urls[LIVE_MAX_SOURCES][QT_URL_MAX];
+    int index;             /* 当前线路下标 */
+    int switches;          /* 本会话自动换线次数（不含同线重载） */
+    unsigned tried_mask;   /* 本轮已失败的线路 */
+    int state;
+    int backoff_step;
+    long next_retry_at;    /* CLOCK_MONOTONIC 毫秒 */
+    long last_progress_at;
+    long stable_since;
+    int last_pos;
+    int http_inflight;
+} L;
+static struct http_txn LHTTP;
+static int g_live_http_ok;
+static char g_live_query[96]; /* 派生自 report_url 的查询串（含前导 ?，可为空） */
+
+static long live_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static const char *live_state_name(void) {
+    switch (L.state) {
+    case LS_PLAYING: return "playing";
+    case LS_SWITCHING: return "switching";
+    case LS_BACKOFF: return "backoff";
+    case LS_PAUSED: return "paused";
+    case LS_STOPPED: return "stopped";
+    default: return "";
+    }
+}
+
+static void live_http_abort(void) {
+    if (g_live_http_ok && http_busy(&LHTTP)) http_cancel(&LHTTP);
+    L.http_inflight = 0;
+}
+
+/* 新内容/换台：直播会话整体作废（含已停止状态，避免旧 live_* 字段继续上报）。 */
+static void live_session_reset(void) {
+    L.gen++;
+    live_http_abort();
+    int keep_gen = L.gen;
+    memset(&L, 0, sizeof(L));
+    L.gen = keep_gen;
+    L.state = LS_IDLE;
+    g_direct = 0;
+    g_live_paused = 0;
+}
+
+static void live_apply_sources_json(const char *body, size_t len) {
+    if (!body || len == 0) return;
+    char *buf = malloc(len + 1);
+    if (!buf) return;
+    memcpy(buf, body, len);
+    buf[len] = 0;
+    cJSON *root = cJSON_Parse(buf);
+    free(buf);
+    if (!root) return;
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "lines");
+    if (!cJSON_IsArray(arr)) { cJSON_Delete(root); return; }
+    char old[LIVE_MAX_SOURCES][QT_URL_MAX];
+    int old_count = L.count;
+    memcpy(old, L.urls, sizeof(old));
+    int n = 0;
+    cJSON *it = NULL;
+    cJSON_ArrayForEach(it, arr) {
+        if (n >= LIVE_MAX_SOURCES) break;
+        if (!cJSON_IsString(it) || !it->valuestring[0]) continue;
+        snprintf(L.urls[n], sizeof(L.urls[n]), "%s", it->valuestring);
+        /* 地址变了（订阅刷新/重新签名）说明这条线值得再试一次 */
+        if (n >= old_count || strcmp(old[n], L.urls[n]) != 0)
+            L.tried_mask &= ~(1u << n);
+        n++;
+    }
+    cJSON_Delete(root);
+    if (n <= 0) return;
+    L.count = n;
+    if (L.index >= n) L.index = n - 1;
+    if (L.index < 0) L.index = 0;
+    L.tried_mask &= n >= 32 ? ~0u : ((1u << n) - 1u);
+}
+
+static void live_choose_next(void);
+static void live_enter_backoff(void);
+
+static void live_start_index(int idx) {
+    if (L.count <= 0 || idx < 0 || idx >= L.count) return;
+    L.index = idx;
+    L.state = LS_PLAYING;
+    L.last_pos = -1;
+    L.last_progress_at = live_now_ms();
+    L.stable_since = 0;
+    g_direct = 1;
+    g_live_paused = 0;
+    snprintf(st.audio_id, sizeof(st.audio_id), "%s", L.audio_id);
+    st.media_type = L.media_type;
+    snprintf(g_cur_url, sizeof(g_cur_url), "%s", L.urls[idx]);
+    engine_stop();
+    engine_play_url(L.urls[idx]);
+    st.status = 1;
+    reset_edge();
+    fprintf(stderr, "live: playing line %d/%d\n", idx + 1, L.count);
+}
+
+static void live_http_cb(struct http_txn *t, int ok, const char *body, size_t len, void *arg) {
+    (void)t;
+    int gen = (int)(intptr_t)arg;
+    if (gen != L.gen || !L.active || L.state != LS_SWITCHING) return;
+    L.http_inflight = 0;
+    if (ok && body && len > 0)
+        live_apply_sources_json(body, len);
+    else
+        fprintf(stderr, "live: refresh sources failed, trying cached list\n");
+    /* 覆盖层（TTS/报时）期间不抢引擎；等 overlay_finish 回来再继续切源 */
+    if (g_overlay) return;
+    live_choose_next();
+}
+
+static void live_request_sources(void) {
+    if (!L.active || L.state != LS_SWITCHING) return;
+    if (L.http_inflight) return;
+    if (!g_live_http_ok || !L.key[0]) {
+        live_choose_next();
+        return;
+    }
+    char path[384];
+    const char *q = g_live_query;
+    char sep = strchr(q, '?') ? '&' : '?';
+    snprintf(path, sizeof(path), "/api/device/live-sources%s%skey=%s", q, sep, L.key);
+    L.http_inflight = 1;
+    if (http_get(&LHTTP, path, live_http_cb, (void *)(intptr_t)L.gen) != 0) {
+        L.http_inflight = 0;
+        fprintf(stderr, "live: refresh request failed, trying cached list\n");
+        live_choose_next();
+    }
+}
+
+static void live_enter_backoff(void) {
+    static const long steps[] = {30000, 60000, 120000, 300000};
+    if (L.backoff_step < (int)(sizeof(steps) / sizeof(steps[0]))) L.backoff_step++;
+    int idx = L.backoff_step - 1;
+    if (idx >= (int)(sizeof(steps) / sizeof(steps[0])))
+        idx = (int)(sizeof(steps) / sizeof(steps[0])) - 1;
+    L.state = LS_BACKOFF;
+    L.next_retry_at = live_now_ms() + steps[idx];
+    L.tried_mask = 0;
+    g_direct = 0;
+    engine_stop();
+    reset_edge();
+    st.status = 0;
+    fprintf(stderr, "live: all %d lines failed, backoff %ld ms\n", L.count, steps[idx]);
+}
+
+static void live_choose_next(void) {
+    if (!L.active || L.state != LS_SWITCHING) return;
+    if (L.count <= 0) { live_enter_backoff(); return; }
+    unsigned full = L.count >= 32 ? ~0u : ((1u << L.count) - 1u);
+    if ((L.tried_mask & full) == full) { live_enter_backoff(); return; }
+    int prev = L.index;
+    int next = -1;
+    int i;
+    for (i = 1; i <= L.count; i++) {
+        int c = (prev + i) % L.count;
+        if (c < 0) c += L.count;
+        if (!(L.tried_mask & (1u << c)) && L.urls[c][0]) { next = c; break; }
+    }
+    if (next < 0) { live_enter_backoff(); return; }
+    if (next != prev) L.switches++;
+    live_start_index(next);
+}
+
+static void live_fail_now(const char *why) {
+    if (!L.active || L.state != LS_PLAYING) return;
+    if (L.index >= 0 && L.index < L.count)
+        L.tried_mask |= (1u << L.index);
+    fprintf(stderr, "live: line %d/%d failed (%s), refreshing sources\n",
+            L.index + 1, L.count, why);
+    g_direct = 0;
+    engine_stop();
+    reset_edge();
+    st.status = 0;
+    L.state = LS_SWITCHING;
+    live_request_sources();
+}
+
+static void live_resume_after_overlay(void) {
+    if (!L.active) return;
+    if (L.state == LS_STOPPED || L.state == LS_PAUSED) return;
+    if (L.state == LS_BACKOFF) return; /* 退避计时由 status_poll 接管 */
+    if (L.state == LS_SWITCHING) {
+        if (!L.http_inflight) live_request_sources();
+        return;
+    }
+    if (L.index >= 0 && L.index < L.count) {
+        g_direct = 1;
+        g_live_paused = 0;
+        set_source("live", "MUSIC");
+        snprintf(st.audio_id, sizeof(st.audio_id), "%s", L.audio_id);
+        st.media_type = L.media_type;
+        snprintf(g_cur_url, sizeof(g_cur_url), "%s", L.urls[L.index]);
+        engine_stop();
+        engine_play_url(L.urls[L.index]);
+        st.status = 1;
+        L.last_pos = -1;
+        L.last_progress_at = live_now_ms();
+        L.stable_since = 0;
+        reset_edge();
+        gap_hold_ms(8000);
+    }
+}
+
+/* 启动一个新的直播会话（h_play_url 调用前已经 overlay_cancel 清过旧会话）。 */
+static void live_session_start(const char *aid, int media_type, const char *play,
+                               const char *sources_json, const char *key) {
+    live_session_reset();
+    L.active = 1;
+    L.state = LS_PLAYING;
+    snprintf(L.audio_id, sizeof(L.audio_id), "%s", aid ? aid : "");
+    L.media_type = media_type;
+    snprintf(L.key, sizeof(L.key), "%s", key ? key : "");
+    int n = 0;
+    if (sources_json && *sources_json) {
+        cJSON *root = cJSON_Parse(sources_json);
+        if (root) {
+            if (cJSON_IsArray(root)) {
+                cJSON *it = NULL;
+                cJSON_ArrayForEach(it, root) {
+                    if (n >= LIVE_MAX_SOURCES) break;
+                    if (!cJSON_IsString(it) || !it->valuestring[0]) continue;
+                    snprintf(L.urls[n], sizeof(L.urls[n]), "%s", it->valuestring);
+                    n++;
+                }
+            }
+            cJSON_Delete(root);
+        }
+    }
+    if (n == 0 && play && *play) {
+        snprintf(L.urls[0], sizeof(L.urls[0]), "%s", play);
+        n = 1;
+    }
+    L.count = n;
+    L.index = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (!strcmp(L.urls[i], play)) { L.index = i; break; }
+    }
+    L.switches = 0;
+    L.tried_mask = 0;
+    L.backoff_step = 0;
+    L.next_retry_at = 0;
+    if (n <= 0) {
+        L.state = LS_STOPPED;
+        return;
+    }
+    live_start_index(L.index);
+}
+
+/* 直播状态上报（play_status_json 追加字段）与上报键。 */
+static void live_status_suffix(char *out, size_t n) {
+    out[0] = 0;
+    if (!L.active) return;
+    snprintf(out, n,
+             ", \"live_state\": \"%s\", \"live_line\": %d, \"live_lines\": %d, "
+             "\"live_line_switches\": %d, \"live_tried_mask\": %u",
+             live_state_name(), L.index, L.count, L.switches, L.tried_mask);
+}
+
+static void live_report_sig(char *out, size_t n) {
+    out[0] = 0;
+    if (!L.active) return;
+    snprintf(out, n, "%d|%s|%d|%d|%u",
+             L.active, live_state_name(), L.index, L.switches, L.tried_mask);
+}
+
+/* 从 mediaplayer_shell.conf 读取 report_url / report_token，派生拉线路的 HTTP 客户端。
+ * 与 loadmore 的 window 拉取同一套约定：token 复用 report_token（Bearer）；只支持 http://。 */
+static void live_init(const char *conf_path) {
+    char report_url[256] = "";
+    char token[96] = "";
+    if (conf_path) {
+        FILE *f = fopen(conf_path, "r");
+        if (f) {
+            char line[320];
+            while (fgets(line, sizeof(line), f)) {
+                char *eq = strchr(line, '=');
+                if (!eq) continue;
+                *eq = 0;
+                char *k = line;
+                while (*k == ' ' || *k == '\t') k++;
+                char *v = eq + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                size_t vl = strlen(v);
+                while (vl && (v[vl-1] == '\n' || v[vl-1] == '\r' || v[vl-1] == ' ' || v[vl-1] == '\t'))
+                    v[--vl] = 0;
+                if (!strcmp(k, "report_url")) snprintf(report_url, sizeof(report_url), "%s", v);
+                else if (!strcmp(k, "report_token")) snprintf(token, sizeof(token), "%s", v);
+            }
+            fclose(f);
+        }
+    }
+    const char *q = strchr(report_url, '?');
+    if (q) snprintf(g_live_query, sizeof(g_live_query), "%s", q);
+    if (report_url[0] && http_client_init(&LHTTP, report_url, token, 8000) == 0) {
+        g_live_http_ok = 1;
+        fprintf(stderr, "live: sources refresh enabled(%s)\n", g_live_query);
+    } else {
+        g_live_http_ok = 0;
+        fprintf(stderr, "live: sources refresh disabled (no valid report_url)\n");
+    }
+}
+
 /* 新内容起播时作废覆盖层状态，但**不恢复** stash。
  * 与 overlay_finish 的区别：finish 是“覆盖层正常结束 → 回到原内容”，
  * cancel 是“原内容已被替换/用户另起了内容 → 旧 stash 作废”。 */
 static void overlay_cancel(void) {
+    live_session_reset();
     overlay_queue_clear();
     if (!g_overlay && !g_stash.valid && !g_alarm) return;
     g_overlay = 0;
@@ -732,6 +1073,7 @@ static int overlay_start(const char *url, int media_type, const char *audio_id) 
                 g_stash.position_ms = engine_get_time_ms();
                 g_stash.status = engine_get_status();
                 g_stash.media_type = st.media_type;
+                g_stash.direct = 0;
                 g_stash.valid = 1;
             } else if (g_direct && g_cur_url[0]) {
                 /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
@@ -743,6 +1085,7 @@ static int overlay_start(const char *url, int media_type, const char *audio_id) 
                 g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
                 g_stash.status = engine_get_status();
                 g_stash.media_type = st.media_type;
+                g_stash.direct = 1;
                 g_stash.valid = 1;
             }
         }
@@ -789,6 +1132,18 @@ static void overlay_finish(void) {
         volume_set_percent(g_alarm_prev_vol);
         g_alarm_vol_active = 0;
     }
+    /* 直播会话在跑时：恢复的是"当前线路"（可能已在覆盖层期间换过），不是旧 stash URL；
+     * 若覆盖层开始前在切源/退避，则交回 live_resume_after_overlay 继续状态机。 */
+    if (L.active && L.state != LS_STOPPED && L.state != LS_PAUSED) {
+        snprintf(st.audio_id, sizeof(st.audio_id), "%s", L.audio_id);
+        st.media_type = L.media_type;
+        set_source("live", "MUSIC");
+        g_stash.valid = 0;
+        g_resume_seek_ms = -1;
+        g_resume_pause = 0;
+        live_resume_after_overlay();
+        return;
+    }
     if (!g_stash.valid) return;
     if (!g_stash.url[0]) {
         /* 不应发生（stash 失败即 valid=0）；留一条日志，别让恢复再次静默消失。 */
@@ -802,6 +1157,7 @@ static void overlay_finish(void) {
     snprintf(st.audio_id, sizeof(st.audio_id), "%s", g_stash.audio_id);
     snprintf(g_cur_url, sizeof(g_cur_url), "%s", g_stash.url);
     st.media_type = g_stash.media_type;
+    g_direct = g_stash.direct;
     if (g_stash.source[0])
         set_source(g_stash.source, g_stash.audio_type);
     g_stash.valid = 0;
@@ -957,15 +1313,27 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
     }
 
     if (!strcasecmp(act, "pause")) {
-        if (g_direct && url_is_live(g_cur_url)) {
-            /* 直播暂停 = 停拉流（不是把流冻在缓冲位置） */
+        if (L.active && !g_overlay && L.state != LS_STOPPED && L.state != LS_PAUSED) {
+            /* 直播暂停 = 停拉流（不是把流冻在缓冲位置）；暂停期间不跑自动切源 */
+            L.gen++;
+            live_http_abort();
+            engine_stop();
+            reset_edge();
+            L.state = LS_PAUSED;
+            g_direct = 0;
+            g_live_paused = 1;
+            st.status = 0;
+        } else if (g_direct && url_is_live(g_cur_url)) {
             engine_stop();
             g_live_paused = 1;
         } else if (engine_get_status() == 1) {
             engine_pause();
         }
     } else if (!strcasecmp(act, "play") || !strcasecmp(act, "continueplaying")) {
-        if (g_live_paused && g_cur_url[0]) {
+        if (L.active && !g_overlay && L.state == LS_PAUSED) {
+            /* 恢复用当前线路地址重开（HLS 追最新边缘）；过期则由看门狗触发换源 */
+            live_start_index(L.index);
+        } else if (g_live_paused && g_cur_url[0]) {
             engine_play_url(g_cur_url); /* 重发同一 m3u8，HLS 滑到最新边缘 */
             g_live_paused = 0;
         } else if (engine_get_status() == 2) {
@@ -983,7 +1351,20 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
          * 会被静默忽略（2026-12-06 实机复现）。直播要按“停拉流/重发 m3u8”处理，
          * 否则会把 HLS 冻在缓冲区位置。 */
         int stt = engine_get_status();
-        if (g_direct && url_is_live(g_cur_url) && !g_overlay) {
+        if (L.active && !g_overlay) {
+            if (L.state == LS_PLAYING || L.state == LS_SWITCHING || L.state == LS_BACKOFF) {
+                L.gen++;
+                live_http_abort();
+                engine_stop();
+                reset_edge();
+                L.state = LS_PAUSED;
+                g_direct = 0;
+                g_live_paused = 1;
+                st.status = 0;
+            } else if (L.state == LS_PAUSED) {
+                live_start_index(L.index);
+            }
+        } else if (g_direct && url_is_live(g_cur_url) && !g_overlay) {
             if (stt == 1) {
                 engine_stop();
                 g_live_paused = 1;
@@ -1005,6 +1386,17 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
         if (g_alarm) {
             g_alarm = 0;
             overlay_finish();
+        } else if (L.active) {
+            /* 用户主动停：显式标记 stopped，服务端据此 halted，不再猜 */
+            L.gen++;
+            live_http_abort();
+            L.state = LS_STOPPED;
+            L.tried_mask = 0;
+            g_direct = 0;
+            g_overlay = 0;
+            g_stash.valid = 0;
+            g_resume_seek_ms = -1;
+            engine_stop();
         } else {
             g_direct = 0;
             g_overlay = 0;
@@ -1046,6 +1438,21 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
     char aurl[QT_URL_MAX];
     const char *play = auth_url(url, need_auth, aurl, sizeof(aurl));
 
+    /* 直播（m3u8）优先于覆盖层判定：服务端 PlayType 默认 1，若先按 type==1 判成
+     * TTS 覆盖层，直播会被记成 source=tts/overlay=1 且丢掉暂停/恢复语义。 */
+    if (url_is_live(url)) {
+        const char *sources = tb[U_LIVE_SOURCES] ? blobmsg_get_string(tb[U_LIVE_SOURCES]) : "";
+        const char *lkey = tb[U_LIVE_KEY] ? blobmsg_get_string(tb[U_LIVE_KEY]) : "";
+        overlay_cancel();
+        queue_init(&g_q); /* 清掉遗留音乐队列：停直播后按机键播放不该复活旧歌单 */
+        set_source("live", "MUSIC");
+        loadmore_set_source(&g_lm, LM_NONE); /* 直播不参与队列续页 */
+        live_session_start(aid, type, play, sources, lkey);
+        if (L.state == LS_STOPPED) { reply_code(ctx, req, 120); return 0; }
+        reply_code(ctx, req, 0);
+        return 0;
+    }
+
     int is_overlay = (type == 1 || type == 11 ||
                       !strcmp(media, "alarm") || !strcmp(media, "chimehourly"));
     if (is_overlay) {
@@ -1065,8 +1472,8 @@ static int h_play_url(struct ubus_context *ctx, struct ubus_object *obj,
         }
     } else {
         overlay_cancel();
-        set_source(url_is_live(url) ? "live" : "url", "MUSIC");
-        loadmore_set_source(&g_lm, LM_NONE); /* 直播/单 URL 不参与队列续页 */
+        set_source("url", "MUSIC");
+        loadmore_set_source(&g_lm, LM_NONE); /* 单 URL 不参与队列续页 */
         snprintf(st.audio_id, sizeof(st.audio_id), "%s", aid ? aid : "");
         st.media_type = type;
         g_direct = 1;
@@ -1171,6 +1578,7 @@ static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
     /* 来源必须显式记下来：App 的 19 位 audio_id 走云端 matool，
      * 我们自己的 /s/<id> 走服务端 window 端点，不能混。 */
     loadmore_from_payload(&g_lm, music, repl);
+    live_session_reset();
     set_source(queue_payload_has_list_params(music) ? "app" : "music", "MUSIC");
 
     /* App 点播某一首时用 startaudioid 指定起始曲：列表通常已按该曲旋转，
@@ -1608,9 +2016,12 @@ static void status_poll(struct uloop_timeout *t) {
             } else {
                 overlay_finish(); /* TTS 结束 → 恢复主播放器 */
             }
+        } else if (L.active && L.state == LS_PLAYING) {
+            /* 直播会话：流结束/错误 → 设备侧自动换源（先拉最新线路） */
+            live_fail_now("播放结束或错误");
         } else if (g_direct) {
             if (!g_live_paused) {
-                /* 直连/直播流断或播完：标停，服务端 liveSync 兜底 */
+                /* 非直播直连：标停，等上层重新下发 */
                 g_direct = 0;
                 g_cur_url[0] = 0;
             }
@@ -1639,8 +2050,34 @@ static void status_poll(struct uloop_timeout *t) {
     if (!g_overlay && !g_direct && g_q.count <= 0)
         set_source("idle", "MUSIC");
 
-    if (report_active())
-        report_check(st.status, st.volume, st.audio_id, st.position_ms, report_body);
+    /* 直播看门狗：200ms 轮询里只做本地时间/位置比较；无进展 15s 触发换源。
+     * 覆盖层（TTS/报时）期间整体暂停，避免把覆盖层位置当成直播卡顿。 */
+    if (L.active && !g_overlay) {
+        long now = live_now_ms();
+        if (L.state == LS_PLAYING) {
+            if (st.position_ms != L.last_pos) {
+                L.last_pos = st.position_ms;
+                L.last_progress_at = now;
+                if (L.stable_since == 0) L.stable_since = now;
+            }
+            if (L.stable_since && now - L.stable_since >= LIVE_STABLE_MS) {
+                L.tried_mask = 0;
+                L.backoff_step = 0;
+                L.stable_since = now;
+            }
+            if (now - L.last_progress_at >= LIVE_STALL_MS)
+                live_fail_now("播放无进展");
+        } else if (L.state == LS_BACKOFF && now >= L.next_retry_at) {
+            L.state = LS_SWITCHING;
+            live_request_sources();
+        }
+    }
+
+    if (report_active()) {
+        char sig[64];
+        live_report_sig(sig, sizeof(sig));
+        report_check(st.status, st.volume, st.audio_id, st.position_ms, sig, report_body);
+    }
 
     uloop_timeout_set(t, 200);
 }
@@ -1670,6 +2107,7 @@ int main(int argc, char **argv) {
     queue_init(&g_q);
     loadmore_init(&g_lm, &g_q, conf);
     g_lm.reset_window = reset_window_cb;
+    live_init(conf);
     if (volume_init() == 0) {
         st.volume = volume_get_percent();
         st.origin_volume = st.volume;

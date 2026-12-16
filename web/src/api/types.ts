@@ -199,11 +199,11 @@ export interface LiveMeta {
   loaded: boolean
 }
 
-/** 直播源健康机状态（服务端 probeState） */
-export type LiveProbeState = 'probing' | 'healthy' | 'suspect' | 'switching' | 'halted'
+/** 直播会话状态（增强壳上报；原厂壳只有 playing / stopped） */
+export type LiveStreamState = 'playing' | 'switching' | 'backoff' | 'paused' | 'stopped' | ''
 
 /** 直播故障原因（fault=true 时有意义） */
-export type LiveFaultReason = 'source_dead' | 'zombie' | 'unreachable' | 'all_lines_failed' | 'halted' | ''
+export type LiveFaultReason = 'source_failed' | 'all_lines_failed' | 'halted' | ''
 
 /** state 帧与 /api/live/play 回执里的在播频道 */
 export interface LiveState {
@@ -216,16 +216,15 @@ export interface LiveState {
   lines: number
   started_at: number
   playing: boolean
-  /** 线路故障标记：换线过 / 全部失败 / 已暂停 / 用户已停止 时为真 */
+  /** 线路故障标记：换线中 / 全部失败 / 已暂停 / 已停止 时为真 */
   fault: boolean
   fault_reason: LiveFaultReason
-  /** 自动换线累计次数（本次在播周期） */
+  /** 自动换线累计次数（设备侧，本次在播周期） */
   line_switches: number
   /** 最近一次自动换线的 unix 秒；0 = 从未 */
   last_switch_at: number
-  probe_state: LiveProbeState
-  /** 最近一次源探测完成的 unix 秒；0 = 从未 */
-  probe_checked_at: number
+  /** 设备侧增强壳上报的直播状态；原厂壳为空或 playing/stopped */
+  state: LiveStreamState
   /** 本轮故障里已试过且失败的线路下标 */
   lines_tried: number[]
   /** 展示口径（服务端配置）：频道优先 / 节目优先 */
@@ -459,10 +458,6 @@ export interface AppConfig {
 export interface LiveConfig {
   subscriptions?: LiveSubscription[]
   refresh_minutes?: number
-  /** 断流自动换线总开关（缺省 = 开，服务端老配置兼容语义） */
-  auto_line_switch?: boolean
-  /** 源探测间隔（秒），0/缺省 = 20，上限 600 */
-  probe_seconds?: number
   /** 播放器信息展示口径：channel=频道优先（缺省），program=节目优先；服务端持久设置 */
   display?: 'channel' | 'program'
 }

@@ -10,6 +10,7 @@
 | POST | `/api/queue/move` | 重排：`{"from":8,"to":2}`（`to` 是移动后的下标）。当前曲身份不变，设备侧同步规则同上 |
 | GET | `/api/device` | 设备真相 + 队列摘要（`probe` / `audio_id` / `position_ms` / `last_error`） |
 | GET | `/api/device/window?speaker=&after=&n=` | **设备主动拉下一批曲目**（增强壳 `window_pull=true` 用）：`after` 是设备当前列表最后一项的 `audio_id`，**必须等于其 `url` 里 `/s/<id>` 的网易云 song id**；`n` 缺省跟随 `window`（最多 100）。Bearer 鉴权（不接受 `?token=`）。响应 `{ok,speaker,items[],has_more,reason}`；`reason` 为空表示成功，`empty` / `unknown_after` / `queue_end` / `busy` 时 `items:[]` 且 HTTP 仍 200（只有 `busy` 带 `has_more:true`） |
+| GET | `/api/device/live-sources?speaker=&key=` | **增强壳拉取直播最新线路**：设备自动换线触发时调用，返回当前订阅快照里该频道的最新线路列表 `{ok,key,lines[]}`。Bearer 鉴权（不接受 `?token=`）；当前未开播该频道返回 409，频道已不在快照返回 404 |
 | GET | `/api/search?q=&limit=&type=` | 搜索（不建队列）。`type=song`（默认，响应与旧版逐字节兼容）/ `playlist` / `artist` / `album` |
 | GET | `/api/search/hot` | 热搜词（只读） |
 | GET | `/api/recommend/playlists` | 推荐歌单：登录态个性化（`source=recommend`），未登录自动降级热门个性化（`source=personalized`） |
@@ -170,6 +171,26 @@ Authorization: Bearer <访问密码>
 立刻读会拿到 `{status:3, volume, loop_type}`（**没有 `play_song_detail`**），几秒后才回到
 `status:1`。2026-12-07 living 真机连续两次观测到。`3 = 加载中/过渡态`，**对账逻辑不得把它
 当成设备停止**（否则会把刚下发的整窗误判成停播并重推）。`1=播放中`、`2=暂停`、`0=停止`。
+
+### 直播多线路：设备侧自动换线
+
+服务端在 `player_play_url` 里向增强壳下发整组线路：`live_sources`（JSON 字符串数组，顺序与订阅快照一致）
+与 `live_key`（频道 Key）；`url` 是本次起播线路。壳本地根据真实播放结果切源，触发切换时先拉一次最新线路：
+
+```
+GET /api/device/live-sources?speaker=living&key=<频道Key>
+Authorization: Bearer <访问密码>
+```
+
+成功响应（HTTP 200）：`{"ok":true,"key":"<key>","lines":["<url1>","<url2>",...]}`。
+当前该音箱没在播这个频道 → 409；频道不在最新订阅快照里 → 404。壳拿到新列表后继续本地选线
+（地址变化的线路会重置已试标记）；全部线路失败进入本地退避（30s → 1m → 2m → 5m）。
+
+壳在 `player_get_play_status` 的 `info` 里追加 `live_state`（`playing\|switching\|backoff\|paused\|stopped`）、
+`live_line`、`live_lines`、`live_line_switches`、`live_tried_mask`；服务端镜像到 `/api/state` 的 `live` 块
+（`state` / `line` / `lines` / `line_switches` / `last_switch_at` / `fault` / `fault_reason` / `lines_tried`）。
+用户主动停由壳上报 `live_state=stopped`，服务端据此置 `fault_reason=halted`，不再依赖源探测。
+原厂壳忽略 `live_sources`/`live_key`，只播 `url`（仅手动切换线路），也不上报上述字段。
 
 ### 外部内容：`mode=external`（第三批契约）
 

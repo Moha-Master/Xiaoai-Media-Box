@@ -166,7 +166,7 @@ class XiaoAiMediaInfoSensor(CoordinatorEntity[XiaoAiCoordinator], SensorEntity):
                 "fault": bool(live.get("fault")),
                 "fault_reason": live.get("fault_reason") or None,
                 "line_switches": live.get("line_switches") or 0,
-                "probe_state": live.get("probe_state"),
+                "state": live.get("state") or None,
                 "program_title": now.get("title") or None,
                 "program_next": nxt.get("title") or None,
                 "program_start_ms": now.get("start_ms"),
