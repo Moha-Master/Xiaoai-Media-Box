@@ -212,10 +212,15 @@ static struct loadmore g_lm;
 
 /* 内容来源（第二批契约）：壳自己知道入口，原厂机靠 audio_meta 猜不出来。
  * 覆盖层期间报覆盖层来源，但 play_status_json 的 audio_id/position 仍报主曲。 */
-static const char *g_source = "idle";
+/* 必须存副本，不能存指针：恢复时 set_source(g_stash.source, …) 若存指针，
+ * g_source 与 g_stash.source 别名同一数组，下一次 overlay_start 的
+ * snprintf(g_stash.source, …, "%s", g_source) 变成同缓冲自拷贝，
+ * musl 实测把内容毁成空串 → 第二次覆盖层恢复后 source 永久卡在 tts
+ * （2026-12-19 真机 ovdbg 钉死：gs 与 stash 数组地址相同）。 */
+static char g_source[16] = "idle";
 static char g_audio_type[16] = "MUSIC";
 static void set_source(const char *src, const char *type) {
-    g_source = src ? src : "idle";
+    snprintf(g_source, sizeof(g_source), "%s", src ? src : "idle");
     snprintf(g_audio_type, sizeof(g_audio_type), "%s", type ? type : "MUSIC");
 }
 
@@ -1042,10 +1047,33 @@ static void overlay_cancel(void) {
     }
 }
 
+/* 调试埋点（-DOV_DEBUG 才编译）：procd 不接 stderr，落 /tmp 文件。
+ * 定位 stash/restore 的 source 异常用；发布镜像不带这个宏。 */
+#ifdef OV_DEBUG
+#include <stdarg.h>
+static void ovdbg(const char *fmt, ...) {
+    FILE *f = fopen("/tmp/ovdbg.log", "a");
+    if (!f) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    fprintf(f, "[%ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000L);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+#else
+#define ovdbg(...) ((void)0)
+#endif
+
 static int overlay_start(const char *url, int media_type, const char *audio_id) {
     if (!url || !*url) return 0;
     overlay_queue_clear();
     int cur_status = engine_get_status();
+    ovdbg("start: cur_status=%d g_source=%s stash.valid=%d qcnt=%d",
+          cur_status, g_source, g_stash.valid, g_q.count);
     /* 只有主播放器真的在播/暂停时才值得 stash。
      * 空闲（0）时队列里还留着上一首的 URL（stop 不清队列），若照样 stash，
      * TTS/提示音结束后 overlay_finish 会把它“恢复”成正在播放——表现为
@@ -1066,8 +1094,7 @@ static int overlay_start(const char *url, int media_type, const char *audio_id) 
                                           g_stash.url, sizeof(g_stash.url));
                 if (su != g_stash.url)
                     snprintf(g_stash.url, sizeof(g_stash.url), "%s", su ? su : "");
-                snprintf(g_stash.source, sizeof(g_stash.source), "%s",
-                         g_source ? g_source : "music");
+                snprintf(g_stash.source, sizeof(g_stash.source), "%s", g_source);
                 snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
                 snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
                 g_stash.position_ms = engine_get_time_ms();
@@ -1075,11 +1102,12 @@ static int overlay_start(const char *url, int media_type, const char *audio_id) 
                 g_stash.media_type = st.media_type;
                 g_stash.direct = 0;
                 g_stash.valid = 1;
+                ovdbg("stash(q): src=%s status=%d pos=%d aid=%s",
+                      g_stash.source, g_stash.status, g_stash.position_ms, g_stash.audio_id);
             } else if (g_direct && g_cur_url[0]) {
                 /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
                 snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
-                snprintf(g_stash.source, sizeof(g_stash.source), "%s",
-                         g_source ? g_source : "url");
+                snprintf(g_stash.source, sizeof(g_stash.source), "%s", g_source);
                 snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
                 snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
                 g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
@@ -1087,6 +1115,8 @@ static int overlay_start(const char *url, int media_type, const char *audio_id) 
                 g_stash.media_type = st.media_type;
                 g_stash.direct = 1;
                 g_stash.valid = 1;
+                ovdbg("stash(d): src=%s status=%d pos=%d", g_stash.source, g_stash.status,
+                      g_stash.position_ms);
             }
         }
     } else if (cur_status == 0) {
@@ -1128,6 +1158,8 @@ static int overlay_play_queued(void) {
 static void overlay_finish(void) {
     g_overlay = 0;
     engine_stop();
+    ovdbg("finish: valid=%d src=%s status=%d pos=%d L=%d",
+          g_stash.valid, g_stash.source, g_stash.status, g_stash.position_ms, L.active);
     if (g_alarm_vol_active) {
         volume_set_percent(g_alarm_prev_vol);
         g_alarm_vol_active = 0;
@@ -1144,22 +1176,54 @@ static void overlay_finish(void) {
         live_resume_after_overlay();
         return;
     }
-    if (!g_stash.valid) return;
+    if (!g_stash.valid) { ovdbg("finish: no-stash g_source=%s", g_source); return; }
     if (!g_stash.url[0]) {
         /* 不应发生（stash 失败即 valid=0）；留一条日志，别让恢复再次静默消失。 */
         fprintf(stderr, "overlay: stash url empty, skip restore\n");
         g_stash.valid = 0;
         return;
     }
-    engine_play_url(g_stash.url);
-    g_resume_seek_ms = g_stash.position_ms; /* 0 = 不 seek（直播追边缘） */
-    g_resume_pause = (g_stash.status == 2);
     snprintf(st.audio_id, sizeof(st.audio_id), "%s", g_stash.audio_id);
     snprintf(g_cur_url, sizeof(g_cur_url), "%s", g_stash.url);
     st.media_type = g_stash.media_type;
     g_direct = g_stash.direct;
     if (g_stash.source[0])
         set_source(g_stash.source, g_stash.audio_type);
+    int resume_status = g_stash.status;
+    /* 暂停曲恢复**绝不能**「先开播再补暂停」：引擎 start 后要到 core=3 才吃
+     * pause，pre_pause(+0x1c) 实测拦不住出声——歌曲开头会漏响一瞬
+     * （2026-12-19 probe/prepause_probe.c 在 living 实测：prepared→pre_pause→
+     * start 照样进 3、pos 前进）。改用 armed：prepare+seek 就绪但**不 start**，
+     * 对外维持 status=2 / position=stash 位置，零漏声；用户按播放时
+     * engine_resume 正常补 start，从 stash 位置落点（probe D 实证 seek 保留）。
+     * 在播曲走同一条路：arm 完当场 resume，start 落点=seek 位，不再从 0 闪头。
+     * arm 失败（URL 坏/prepare 报错）退回下面的旧路径。 */
+    int arm_rc = engine_arm(g_stash.url, g_stash.position_ms);
+    ovdbg("restore: arm_rc=%d resume_status=%d g_source=%s", arm_rc, resume_status, g_source);
+    if (arm_rc == 0) {
+        g_stash.valid = 0;
+        g_resume_pause = 0;
+        reset_edge();
+        if (resume_status == 2) {
+            st.status = 2;
+            st.position_ms = g_stash.position_ms;
+            g_resume_seek_ms = -1;
+            return;
+        }
+        engine_resume();
+        st.status = 1;
+        /* 兜底：prepared 阶段的 seek 对网络流不保证吃下，首拍若没落在 P 附近
+         * 再补一次（落在位时 seek 同值是无害的，见 status_poll 的容差判断）。 */
+        g_resume_seek_ms = g_stash.position_ms;
+        /* 恢复主播放器要现拉 302 直链 + 缓冲（实测 2.5~4s，网络慢时更久），
+         * 3s 窗口会漏出一帧 status=0 被服务端判"设备已停止"→ 重下整窗 → 当前曲从头播。
+         * 这里放宽到 8s；effective_status expire 后照旧如实报 0，真失败仍能判停。 */
+        gap_hold_ms(8000);
+        return;
+    }
+    engine_play_url(g_stash.url);
+    g_resume_seek_ms = g_stash.position_ms; /* 0 = 不 seek（直播追边缘） */
+    g_resume_pause = (g_stash.status == 2);
     g_stash.valid = 0;
     reset_edge();
     /* 恢复主播放器要现拉 302 直链 + 缓冲（实测 2.5~4s，网络慢时更久），
@@ -1337,7 +1401,10 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
             engine_play_url(g_cur_url); /* 重发同一 m3u8，HLS 滑到最新边缘 */
             g_live_paused = 0;
         } else if (engine_get_status() == 2) {
-            engine_resume();
+            /* armed 管线若已死（stop/播完边沿），resume 会失败——退回重新起播，
+             * 否则按钮看着没反应（服务端 startack 拿不到认领证据只会报失败，救不回）。 */
+            if (engine_resume() != 0 && !g_overlay && g_q.count > 0)
+                start_current();
         } else if (engine_get_status() == 0 && !g_overlay && g_q.count > 0) {
             /* 契约：play 的语义是“2/3 恢复，否则 play()”。
              * 设备被停成 0（TTS 收尾、外部 stop）时，用户点播放必须能重新起播，
@@ -1375,7 +1442,8 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
         } else if (stt == 1) {
             engine_pause();
         } else if (stt == 2) {
-            engine_resume();
+            if (engine_resume() != 0 && !g_overlay && g_q.count > 0)
+                start_current(); /* 同 play：armed 已死时重新起播 */
         } else if (stt == 0 && g_q.count > 0) {
             start_current();
         }
@@ -1559,6 +1627,32 @@ static int music_behavior_is_replace(const char *music) {
     return repl;
 }
 
+/* 来源判定不能只看 list_params：DLNA 渲染器下发的 AIVS payload 没有
+ * list_params，会被误记成 source=music，服务端 external.go 按 source 精确
+ * 分流，于是 DLNA 内容被当成自有音乐队列（2026-12-21 排查 DLNA 无法
+ * 起播时顺带发现）。payload 里 item_id.cp.name="dlna" 是明确标识。 */
+static const char *payload_source(const char *music) {
+    if (queue_payload_has_list_params(music)) return "app";
+    if (!music) return "music";
+    cJSON *root = cJSON_Parse(music);
+    if (!root) return "music";
+    const char *src = "music";
+    cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    if (!payload) payload = root;
+    cJSON *items = cJSON_GetObjectItemCaseSensitive(payload, "audio_items");
+    if (cJSON_IsArray(items)) {
+        cJSON *it = cJSON_GetArrayItem(items, 0);
+        cJSON *item_id = it ? cJSON_GetObjectItemCaseSensitive(it, "item_id") : NULL;
+        cJSON *cp = item_id ? cJSON_GetObjectItemCaseSensitive(item_id, "cp") : NULL;
+        cJSON *nm = cp ? cJSON_GetObjectItemCaseSensitive(cp, "name") : NULL;
+        if (cJSON_IsString(nm) && nm->valuestring &&
+            !strcasecmp(nm->valuestring, "dlna"))
+            src = "dlna";
+    }
+    cJSON_Delete(root);
+    return src;
+}
+
 static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
                         struct ubus_request_data *req, const char *method, struct blob_attr *msg) {
     (void)obj; (void)method;
@@ -1579,7 +1673,7 @@ static int h_play_music(struct ubus_context *ctx, struct ubus_object *obj,
      * 我们自己的 /s/<id> 走服务端 window 端点，不能混。 */
     loadmore_from_payload(&g_lm, music, repl);
     live_session_reset();
-    set_source(queue_payload_has_list_params(music) ? "app" : "music", "MUSIC");
+    set_source(payload_source(music), "MUSIC");
 
     /* App 点播某一首时用 startaudioid 指定起始曲：列表通常已按该曲旋转，
      * 但契约允许不旋转，必须按 id 定位，不能一律从 index 0 起。 */
@@ -2035,8 +2129,16 @@ static void status_poll(struct uloop_timeout *t) {
         raw = engine_get_raw_state();
     }
 
-    if (g_resume_seek_ms > 0 && (raw == 3 || raw == 4)) {
-        engine_seek_ms(g_resume_seek_ms);
+    /* >= 0 而非 > 0：-1 才是「无待恢复」哨兵。旧条件在 stash 位置=0 时
+     * （刚起播就暂停）永远不成立，g_resume_pause 从未执行，音乐直接续播
+     * （2026-12-19 与漏声同批修的雷）。arm 成功路径也可能挂兜底 seek：
+     * 已落在目标附近就跳过，不做无谓的同值 seek。 */
+    if (g_resume_seek_ms >= 0 && (raw == 3 || raw == 4)) {
+        if (g_resume_seek_ms > 0) {
+            int cur = engine_get_time_ms();
+            if (cur < g_resume_seek_ms - 800 || cur > g_resume_seek_ms + 5000)
+                engine_seek_ms(g_resume_seek_ms);
+        }
         g_resume_seek_ms = -1;
         if (g_resume_pause) {
             engine_pause();

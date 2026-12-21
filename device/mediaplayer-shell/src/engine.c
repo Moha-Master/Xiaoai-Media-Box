@@ -92,6 +92,18 @@ static struct {
     /* 显式停止态：wrapper 的 stop 只是暂停（core=4），reset 后是 core=5，
      * 没有独立的「已停止」值，必须自己记，否则状态会上报 3（过渡） */
     int stopped;
+    /* armed：prepare+seek 已做、**不 start**，对外表现为暂停。
+     * 2026-12-19 prepause_probe 实测（living）：
+     *   - pre_pause(+0x1c) 在 start 前调用拦不住出声（start 照样进 3、pos 前进）；
+     *   - start 之后 pause 要 100~200ms 才落地，加上缓冲残余，就是 TTS 结束后
+     *     闪响的那一瞬——暂停恢复唯一零漏声的做法是「压根不 start」；
+     *   - prepared(core=8) 阶段 seek 有效，且会保留到 start 落点（seek 10s →
+     *     start 后 pos 直接 10061ms）。
+     * 所以恢复暂停曲走 arm：prepare→（core 8 后）seek，不 start；用户真按播放
+     * 时 engine_resume 补 start，从目标位置无声起播。 */
+    int armed;
+    int armed_pos;  /* 对外报告的位置（ms） */
+    int armed_seek; /* >0 = 尚未 apply 的目标位：core 到 8 时 seek（armed 或 start 前都吃） */
     int prev_core;
 } E;
 
@@ -105,11 +117,27 @@ static int core_state(void) {
     return E.h ? E.h[0xfc / 4] : 0;
 }
 
-/* 补发延迟 start：prepare 完成后（core 8=就绪 / 4=暂停态也可 start） */
+/* 补发延迟 start：prepare 完成后（core 8=就绪 / 4=暂停态也可 start）。
+ * armed 的 seek 也在这里补：prepare 是异步的，core 到 8 才吃 seek。
+ * pending_start 路径同样先 seek 再 start（armed→resume 转换时 armed_seek
+ * 还挂着目标位；probe D 实证 prepared 阶段 seek 就是 start 的落点，
+ * 若这里不先 seek，会先演一段从 0 开始的画面再补跳，回到漏声老问题）。 */
 static void pump(void) {
-    if (!E.h || !E.pending_start) return;
+    if (!E.h) return;
     int c = core_state();
+    if (E.armed) {
+        if (E.armed_seek > 0 && c == WC_PREPARED) {
+            E.seek(E.h, E.armed_seek);
+            E.armed_seek = 0;
+        }
+        return; /* armed 永不自动 start */
+    }
+    if (!E.pending_start) return;
     if (c == WC_PREPARED || c == WC_PAUSED) {
+        if (E.armed_seek > 0) {
+            E.seek(E.h, E.armed_seek);
+            E.armed_seek = 0;
+        }
         E.start(E.h);
         E.pending_start = 0;
         E.started = 1;
@@ -171,6 +199,9 @@ int engine_init(void) {
     E.user_stop = 1;
     E.started = 0;
     E.stopped = 1;
+    E.armed = 0;
+    E.armed_pos = 0;
+    E.armed_seek = 0;
     E.prev_core = core_state();
     fprintf(stderr, "engine: ready (wrapper handle=%p core=%d)\n", (void *)E.h, E.prev_core);
     return 0;
@@ -197,6 +228,9 @@ int engine_play_url(const char *url) {
     E.user_stop = 0;
     E.started = 0;
     E.stopped = 0;
+    E.armed = 0;
+    E.armed_pos = 0;
+    E.armed_seek = 0;
 
     /* set_data_source 内部会 stop+release 旧 media/player（切曲不泄漏，实测 15 次
      * 反复切换 RSS 稳定 6.0~6.7MB），prep 前必须重新 prepare 才会重建管线 */
@@ -217,14 +251,66 @@ int engine_play_url(const char *url) {
     return 0;
 }
 
+/* 备播不发声：set_src + prepare +（就绪后）seek，**永不自动 start**。
+ * 对外状态映射成暂停（2/4），位置报 armed_pos。engine_resume 才真正起播，
+ * 且从 seek 落点开始（probe D 实证）。prepare 失败返回 -1 交调用方兜底。 */
+int engine_arm(const char *url, int seek_ms) {
+    if (!E.h || !url || !*url) return -1;
+
+    E.pending_start = 0;
+    E.user_stop = 0;
+    E.started = 0;
+    E.stopped = 0;
+    E.armed = 1;
+    E.armed_pos = seek_ms > 0 ? seek_ms : 0;
+    E.armed_seek = seek_ms > 0 ? seek_ms : 0;
+
+    if (E.set_src(E.h, url, NULL, 0) != 0) {
+        E.armed = 0;
+        return -1;
+    }
+    if (E.prepare(E.h) != 0) {
+        const char *a = strstr(url, "auth=");
+        if (a)
+            fprintf(stderr, "engine: arm prepare failed for %.*s auth=<redacted>\n",
+                    (int)(a - url), url);
+        else
+            fprintf(stderr, "engine: arm prepare failed for %s\n", url);
+        E.armed = 0;
+        E.armed_pos = 0;
+        E.armed_seek = 0;
+        return -1;
+    }
+    pump(); /* 本地文件通常即刻就绪，seek 当场落 */
+    return 0;
+}
+
 int engine_pause(void) {
     if (!E.h) return -1;
+    if (E.armed) return 0; /* armed 本来就对外表现为暂停 */
     E.pending_start = 0;
     return E.pause(E.h) == 0 ? 0 : -1;
 }
 
 int engine_resume(void) {
     if (!E.h) return -1;
+    if (E.armed) {
+        /* 用户真的按了播放：撤 armed、走正常 start 补发链（prepared 立即 start，
+         * 未就绪则由 pump 等 core 8）。armed_seek 保留——pump 会在 start 前先
+         * seek，让落点=目标位，不演一段从 0 开始的画面（probe D 实证有效）。
+         * 管线已死则交回上层重新下发。 */
+        E.armed = 0;
+        if (E.stopped || core_state() == WC_ENDED) {
+            E.armed_pos = 0;
+            E.armed_seek = 0;
+            return -1;
+        }
+        E.started = 1;
+        E.pending_start = 1;
+        E.pending_deadline = now_ms() + 15000;
+        pump();
+        return 0;
+    }
     E.started = 1;
     E.stopped = 0;
     return E.start(E.h) == 0 ? 0 : -1;
@@ -236,6 +322,9 @@ int engine_stop(void) {
     E.user_stop = 1;
     E.started = 0;
     E.stopped = 1;
+    E.armed = 0;
+    E.armed_pos = 0;
+    E.armed_seek = 0;
     /* wrapper 的 stop 只是 pause（core=4），必须 reset 才真正停（core=5、pos=0） */
     E.stop(E.h);
     if (E.reset) E.reset(E.h);
@@ -245,12 +334,24 @@ int engine_stop(void) {
 
 int engine_seek_ms(int ms) {
     if (!E.h || ms < 0) return -1;
+    if (E.armed) {
+        /* armed 期间的位置以我们记的目标为准；core 到 8 才吃 seek（probe D） */
+        E.armed_pos = ms;
+        if (core_state() == WC_PREPARED) {
+            E.seek(E.h, ms);
+            E.armed_seek = 0;
+        } else {
+            E.armed_seek = ms;
+        }
+        return 0;
+    }
     return E.seek(E.h, ms) == 0 ? 0 : -1;
 }
 
 int engine_get_time_ms(void) {
     if (!E.h) return 0;
     pump();
+    if (E.armed) return E.armed_pos;
     int v = 0;
     if (E.get_pos(E.h, &v) != 0) return 0;
     return v > 0 ? v : 0;
@@ -267,6 +368,7 @@ int engine_get_length_ms(void) {
 int engine_is_playing(void) {
     if (!E.h) return 0;
     pump();
+    if (E.armed) return 0;
     return !E.stopped && core_state() == WC_PLAYING;
 }
 
@@ -277,6 +379,7 @@ int engine_get_raw_state(void) {
     if (!E.h) return 0;
     pump();
     if (E.stopped) return 5;
+    if (E.armed) return 4; /* 备播不发声 = 暂停态（契约 4=Paused） */
     int c = core_state();
     switch (c) {
     case WC_PLAYING:
@@ -302,6 +405,7 @@ int engine_get_status(void) {
     if (!E.h) return 0;
     pump();
     if (E.stopped) return 0;
+    if (E.armed) return 2; /* 备播不发声：对外按暂停上报 */
     switch (core_state()) {
     case WC_PLAYING:
         return 1;
@@ -321,6 +425,7 @@ int engine_get_status(void) {
 int engine_take_ended(void) {
     if (!E.h || E.stopped) return 0;
     pump();
+    if (E.armed) return 0; /* 备播未 start，谈不上播完 */
     int c = core_state();
     int ended = 0;
     if (E.started && !E.user_stop && c == WC_ENDED && E.prev_core != WC_ENDED)

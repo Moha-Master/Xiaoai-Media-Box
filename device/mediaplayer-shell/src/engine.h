@@ -11,6 +11,9 @@ int engine_init(void);
 void engine_shutdown(void);
 
 int engine_play_url(const char *url);
+/* 备播不发声：prepare+seek、不 start，对外表现为暂停（见 engine.c armed 注释）。
+ * 用于「暂停态的覆盖层恢复」，杜绝 start 后再补 pause 的漏声窗口。 */
+int engine_arm(const char *url, int seek_ms);
 int engine_pause(void);
 int engine_resume(void);
 int engine_stop(void);

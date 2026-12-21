@@ -262,7 +262,7 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
 | 字段 | 值 | 说明 |
 |---|---|---|
 | `window_pull` | `1` | 能力位：**服务端读到 true 后不再替这台自动续推整窗** |
-| `source` | `music` / `app` / `live` / `tts` / `alarm` / `url` / `dlna` / `bt` / `idle` | 壳按入口自己判定：带 `list_params` 的 play_music=`app`，不带=`music`；play_resource 的 speak=`tts`，audio_player+src=alarm=`alarm`，chimehourly=`tts`；play_url=`url`（m3u8=`live`）；media_control/set_dlna_status=`dlna`/`bt` |
+| `source` | `music` / `app` / `live` / `tts` / `alarm` / `url` / `dlna` / `bt` / `idle` | 壳按入口自己判定：play_music 带 `list_params`=`app`，`audio_items[0].item_id.cp.name="dlna"`（DLNA 渲染器）=`dlna`，其余=`music`（2026-12-21 补）；play_resource 的 speak=`tts`，audio_player+src=alarm=`alarm`，chimehourly=`tts`；play_url=`url`（m3u8=`live`）；media_control/set_dlna_status=`dlna`/`bt` |
 | `audio_type` | 字符串 | `MUSIC` 或 `TTS`，对齐原厂 `audio_meta.audio_type` 的字符串形态 |
 | `overlay` | `0` / `1` | TTS/报时/闹钟占用主引擎期间为 1 |
 | `loadmore` | `cloud` / `server` / `none` | 当前上游来源；直播/单 URL 为 `none` |
@@ -311,6 +311,30 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
 - `status_mode` 留空时增强固件默认 `push`；用内置上报时保持 `push` 即可；
 - 校验要求：`control` 或 `status_mode` 任一是 `ssh`，都必须配置 `ssh_host` 且有 SSH 凭据。
 
+## DLNA 长直链与来源标记（2026-12-21 修复）
+
+- **队列 URL 缓冲必须容得下带签名的直链**：`QT_URL_MAX` 从 512 提到 **2048**。
+  实测 `xiaoai-dlna-render` 下发的 bilibili 直播回放直链长 **743 字符**，旧缓冲被
+  `copy_str` 截成 511 字符 → libvlc 请求残缺 URL，CDN 回 **403**，播放起不来
+  （实机证据：完整 URL 在设备上 `curl` 200；截到 511 字符就是 403，且 403 日志里
+  的 URL 结尾与截断位置逐字吻合）。这条直链签名本身有效（deadline 还有约 2 小时），
+  不是过期也不是防盗链。`QT_MAX=200` 时队列多占约 300KB，设备可用内存约 18MB。
+- **DLNA 内容要上报 `source=dlna`**：`h_play_music()` 原来只按有无 `list_params`
+  判来源，DLNA 渲染器的 AIVS payload 没有该字段 → 被误记成 `music`，服务端
+  `external.go` 按 source 精确分流，会把 DLNA 内容当自有队列。现在优先识别
+  `audio_items[0].item_id.cp.name="dlna"`。真机验证：743 字符 URL 起播后
+  `status=1`、position 持续前进、`source=dlna`。
+- **「只播音频 / no-video」救不了这条流**（2026-12-21 实测否定）：用真实 bilibili
+  直链受控复现，`prepare` 阶段 RSS 以 1~2MB/s 从 6.5MB 涨到 **16.2MB**，
+  全程 `status=3`（缓冲中，从未进入播放），约 8s 后进程被 OOM Killer 杀死。
+  VLC 从这条流读到 `duration=5949314ms`（约 99 分钟），疑似超长/无限流让解封装
+  持续膨胀。三种方案都验证无效：① 在 MRL 后追加 ` :no-video` 被 wrapper 把空格
+  转成 `+`，HTTP 请求变成 `/x.mp4+:no-video` → 404；② `libvlc_video_set_track(-1)`
+  返回 -1；③ **interpose `libvlc_new` 注入 `--no-video` 确实生效**（wrapper 传 39 个
+  参数、无 `--video` 覆盖项），但真实流仍在 `prepare` 阶段 RSS 16844KB 被 Kill。
+  结论：内存爆在**解封装/缓冲**而非视频解码；这类源只能在控制点/服务端先转成
+  纯音频短流再投（见下面「电视直播 OOM 结论」），不应再往「跳过视频解码」方向改壳。
+
 ## 报时/闹钟音量与覆盖层过渡（2026-12-07 对齐原厂）
 
 - **报时和闹钟用独立音量档位，不跟媒体音量**。alarmd 把档位作为 `player_play_resource`
@@ -351,6 +375,22 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
   就是 tts 自己；恢复后设备会一直上报 `source:"tts"` / `audio_type:"TTS"` 而实际在放音乐，
   污染服务端的外部内容判断与 HA 展示。恢复时按 stash 值原样还原（`music` / `app` / `live` /
   `url` 都适用），不要把 source 写死成 music。
+- **暂停曲恢复绝不能「先开播再补暂停」**（2026-12-19 修复）：`overlay_finish()` 恢复暂停态
+  时旧路径是 `engine_play_url` 立刻从 0 起播，等 `status_poll` 下一拍才 `seek + pause`，
+  引擎 start 到吃 pause 之间约 100~200ms 加上缓冲残余会漏响一瞬；wire slot `+0x1c
+  pre_pause` 实测拦不住出声（`prepared→pre_pause→start` 照样进 core=3、pos 前进，见
+  `probe/prepause_probe.c`）。现在 `overlay_finish()` 改走 `engine_arm(url, pos_ms)`：
+  `set_src + prepare`，core 到 8 后在 prepared 阶段 `seek`，**永不 start**，对外维持
+  status=2 / stash 位置；用户真按播放时 `engine_resume()` 撤 armed、补 `pump()` 的
+  delayed start（先 seek 再 start，落点=目标位）。arm 失败才退回旧的 play 路径。
+  在播曲恢复也走同一路径（arm 完立刻 resume），避免「从 0 闪头」。同时 `g_resume_seek_ms`
+  的哨兵改成 `-1`、判断改 `>= 0`（旧 `> 0` 在暂停位置恰为 0 时永假，`g_resume_pause`
+  不执行会直接续播）。
+- **`g_source` 必须是 `char[]` 字符数组，不能是 `const char *` 指针**（2026-12-19 修复）：
+  指针版在 `set_source(g_stash.source, …)` 恢复时会与 `g_stash.source` 数组别名，下一次
+  `overlay_start` 执行 `snprintf(g_stash.source, …, "%s", g_source)` 变成同缓冲自拷贝，
+  musl 实测把内容毁成空串 → 第二次覆盖层结束后 `source` 永久卡在 `tts`（ovdbg 钉死
+  `gs` 与 stash 数组同地址）。改成字符数组后 `set_source` 永远拷贝副本，无别名。
 - **`player_play_operation` 必须支持 `action:"toggle"`**：机身播放/暂停键走
   `mphelper play_toggle` → `toggle`，缺了它按键静默失灵。语义：1→暂停、2→恢复、
   0 且队列非空→重新起播；直播下按"停拉流 / 重发 m3u8 追边缘"处理，不能走 `engine_pause`。

@@ -2,7 +2,12 @@
 #define MP_QUEUE_H
 
 #define QT_MAX 200
-#define QT_URL_MAX 512
+/* DLNA 控制点下发的直链实测 743 字符（bilibili 带签名参数），
+ * 512 会被 copy_str 截成 511 字符 → CDN 回 403、播放起不来
+ * （2026-12-21 排查 xiaoai-dlna-render 时实机确认：完整 URL curl 200、
+ * 截到 511 字符就是 403，且 403 日志里的 URL 结尾与截断位置逐字吻合）。
+ * 2048 留出余量；QT_MAX=200 时队列多占约 300KB，设备可用内存 18MB，可接受。 */
+#define QT_URL_MAX 2048
 #define QT_ID_MAX 96
 #define QT_NAME_MAX 96
 
