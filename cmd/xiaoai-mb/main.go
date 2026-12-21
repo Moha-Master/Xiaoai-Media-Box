@@ -137,8 +137,14 @@ func main() {
 		doLogin = flag.String("login", "", "交互式登录后退出：ncm | xiaomi")
 		authChk = flag.Bool("auth-check", false, "检查小米认证文件：强制续期一次并验证，然后退出")
 		noPass  = flag.Bool("no-password", false, "关闭 WebUI/接口的访问密码（仅建议在已由反代保护或单机调试时使用）")
+		showVer = flag.Bool("version", false, "打印版本号并退出")
 	)
 	flag.Parse()
+
+	if *showVer {
+		fmt.Println("xiaoai-mb " + app.Version())
+		return
+	}
 
 	workDir := expandHome(*dirFlag)
 	if workDir == "" {
@@ -297,8 +303,8 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("xiaoai-mb 启动：%s  音质=%s  推流=%s  音箱=%d 台",
-		cfg.Listen, cfg.Quality, cfg.StreamMode, daemon.SessionCount())
+	log.Printf("xiaoai-mb %s 启动：%s  音质=%s  推流=%s  音箱=%d 台",
+		app.Version(), cfg.Listen, cfg.Quality, cfg.StreamMode, daemon.SessionCount())
 	if cfg.ScrobbleEnabled() {
 		log.Printf("☁️  播放记录写回：开启（至少 %d 秒；clientlog3 / NCBL）", cfg.ScrobbleMinSeconds)
 	} else {

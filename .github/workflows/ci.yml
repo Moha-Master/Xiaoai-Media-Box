@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "$out"
+            echo "请先执行 gofmt -w ."
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Windows 交叉编译回归（防止平台专属代码悄悄坏掉）
+        run: GOOS=windows GOARCH=amd64 go build ./...
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 前端类型检查 + 构建（vue-tsc + vite）
+        run: cd web && npm ci && npm run build

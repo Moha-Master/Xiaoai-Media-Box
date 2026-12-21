@@ -1,0 +1,24 @@
+# PyPI 元数据源（packaging/make_wheel.py 读取它拼平台 wheel）。
+#
+# 版本号**不在这里**：git tag 是唯一事实源，发布时 CI 通过
+# `make_wheel.py --version <tag>` 注入（见 docs/RELEASE.md）。本文件只放静态元数据。
+#
+# 放在 packaging/ 而不是仓库根，是因为本项目不是 Python 包——wheel 由脚本
+# 手工拼装（二进制进 scripts/ 数据目录），不需要也不使用构建后端。
+
+[project]
+name = "xiaoai-media-box"
+description = "小爱盒子 Xiaoai Media Box：把网易云音乐 / 电视直播推给小爱音箱播放，内置 DLNA 投屏接收（MediaRenderer）"
+requires-python = ">=3.8"
+authors = [{ name = "Moha-Master", email = "hongkongreporter@outlook.com" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+]
+
+[project.urls]
+Homepage = "https://github.com/Moha-Master/Xiaoai-Media-Box"
+Repository = "https://github.com/Moha-Master/Xiaoai-Media-Box"
+Issues = "https://github.com/Moha-Master/Xiaoai-Media-Box/issues"

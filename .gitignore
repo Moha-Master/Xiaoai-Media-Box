@@ -3,6 +3,10 @@ bin/
 xiaoai-ncm
 xiaoai-ncm.exe
 
+# CI / 发布构建产物（docs/RELEASE.md）
+/dist/
+/release/
+
 # 运行时数据（含登录凭据，绝不能提交）
 config.json
 cookie.json

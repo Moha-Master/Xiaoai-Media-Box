@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # HACS 的更新判定 = 最新 release tag vs manifest.json 版本，二者必须一致。
+      # 正常流程由 scripts/release.sh 保证；这里是最后防线，不一致直接失败。
+      - name: 校验 HA manifest 版本与 tag 一致
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag[1:] if tag.startswith("v") else tag
+          with open("custom_components/xiaoai_mb/manifest.json", encoding="utf-8") as f:
+              mv = json.load(f)["version"]
+          if mv != ver:
+              sys.exit(f"manifest version {mv!r} != tag {tag!r}：请运行 scripts/release.sh {ver} 重新打 tag")
+          print(f"manifest == tag（{ver}）✓")
+          EOF
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: 构建前端（产物由 go:embed 内嵌进二进制）
+        run: |
+          cd web && npm ci && npm run build
+          touch ../internal/app/web/dist/.gitkeep
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # 版本号唯一来源 = tag。二进制经 -ldflags 注入，wheel 经 --version 注入。
+      - name: 交叉编译 5 平台二进制 + 拼平台 wheel
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          PKG=github.com/Moha-Master/Xiaoai-Media-Box
+          LDFLAGS="-s -w -X $PKG/internal/app.version=$TAG"
+          mkdir -p release dist bin-stage
+          mk() { # $1=os $2=arch $3=wheel 平台 tag
+            os=$1; arch=$2; plat=$3
+            GOOS=$os GOARCH=$arch CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
+              -o bin-stage/xiaoai-mb ./cmd/xiaoai-mb
+            python3 packaging/make_wheel.py --binary bin-stage/xiaoai-mb \
+              --version "$VER" --plat "$plat" --outdir dist
+            if [ "$os" = windows ]; then
+              cp bin-stage/xiaoai-mb bin-stage/xiaoai-mb.exe
+              (cd bin-stage && zip -q -9 "../release/xiaoai-mb-$VER-$os-$arch.zip" xiaoai-mb.exe)
+              rm -f bin-stage/xiaoai-mb.exe
+            else
+              tar -czf "release/xiaoai-mb-$VER-$os-$arch.tar.gz" -C bin-stage xiaoai-mb
+            fi
+            rm -f bin-stage/xiaoai-mb
+          done
+          mk linux  amd64 manylinux_2_17_x86_64.manylinux2014_x86_64
+          mk linux  arm64 manylinux_2_17_aarch64.manylinux2014_aarch64
+          mk darwin amd64 macosx_10_13_x86_64
+          mk darwin arm64 macosx_11_0_arm64
+          mk windows amd64 win_amd64
+          (cd release && sha256sum xiaoai-mb-* > sha256sums.txt && cat sha256sums.txt)
+          ls -lh dist release
+
+      - name: 创建 GitHub Release（二进制 + 校验和）
+        uses: ncipollo/release-action@v1
+        with:
+          artifacts: release/*
+          generateReleaseNotes: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 需要仓库 Secrets 里配置 PYPI_API_TOKEN（一次性设置见 docs/RELEASE.md）。
+      # skip-existing 让重跑安全：GitHub Release 已建时只补传 wheel。
+      - name: 发布到 PyPI（平台 wheel）
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true

@@ -1,6 +1,15 @@
 BIN := bin/xiaoai-mb
 GO ?= go
-LDFLAGS := -s -w
+# 版本号：git tag 是唯一事实源（docs/RELEASE.md）。无 tag 时缺省 dev；
+# 打 tag 后本地构建显示 v0.1.0 / v0.1.0-3-gabc123（未提交改动带 -dirty）。
+GIT_DESCRIBE := $(shell git describe --tags 2>/dev/null)
+ifeq ($(strip $(GIT_DESCRIBE)),)
+VERSION := dev
+else
+VERSION := $(shell git describe --tags --always --dirty 2>/dev/null)
+endif
+PKG := github.com/Moha-Master/Xiaoai-Media-Box
+LDFLAGS := -s -w -X $(PKG)/internal/app.version=$(VERSION)
 WEB := web
 # 前端产物落在 Go 包目录里，由 internal/app/web.go 的 go:embed 内嵌
 WEB_DIST := internal/app/web/dist

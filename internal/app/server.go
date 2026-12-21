@@ -537,11 +537,17 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 }
 
-// version / api 是给外部控制器（HA 集成）做兼容判断用的，改动契约时同步 +1。
-const (
-	version = "0.2.0"
-	apiVer  = 1
-)
+// version 是发布版本号：构建期经 -ldflags -X 注入（见 Makefile 与
+// .github/workflows/release.yml），非发布构建缺省 dev。git tag 是唯一事实源，
+// 机制说明见 docs/RELEASE.md。
+var version = "dev"
+
+// apiVer 是给外部控制器（HA 集成）做兼容判断用的契约版本，改动契约时同步 +1。
+// 与发布版本号相互独立。
+const apiVer = 1
+
+// Version 返回当前构建的版本号（/healthz、设置页、-version flag、启动日志共用）。
+func Version() string { return version }
 
 func (a *App) hHealth(w http.ResponseWriter, r *http.Request) {
 	uid, nick, accErr := a.ne.Account()

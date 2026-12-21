@@ -21,6 +21,16 @@
    └──────────────────────┘
 ```
 
+## 安装
+
+- **服务端二进制**：从 [Releases](https://github.com/Moha-Master/Xiaoai-Media-Box/releases)
+  下载对应平台的包（linux/darwin 为 tar.gz，Windows 为 zip），校验 sha256 后运行；
+- **pipx**：`pipx install xiaoai-media-box`（PyPI，装出来就是同一个二进制）；
+- **HA 集成**：HACS 添加本仓库为 custom repository（类型 Integration）。
+
+版本机制与发布流程见 [docs/RELEASE.md](docs/RELEASE.md)（git tag 唯一事实源，
+`scripts/release.sh` 一条龙）。
+
 ## 快速开始
 
 ```bash

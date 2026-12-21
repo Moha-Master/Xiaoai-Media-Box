@@ -2,5 +2,6 @@
   "name": "Xiaoai Media Box",
   "render_readme": true,
   "homeassistant": "2024.6.0",
-  "zip_release": false
+  "zip_release": false,
+  "hide_default_branch": true
 }
