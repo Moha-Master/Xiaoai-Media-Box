@@ -71,7 +71,7 @@ jobs:
               tar -czf "release/xiaoai-mb-$VER-$os-$arch.tar.gz" -C bin-stage xiaoai-mb
             fi
             rm -f bin-stage/xiaoai-mb
-          done
+          }
           mk linux  amd64 manylinux_2_17_x86_64.manylinux2014_x86_64
           mk linux  arm64 manylinux_2_17_aarch64.manylinux2014_aarch64
           mk darwin amd64 macosx_10_13_x86_64
