@@ -55,8 +55,20 @@ type Session struct {
 	//   - push：静默超过阈值；
 	//   - poll / 长连接：连续 probeFailThreshold 次"拿不到状态"的探测失败。
 	// unreachable 期间整个播放器冻结：进度停在 frozenPosMs，对外一律报"未知"。
-	pushTim     pushTiming   // 由配置推出来的推送节奏与静默阈值
-	lastPushAt  atomic.Int64 // 上次拿到设备数据的 Unix 秒（拉取 / 推送都记）
+	pushTim    pushTiming   // 由配置推出来的推送节奏与静默阈值
+	lastPushAt atomic.Int64 // 上次拿到设备数据的 Unix 秒（拉取 / 推送都记）
+	// seek 冻结：跳转后把 DLNA 显示位置钉在目标值，直到设备报出比冻结时刻
+	// 更新的一帧（设备引擎重启要几秒，远拖整管线重启要几十秒，期间旧位置
+	// 不可信）。见 dlnaStatus / setSeekFreeze。
+	seekFreezeAt  atomic.Int64 // 冻结时刻（Unix 纳秒）；0 = 未冻结
+	seekFreezePos atomic.Int64 // 冻结的显示位置（毫秒）
+	// castBusy：有投屏起播 / seek 重启正在进行（startDLNAAtLocked 未返回）。
+	// 期间旧流的残留帧不得解除 seek 冻结（见 dlnaStatus 的三重条件）。
+	castBusy atomic.Bool
+	// dlnaStartMu 串行化投屏起播、seek 重启与停止：防止前一个重启未提交时
+	// 第二个 Seek 再进管线启动——两个 Start 会互杀流，先者报错 → SOAP fault
+	// → 控制点轮询循环永久冻结（B站实测行为）。
+	dlnaStartMu sync.Mutex
 	unreachable atomic.Bool
 	frozenPosMs atomic.Int64
 	// 连续探测失败计数（传输类 + 命令类；空状态/鉴权除外）。healthMu 与 poll.mu
@@ -182,6 +194,11 @@ type Session struct {
 	liveMu sync.Mutex
 	live   *liveRef
 
+	// DLNA 投屏（见 dlna.go）。cast != nil = 这台音箱当前归投屏管，
+	// 与 live 一样让音乐调度整体旁路；castMu 护住它的读改写。
+	castMu sync.Mutex
+	cast   *castRef
+
 	// 外部内容 / 未知内容（见 external.go）
 	// extMu 护住 ext：写点在 syncExternal（调度器），读点在状态快照/SSE。
 	extMu sync.Mutex
@@ -286,6 +303,7 @@ func (s *Session) start(parent context.Context) {
 
 // stop 优雅关闭 Session（取消 context，触发队列快照落盘与播放记录结算）。
 func (s *Session) stop() {
+	s.exitDLNA("音箱停止")
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -356,6 +374,7 @@ func speakerNeedsSessionRecreate(oldSp, newSp config.SpeakerConfig) bool {
 func (s *Session) startCurrent(ctx context.Context) error {
 	// 任何音乐起播都覆盖直播与外部内容：清掉 live 与 ext 标记，随后的 Play 会顶掉设备上的播放流。
 	// （用户约定：不做「多内容各存一份状态」，直接覆盖，简单且稳。）
+	s.exitDLNA("音乐起播")
 	s.exitLive("音乐起播")
 	s.clearExternal()
 	s.clearPendingEdit()
@@ -1087,9 +1106,16 @@ func (s *Session) pollOnce(ctx context.Context) {
 // updateDeviceStatus 里赋值，但「数据过期」和「设备离线」若各看一把钟，
 // 就可能出现 device 块消失了却没判离线（或反之）的中间态，排查时极难对齐。
 func (s *Session) deviceFresh() (player.DeviceStatus, bool) {
+	st, _, ok := s.deviceFreshAt()
+	return st, ok
+}
+
+// deviceFreshAt 与 deviceFresh 相同，但额外返回这份状态的获取时刻
+// （DLNA 的 GetPositionInfo 用它做本地插值，见 dlnaStatus）。
+func (s *Session) deviceFreshAt() (player.DeviceStatus, time.Time, bool) {
 	st, at, ok, _ := s.device.get()
 	if !ok {
-		return st, false
+		return st, time.Time{}, false
 	}
 	ttl := 3 * s.probeEvery
 	if s.pushMode() {
@@ -1102,9 +1128,9 @@ func (s *Session) deviceFresh() (player.DeviceStatus, bool) {
 		ttl = 45 * time.Second
 	}
 	if time.Since(at) > ttl {
-		return st, false
+		return st, time.Time{}, false
 	}
-	return st, true
+	return st, at, true
 }
 
 // probeNow 同步拉一次设备状态，probeMu 保证同一时刻只有一个探测。
@@ -1161,9 +1187,10 @@ func (s *Session) runScheduler(ctx context.Context) {
 			// 可达性：推送静默超时 → 冻结整个播放器（见 poll.go 的 push 部分）
 			s.checkPushLiveness()
 			live := s.isLive()
+			casting := s.isDLNA()
 			// 预计播完：设备侧可能已经切歌了，立刻探一次，别等下一个 status_poll。
 			// 「播完」按可播区间算——试听曲在片段终点就该切，不能按 4 分钟的原曲总长爬。
-			if v := s.q.View(0); !live && v.Current != nil && v.Playing && v.DurationMs > 0 &&
+			if v := s.q.View(0); !live && !casting && v.Current != nil && v.Playing && v.DurationMs > 0 &&
 				v.PositionMs >= v.Current.PlayableEndMs()-1200 {
 				if s.endProbeID != v.Current.ID || time.Since(s.endProbeAt) > 2*time.Second {
 					s.endProbeID = v.Current.ID
@@ -1181,13 +1208,17 @@ func (s *Session) runScheduler(ctx context.Context) {
 						// 直播对账：认频道身份/播放态，绝不碰音乐队列（见 live.go）。
 						// 音乐路径在直播下会把陌生 audio_id 判成「外部内容抢占」→ 重推窗口。
 						s.liveSync(st)
+					} else if casting {
+						// 投屏对账：只更新投屏自己的状态，绝不碰音乐队列，
+						// 也不把服务端自己下发的 dlna 内容当外部抢占。
+						s.dlnaSync(st)
 					} else {
 						s.syncWithDevice(ctx, st)
 					}
 				}
 			}
-			if live {
-				// 直播模式整体旁路音乐推进：不自动接歌、不续杯、不累计播放时长
+			if live || casting {
+				// 直播 / 投屏模式整体旁路音乐推进：不自动接歌、不续杯、不累计播放时长
 				// （否则会把直播当歌唱到点切歌，还会把时长写回网易云）、不推歌词。
 				// 落盘照常：接管时队列已清空，这里只会把「空队列」这一事实记下去。
 				// 自动换线在增强壳侧（设备看真实播放结果），服务端只等上报。

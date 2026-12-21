@@ -2,6 +2,7 @@ import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import * as api from '../api/client'
 import type {
   Account,
+  DLNAState,
   LiveGroup,
   LiveMeta,
   LiveState,
@@ -59,11 +60,28 @@ function createPlayerStore() {
   const optimistic = ref<OptimisticIntent | null>(null)
   const mode = computed(() => {
     if (state.value?.mode === 'live') return 'live'
+    if (state.value?.mode === 'dlna') return 'dlna'
     if (state.value?.mode === 'external') return 'external'
     return 'music'
   })
   const isLive = computed(() => mode.value === 'live')
+  const isDlna = computed(() => mode.value === 'dlna')
   const isExternal = computed(() => mode.value === 'external')
+  // 投屏也是一台音箱当前唯一的来源：服务端在 dlna 块里给标题/时长/位置，
+ // 合成一个 Track 让 PlayerBar / NowView 复用现有的展示骨架。
+  const dlna = computed<DLNAState | null>(() => (isDlna.value ? state.value?.dlna || null : null))
+  const dlnaTrack = computed<Track | null>(() => {
+    const d = dlna.value
+    if (!d) return null
+    return {
+      id: 0, // 不是网易云歌曲，别去请求调色板/歌词
+      name: d.title || 'DLNA 投屏',
+      artists: 'DLNA 投屏',
+      album: d.mode === 'unbounded' ? '直播流' : d.uri_host,
+      cover: '',
+      duration_ms: d.duration_ms || 0,
+    }
+  })
   const external = computed(() => (isExternal.value ? state.value?.external || null : null))
   const externalPlaying = computed(() => !!external.value?.playing && !unreachable.value)
   const externalTrack = computed<Track | null>(() => {
@@ -99,6 +117,7 @@ function createPlayerStore() {
   })
   const current = computed<Track | null>(() => {
     if (live.value) return optimisticLiveTrack.value ?? liveTrack.value
+    if (dlna.value) return dlnaTrack.value
     if (external.value) return externalTrack.value
     return optimistic.value?.track ?? state.value?.queue.current ?? queue.value?.current ?? null
   })
@@ -127,6 +146,7 @@ function createPlayerStore() {
 
   const playing = computed(() => {
     if (isLive.value) return livePlaying.value
+    if (isDlna.value) return !!dlna.value?.playing && !dlna.value.paused && !unreachable.value
     if (isExternal.value) return externalPlaying.value
     return !!state.value?.queue.playing
   })
@@ -142,6 +162,7 @@ function createPlayerStore() {
   })
   const durationMs = computed(() => {
     if (isLive.value) return liveProgram.value?.dur || 0
+    if (isDlna.value) return dlna.value?.duration_ms || state.value?.device?.duration_ms || 0
     if (isExternal.value) return 0
     if (optimistic.value?.track) return optimistic.value.track.duration_ms || 0
     return state.value?.queue.duration_ms || queue.value?.current?.duration_ms || 0
@@ -181,11 +202,17 @@ function createPlayerStore() {
     }
   }
 
+  function rememberDlnaPosition(frame: StatePayload) {
+    posBase = frame.dlna?.position_ms || frame.device?.position_ms || 0
+    posAt = Date.now()
+  }
+
   function applyState(frame: StatePayload) {
     perSpeaker[frame.speaker] = frame
     if (frame.speaker !== speakerId.value) return
     const sameSong = state.value?.queue.current?.id === frame.queue.current?.id
     state.value = frame
+    if (frame.mode === 'dlna') rememberDlnaPosition(frame)
     if (sameSong || !frame.queue.playing) {
       rememberPosition(frame.queue)
     } else {
@@ -198,7 +225,7 @@ function createPlayerStore() {
     // 只有刷新页面才更新——这不是缓存策略，是陈旧 bug。
     // 只比 total：换曲不改列表内容，别为此把几百首重拉一遍。
     // 直播态下队列被清空、抽屉禁用，不补拉（否则每帧都误判形状变化狂发 /api/queue）。
-    if (!booting && queue.value && frame.mode !== 'live') {
+    if (!booting && queue.value && frame.mode !== 'live' && frame.mode !== 'dlna') {
       if (queue.value.total !== frame.queue.total) {
         scheduleQueueReload()
       } else if (frame.queue.current) {
@@ -240,7 +267,8 @@ function createPlayerStore() {
     try {
       const s = await api.getState(speakerId.value)
       state.value = s
-      rememberPosition(s.queue)
+      if (s.mode === 'dlna') rememberDlnaPosition(s)
+      else rememberPosition(s.queue)
       error.value = ''
       online.value = true
     } catch (e) {
@@ -711,6 +739,8 @@ function createPlayerStore() {
     // 电视直播
     mode,
     isLive,
+    isDlna,
+    dlna,
     live,
     livePlaying,
     liveTrack,

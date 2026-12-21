@@ -12,8 +12,8 @@ import { adminDraft, adminDraftDirty, loadAdminDraft, markAdminDraftSaved } from
 const props = defineProps<{
   cfg: AdminConfigReply | null
   loading: boolean
-  /** 当前分栏：三栏共享同一份草稿，只渲染各自的卡片 */
-  section: 'basic' | 'netease' | 'speakers'
+  /** 各分栏共享同一份草稿，只渲染各自的卡片 */
+  section: 'basic' | 'netease' | 'speakers' | 'dlna'
 }>()
 
 const emit = defineEmits<{
@@ -198,6 +198,12 @@ const loopOptions = [  { title: '列表循环 (list)', value: 'list' },
 const streamModeOptions = [
   { title: '重定向到 CDN (redirect - 推荐)', value: 'redirect' },
   { title: '代理转发音频流 (proxy - 适合音箱与外网隔离环境)', value: 'proxy' },
+]
+
+const dlnaModeOptions = [
+  { title: '自动（按 URL 判定，推荐）', value: 'auto' },
+  { title: '有界（点播/单文件，播完即停）', value: 'bounded' },
+  { title: '无界（直播流，滚动窗口）', value: 'unbounded' },
 ]
 
 const controlOptions = [
@@ -679,13 +685,123 @@ async function submitConfig() {
       </v-card-text>
     </v-card>
 
-    <!-- 保存按钮条：三栏共享同一份草稿，保存会一次性提交所有设置分栏；
+    <!-- DLNA 投屏：控制点（B站/电视系统等）把内容投给音箱时，本服务充当
+         DLNA 渲染器（DMR）：ffmpeg 转 audio-only HLS 再喂音箱。改动需重启。 -->
+    <v-card v-if="section === 'dlna'" variant="flat" color="surface" rounded="lg">
+      <v-card-title class="d-flex align-center ga-2">
+        <v-icon icon="$cast" size="20" color="primary" /> DLNA 投屏（电视投屏）
+      </v-card-title>
+      <v-card-text>
+        <v-alert type="info" variant="tonal" density="compact" class="mb-3">
+          手机/电视上的投屏入口（如 B站的「投屏」）会把本服务当作 DLNA 渲染器发现并投放内容；
+          服务端转成纯音频 HLS 后由音箱播放。本栏配置修改后需要<strong>重启服务</strong>才生效。
+        </v-alert>
+        <v-row dense>
+          <v-col cols="12" md="6">
+            <v-switch
+              v-model="form.dlna!.enabled"
+              label="启用 DLNA 投屏 (enabled)"
+              color="primary"
+              density="compact"
+              hint="关闭后不监听 SSDP/SOAP、不转码，投屏入口消失。"
+              persistent-hint
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-text-field
+              v-model="form.dlna!.advertise_ip"
+              label="广播地址 (advertise_ip)"
+              density="compact"
+              hint="SSDP 广播与分片拉流使用的局域网 IP；留空自动探测，不要填回环地址。"
+              persistent-hint
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-select
+              v-model="form.dlna!.mode"
+              label="转码模式 (mode)"
+              :items="dlnaModeOptions"
+              item-title="title"
+              item-value="value"
+              density="compact"
+              hint="自动：URL 含 .m3u8/.ts 按无界直播转，其余按有界点播转。"
+              persistent-hint
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-switch
+              v-model="form.dlna!.allow_private_upstream"
+              label="允许私网上游 (allow_private_upstream)"
+              color="primary"
+              density="compact"
+              hint="投局域网 NAS 等内容需要开启；回环、链路本地、组播地址永远禁止。"
+              persistent-hint
+            />
+          </v-col>
+        </v-row>
+        <v-expansion-panels variant="accordion" class="mt-2">
+          <v-expansion-panel title="转码参数（高级）">
+            <v-expansion-panel-text>
+              <v-row dense>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model.number="form.dlna!.segment_seconds"
+                    type="number"
+                    label="分片长度 (segment_seconds，秒)"
+                    density="compact"
+                    min="2"
+                    max="30"
+                    hint="HLS 分片时长，默认 6 秒。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model.number="form.dlna!.window_size"
+                    type="number"
+                    label="滚动窗口 (window_size，分片数)"
+                    density="compact"
+                    min="5"
+                    max="100"
+                    hint="无界流保留的分片数，默认 20。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model.number="form.dlna!.max_seconds"
+                    type="number"
+                    label="保险丝 (max_seconds，秒)"
+                    density="compact"
+                    min="0"
+                    max="86400"
+                    hint="有界流转码上限（ffmpeg -t），0 = 86400（24h）。不要调小——长视频会被截断。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model="form.dlna!.ffmpeg"
+                    label="ffmpeg 路径"
+                    density="compact"
+                    hint="需支持 aac 编码与 HLS muxer；留空 = /usr/bin/ffmpeg。"
+                    persistent-hint
+                  />
+                </v-col>
+              </v-row>
+            </v-expansion-panel-text>
+          </v-expansion-panel>
+        </v-expansion-panels>
+      </v-card-text>
+    </v-card>
+
+    <!-- 保存按钮条：各栏共享同一份草稿，保存会一次性提交所有设置分栏；
          电视直播订阅是唯一热生效的独立配置块，在它自己的分栏里保存。 -->
     <div class="d-flex align-center justify-end ga-3 py-2 flex-wrap">
       <span v-if="adminDraftDirty" class="text-caption" style="color: rgb(var(--v-theme-warning))">
         有未保存的改动
       </span>
-      <span class="text-caption mb-dim">保存会提交全部分栏的配置。修改监听地址后需要重启服务。</span>
+      <span class="text-caption mb-dim">保存会提交全部分栏的配置。修改监听地址或 DLNA 配置后需要重启服务。</span>
       <v-btn color="primary" variant="flat" size="large" prepend-icon="$ok" :loading="saving" @click="submitConfig">
         保存配置
       </v-btn>

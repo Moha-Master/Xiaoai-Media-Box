@@ -16,6 +16,7 @@ import (
 
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/auth"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/config"
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/dlna"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/live"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/netease"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/player"
@@ -110,6 +111,8 @@ type App struct {
 	// 电视直播来源（见 internal/live 与 app/live.go）。nil = 未配置订阅。
 	// 支持管理页热更新（唯一不动 Session 的配置块）。
 	liveSvc *live.Service
+	// DLNA DMR（投屏接收端 + audio-only HLS 转码管线）。nil = 未启用/启动失败。
+	dlnaSvc *dlna.Service
 	bootCtx context.Context // Start 时记下，供热更新后新建 Service 挂刷新循环用
 
 	// 直播的运行时参数快照（目前只有展示口径）：运行期 a.cfg 是只读的，
@@ -189,6 +192,7 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 	if subs := liveSubsOf(cfg.Live); len(subs) > 0 {
 		a.liveSvc = live.NewService(subs)
 	}
+	a.dlnaSvc = newDLNAService(a)
 	return a, nil
 }
 
@@ -213,6 +217,11 @@ func (a *App) Start(ctx context.Context) {
 		// 不跟随 ctx：关机时 worker 还要把已入队的最后一笔发完，
 		// 进程真正退出前它自然终止。
 		go a.runScrobbler()
+	}
+	if a.dlnaSvc != nil {
+		if err := a.dlnaSvc.Start(ctx); err != nil {
+			log.Printf("[dlna] DMR 启动失败（HTTP 控制端点仍可用）：%v", err)
+		}
 	}
 	if a.liveSvc != nil {
 		interval := time.Duration(config.DefaultLiveRefreshMinutes) * time.Minute
@@ -488,6 +497,15 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /api/login/logout", a.hLogout)
 	mux.HandleFunc("POST /api/logout", a.hLogout)
 	mux.HandleFunc("GET /s/{id}", a.hStream)
+	if a.dlnaSvc != nil {
+		// 与 /s/ 一样匿名放行（非 /api/ 前缀），但 ServeHTTP 内强制 LAN-only；
+		// 媒体 locator 的 HOST 也是 LAN IP，不绕公网 frp。
+		// Go 1.22 ServeMux 不允许无方法前缀与 "GET /" 冲突，逐个方法注册。
+		for _, m := range []string{"GET", "POST", "PUT", "DELETE", "SUBSCRIBE", "UNSUBSCRIBE"} {
+			mux.HandleFunc(m+" /dlna/", a.dlnaSvc.ServeHTTP)
+		}
+		mux.HandleFunc("GET /dm/{id}/{file}", a.hDLNAMedia)
+	}
 	a.registerLive(mux)
 	a.registerAuth(mux)
 	a.registerAdmin(mux)
@@ -753,7 +771,9 @@ func (a *App) hSpeakers(w http.ResponseWriter, r *http.Request) {
 		// 直播态没有音乐队列（q.Reset 之后 current 恒空），只靠 current 会让侧栏
 		// 显示「绿色圆点 + 空闲」——设备明明在播。把 live 块一并给出去，前端据此
 		// 显示频道名而不是「空闲」。外部内容同理。
-		if lv, ok := s.livePayload(); ok {
+		if d, ok := s.dlnaPayload(); ok {
+			item["dlna"] = d
+		} else if lv, ok := s.livePayload(); ok {
 			item["live"] = lv
 		} else if ext, ok := s.externalPayload(); ok {
 			item["external"] = ext
@@ -795,6 +815,18 @@ func (a *App) hPlay(w http.ResponseWriter, r *http.Request) {
 	s, err := a.pickSession(r, req.Speaker)
 	if err != nil {
 		writeErr(w, 400, err)
+		return
+	}
+	// 投屏态下没有内容的「播放」= 恢复投屏；带歌/歌单参数时照旧用音乐覆盖投屏。
+	if s.isDLNA() && req.Query == "" && req.PlaylistID == "" && req.AlbumID == "" &&
+		req.ArtistID == "" && len(req.SongIDs) == 0 && !req.Daily {
+		s.execMu.Lock()
+		defer s.execMu.Unlock()
+		if err := s.setDLNAPaused(r.Context(), false); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "dlna": true})
 		return
 	}
 	// 交给 Intent Queue：连点几个来源时只解析/起播最后一条，避免反复
@@ -1247,6 +1279,10 @@ func (a *App) applyConfig(in config.Config) error {
 	// 2. 电视直播
 	a.applyLiveConfig(in.Live)
 
+	// 2b. DLNA：转码参数/监听地址在 Service 构造时就固定了，
+	// 改这块由管理页标记需要重启（见 admin.go）；这里只同步配置缓存。
+	a.cfg.DLNA = in.DLNA
+
 	// 3. 音箱列表
 	if err := a.applySpeakersLocked(in.Speakers); err != nil {
 		log.Printf("热更新音箱时部分失败：%v", err)
@@ -1343,6 +1379,14 @@ func (a *App) hPause(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
 		return
 	}
+	if s.isDLNA() {
+		if err := s.setDLNAPaused(r.Context(), true); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "dlna": true})
+		return
+	}
 	if s.isExternalActive() {
 		if err := s.dev(func() error { return s.player.Pause(r.Context()) }); err != nil {
 			writeErr(w, 502, err)
@@ -1387,6 +1431,14 @@ func (a *App) hResume(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "live": true})
+		return
+	}
+	if s.isDLNA() {
+		if err := s.setDLNAPaused(r.Context(), false); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "dlna": true})
 		return
 	}
 	if s.isExternalActive() {
@@ -1445,6 +1497,16 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 	// 停止 = 停掉这台音箱当前的一切。直播态下就是关直播。
 	if s.StopLive(r.Context()) {
 		writeJSON(w, 200, map[string]any{"ok": true, "live_stopped": true})
+		return
+	}
+	if s.isDLNA() {
+		// 只清设备/队列不够：必须把转码管线也停掉并清掉 cast 引用，
+		// 否则 /api/state 还停在 mode=dlna（WebUI 显示投屏中却已无声）。
+		if err := s.StopDLNA(r.Context()); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "dlna_stopped": true})
 		return
 	}
 	if err := s.dev(func() error { return s.player.Stop(r.Context()) }); err != nil {
@@ -1660,6 +1722,15 @@ func (a *App) hSeek(w http.ResponseWriter, r *http.Request) {
 	defer s.execMu.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	if s.isDLNA() {
+		// 投屏没有设备侧 seek：带 -ss 重启转码管线再重新下发。
+		if err := s.startDLNAAt(ctx, "", "", "", pos); err != nil {
+			writeErr(w, 502, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "position_ms": pos, "dlna": true})
+		return
+	}
 	if err := s.Seek(ctx, pos); err != nil {
 		writeErr(w, 502, err)
 		return

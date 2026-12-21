@@ -58,6 +58,7 @@ import {
   mdiTelevision,
   mdiTelevisionClassic,
   mdiBroadcast,
+  mdiCast,
   mdiThemeLightDark,
   mdiTrashCanOutline,
   mdiVolumeHigh,
@@ -117,6 +118,8 @@ export const icons = {
   tv: mdiTelevision,
   tvClassic: mdiTelevisionClassic,
   live: mdiBroadcast,
+  // DLNA 投屏
+  cast: mdiCast,
   // 设备 / 系统
   device: mdiServerNetwork,
   settings: mdiCogOutline,

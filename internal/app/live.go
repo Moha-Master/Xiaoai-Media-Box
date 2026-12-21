@@ -109,6 +109,7 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	url := ch.Lines[line].URL
 
 	// —— 接管：清除音乐播放态（不做暂停保位那类跨模块状态维护）——
+	s.exitDLNA("电视直播")
 	s.StopHotmode("已切换到电视直播")
 	s.clearPendingEdit()
 	s.clearStartWait() // 音乐那条起播登记作废，别在直播里触发补发

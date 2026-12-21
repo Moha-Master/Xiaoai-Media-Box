@@ -65,7 +65,7 @@ const TITLES: Record<RouteName, string> = {
 const view = computed(() => VIEWS[route.value])
 // 浏览页的标题用实际歌单/专辑名（入口已经带在 query 里），其它页面用固定标题
 const title = computed(() => {
-  if (route.value === 'now') return player.isLive ? '电视直播' : TITLES.now
+  if (route.value === 'now') return player.isLive ? '电视直播' : player.isDlna ? 'DLNA 投屏' : TITLES.now
   return route.value === 'collection' ? routeQuery.value.get('title') || TITLES[route.value] : TITLES[route.value]
 })
 
@@ -82,6 +82,8 @@ function speakerStatus(sp: Speaker): string {
     const prog = sp.live.program?.now?.title
     return prog ? `直播 · ${sp.live.name} · ${prog}` : `直播 · ${sp.live.name}`
   }
+  // 投屏态队列是空的；侧栏显示投屏标题而不是"空闲"
+  if (sp.dlna?.active) return `投屏 · ${sp.dlna.title || 'DLNA'}`
   // 外部内容：显示精确来源或未知内容
   if (sp.external?.active) {
     return `外部 · ${sp.external.label || '外部内容'}`
@@ -99,7 +101,7 @@ watch(
     Object.entries(player.perSpeaker)
       .map(
         ([id, s]) =>
-          `${id}:${s.queue.current?.id ?? ''}:${s.queue.playing ? 1 : 0}:${player.playing ? 1 : 0}:${s.unreachable ? 1 : 0}:${s.live?.key ?? ''}:${s.live?.playing ? 1 : 0}:${s.external?.active ? 1 : 0}:${s.external?.source ?? ''}`,
+          `${id}:${s.queue.current?.id ?? ''}:${s.queue.playing ? 1 : 0}:${player.playing ? 1 : 0}:${s.unreachable ? 1 : 0}:${s.live?.key ?? ''}:${s.live?.playing ? 1 : 0}:${s.dlna?.active ? 1 : 0}:${s.dlna?.title ?? ''}:${s.external?.active ? 1 : 0}:${s.external?.source ?? ''}`,
       )
       .join('|'),
   () => player.loadSpeakers(),

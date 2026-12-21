@@ -136,6 +136,21 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Live = &lv
 	}
+	// DLNA 同为指针块（内部还有 *bool：enabled / allow_private_upstream），坑同源：
+	// 不深拷贝的话解码会写穿污染磁盘现值，ChangedKeys 永远查不出 dlna 变动——
+	// 配置页改 DLNA 保存后提示「已生效无需重启」，实际要重启才生效。
+	if cur.DLNA != nil {
+		dl := *cur.DLNA
+		if cur.DLNA.Enabled != nil {
+			v := *cur.DLNA.Enabled
+			dl.Enabled = &v
+		}
+		if cur.DLNA.AllowPrivateUpstream != nil {
+			v := *cur.DLNA.AllowPrivateUpstream
+			dl.AllowPrivateUpstream = &v
+		}
+		in.DLNA = &dl
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
 	// 未知键直接报错：配置页里一个拼错的 window 静默无效，比 400 难查得多
@@ -192,7 +207,8 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	requiresRestart := false
 	liveHot := false
 	for _, k := range changed {
-		if k == "listen" {
+		if k == "listen" || k == "dlna" {
+			// dlna 改动要重绑 SSDP 1900 / 重建转码管线，重启最干净。
 			requiresRestart = true
 		} else if k == "live" {
 			liveHot = true
@@ -205,7 +221,7 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	note := "配置已保存并即时热生效，无需重启服务"
 	if requiresRestart {
-		note = "监听地址已修改，需要重启服务以重新绑定端口"
+		note = "监听地址或 DLNA 配置已修改，需要重启服务以重新绑定端口/SSDP"
 	}
 	writeJSON(w, 200, map[string]any{
 		"ok":      true,

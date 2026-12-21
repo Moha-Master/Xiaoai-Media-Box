@@ -10,9 +10,9 @@ import { useHashRoute } from '../composables/useHashRoute'
 import { player } from '../stores/player'
 
 const { routeQuery } = useHashRoute()
-// 设置页分栏：基本 / 音箱 / 网易云 / 电视直播 / 状态与调试。
+// 设置页分栏：基本 / 音箱 / 网易云 / 电视直播 / 电视投屏 / 状态与调试。
 // 兼容旧链接：config→basic、auth→netease（首页「我的歌单」未登录引导用的就是 auth）。
-const TABS = ['basic', 'speakers', 'netease', 'live', 'status'] as const
+const TABS = ['basic', 'speakers', 'netease', 'live', 'dlna', 'status'] as const
 type AdminTab = (typeof TABS)[number]
 const activeTab = ref<AdminTab>('basic')
 
@@ -114,6 +114,10 @@ load()
           <v-icon icon="$tv" size="18" start />
           电视直播
         </v-tab>
+        <v-tab value="dlna">
+          <v-icon icon="$cast" size="18" start />
+          电视投屏
+        </v-tab>
         <v-tab value="status">
           <v-icon icon="$info" size="18" start />
           状态与调试
@@ -153,6 +157,10 @@ load()
             <LiveConfigPane :cfg="cfg" :loading="loading" @saved="onConfigSaved" />
           </v-window-item>
 
+          <v-window-item value="dlna">
+            <AdminConfigPane :cfg="cfg" :loading="loading" section="dlna" @saved="onConfigSaved" />
+          </v-window-item>
+
           <v-window-item value="status">
             <AdminStatusPane :cfg="cfg" :loading="loading" @reload="load" @restart="confirmRestart = true" />
           </v-window-item>
@@ -175,7 +183,7 @@ load()
             请在「音箱」中填写凭据后再重启。
           </v-alert>
           <p class="mb-2">
-            修改监听地址后需要重启服务才能生效。
+            修改监听地址或 DLNA 配置后需要重启服务才能生效。
           </p>
         </v-card-text>
         <v-card-actions>

@@ -22,6 +22,7 @@ var (
 	validControl         = map[string]bool{"ssh": true, "cloud": true, "noop": true}
 	validRuntime         = map[string]bool{"stock": true, "enhanced": true}
 	validStatusMode      = map[string]bool{"cloud": true, "push": true, "ssh": true, "none": true}
+	validDLNAMode        = map[string]bool{"auto": true, "bounded": true, "unbounded": true}
 )
 
 const (
@@ -159,6 +160,24 @@ func (c Config) Validate() error {
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 				add("%s 的 url=%q 必须是 http(s):// 完整地址", where, sub.URL)
 			}
+		}
+	}
+
+	if c.DLNA != nil {
+		if !validDLNAMode[c.DLNA.Mode] {
+			add("dlna.mode=%q 不支持（auto / bounded / unbounded）", c.DLNA.Mode)
+		}
+		if c.DLNA.MaxSeconds < 0 || c.DLNA.MaxSeconds > 24*3600 {
+			add("dlna.max_seconds=%d 应在 0-%d 之间", c.DLNA.MaxSeconds, 24*3600)
+		}
+		if c.DLNA.SegmentSeconds < 0 || c.DLNA.SegmentSeconds > 60 {
+			add("dlna.segment_seconds=%d 应在 0-60 之间", c.DLNA.SegmentSeconds)
+		}
+		if c.DLNA.WindowSize < 0 || c.DLNA.WindowSize > 200 {
+			add("dlna.window_size=%d 应在 0-200 之间", c.DLNA.WindowSize)
+		}
+		if c.DLNA.AdvertiseIP != "" && net.ParseIP(c.DLNA.AdvertiseIP) == nil {
+			add("dlna.advertise_ip=%q 不是 IP 地址", c.DLNA.AdvertiseIP)
 		}
 	}
 

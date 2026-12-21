@@ -274,6 +274,51 @@ func TestLiveConfigDecodeDoesNotAliasCurrent(t *testing.T) {
 	}
 }
 
+// DLNA 块（含内部 *bool 字段）与 Live 同坑：PUT 解码前必须深拷贝指针目标，
+// 否则解码写穿污染磁盘现值，ChangedKeys 查不出 dlna 变动 → 重启提示不出现。
+func TestDLNAConfigDecodeDoesNotAliasCurrent(t *testing.T) {
+	yes := true
+	cur := Config{Listen: "127.0.0.1:1", DLNA: &DLNAConfig{
+		Enabled: &yes,
+		Mode:    "auto",
+	}}
+	// 模拟 hAdminConfigPut 的深拷贝
+	in := cur
+	dl := *cur.DLNA
+	if cur.DLNA.Enabled != nil {
+		v := *cur.DLNA.Enabled
+		dl.Enabled = &v
+	}
+	in.DLNA = &dl
+
+	body := `{"dlna":{"enabled":false,"mode":"bounded"}}`
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		t.Fatal(err)
+	}
+	if err := Normalize(&in, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	if cur.DLNA.Enabled == nil || *cur.DLNA.Enabled != true {
+		t.Fatalf("磁盘现值被解码污染了：enabled=%v", cur.DLNA.Enabled)
+	}
+	if cur.DLNA.Mode != "auto" {
+		t.Fatalf("磁盘现值被解码污染了：mode=%s", cur.DLNA.Mode)
+	}
+	if in.DLNA.Enabled == nil || *in.DLNA.Enabled {
+		t.Fatalf("新值没写进草稿：enabled=%v", in.DLNA.Enabled)
+	}
+	keys := ChangedKeys(cur, in)
+	hasDLNA := false
+	for _, k := range keys {
+		if k == "dlna" {
+			hasDLNA = true
+		}
+	}
+	if !hasDLNA {
+		t.Fatalf("应报 dlna 变动：%v", keys)
+	}
+}
+
 // 直播 display 字段走 *LiveConfig 指针：PUT 解码必须深拷贝，
 // 且改了 display 后 ChangedKeys 要能报出 live（热生效依赖这个信号）。
 func TestLiveDisplayChangedKeysAfterPut(t *testing.T) {

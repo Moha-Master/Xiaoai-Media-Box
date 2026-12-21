@@ -106,6 +106,39 @@ type XiaomiConfig struct {
 	KeyFile   string `json:"key_file"`   // 密钥文件（0600），默认 token_file + ".key"
 }
 
+// DLNAConfig 把 xiaoai-mb 变成 DLNA/UPnP MediaRenderer（DMR）：控制点投屏到
+// 服务端，服务端用 ffmpeg 把任意视频流转成 audio-only HLS 短分片再喂音箱，
+// 避免 321MB/99 分钟的单 MP4 在设备解封装阶段把 58MB 内存的设备 OOM。
+//
+// 端点只在 LAN 可达（反代过来的 loopback 请求会被拒绝），不需要访问密码。
+type DLNAConfig struct {
+	// Enabled 默认 true；设 false 完全不监听 SSDP/SOAP、不转码。
+	Enabled *bool `json:"enabled,omitempty"`
+	// AdvertiseIP 是 SSDP LOCATION 与媒体 locator 用的 LAN IP。空 = 自动探测。
+	AdvertiseIP string `json:"advertise_ip,omitempty"`
+	// Mode: auto（默认，m3u8/ts 视为 unbounded，其余 bounded）| bounded | unbounded。
+	Mode string `json:"mode,omitempty"`
+	// MaxSeconds 是有界流转码的 runaway 保险丝（ffmpeg -t），0 = 86400（24h）。
+	// 有界内容到文件 EOF 自然停，保险丝只防被误判成有界的无限流跑飞；无界流忽略。
+	MaxSeconds int `json:"max_seconds,omitempty"`
+	// SegmentSeconds / WindowSize 是 HLS 分片长度与滚动窗口大小。
+	SegmentSeconds int `json:"segment_seconds,omitempty"`
+	WindowSize     int `json:"window_size,omitempty"`
+	// FFMpeg 是可执行文件路径，空 = /usr/bin/ffmpeg。
+	FFMpeg string `json:"ffmpeg,omitempty"`
+	// AllowPrivateUpstream 允许拉私网/局域网地址（投本地 NAS 上的内容需要）。
+	// 回环、链路本地（含 169.254.169.254）、组播永远禁止。
+	AllowPrivateUpstream *bool `json:"allow_private_upstream,omitempty"`
+}
+
+// DLNAEnabled 报告 DMR 是否启用（未配置 = 启用）。
+func (c Config) DLNAEnabled() bool { return c.DLNA == nil || c.DLNA.Enabled == nil || *c.DLNA.Enabled }
+
+// DLNAAllowPrivate 是否允许拉私网源（未配置 = 允许）。
+func (c Config) DLNAAllowPrivate() bool {
+	return c.DLNA == nil || c.DLNA.AllowPrivateUpstream == nil || *c.DLNA.AllowPrivateUpstream
+}
+
 // LiveSubscription 是一条电视直播订阅（m3u 播放列表地址）。
 type LiveSubscription struct {
 	Name string `json:"name"` // 用户起的来源名（参与频道 Key，改名 = 换台）
@@ -165,6 +198,8 @@ type Config struct {
 	// 这块支持热更新（管理页保存即刷新，不需要重启）——它只影响
 	// live.Service 的订阅列表，不碰任何 Session/播放器拓扑。
 	Live *LiveConfig `json:"live,omitempty"`
+	// DLNA 是投屏接收端（DMR + 音频转码管线）。整块可缺省，默认启用。
+	DLNA *DLNAConfig `json:"dlna,omitempty"`
 	// Player 是旧版单设备配置，只在 speakers[] 为空时被升级成一台音箱。
 	// 用指针 + omitempty：升级完成后保存配置就不会再带上这个块。
 	Player *PlayerConfig `json:"player,omitempty"`
@@ -502,6 +537,28 @@ func Normalize(cfg *Config, path string) error {
 			lv.Display = LiveDisplayChannel
 		}
 		cfg.Live = &lv
+	}
+
+	if cfg.DLNA != nil {
+		// 深拷贝：json.Decode 会原地复用非 nil 指针，浅拷贝会让 ChangedKeys 永远查不出
+		// DLNA 块的变动（与 LiveConfig 同样的坑，见 AGENTS.md）。
+		dl := *cfg.DLNA
+		if dl.Mode == "" {
+			dl.Mode = "auto"
+		}
+		if dl.SegmentSeconds <= 0 {
+			dl.SegmentSeconds = 6
+		}
+		if dl.WindowSize <= 0 {
+			dl.WindowSize = 20
+		}
+		if dl.MaxSeconds <= 0 {
+			dl.MaxSeconds = 86400
+		}
+		if dl.FFMpeg == "" {
+			dl.FFMpeg = "/usr/bin/ffmpeg"
+		}
+		cfg.DLNA = &dl
 	}
 
 	// 认证文件的相对路径**相对配置文件**，而不是进程 cwd。

@@ -115,6 +115,13 @@ func (s *Session) stateSig() string {
 			}
 		}
 	}
+	dlnaActive, dlnaPlaying, dlnaPaused, dlnaStream := false, false, false, ""
+	if d, ok := s.dlnaPayload(); ok {
+		dlnaActive = true
+		dlnaPlaying, _ = d["playing"].(bool)
+		dlnaPaused, _ = d["paused"].(bool)
+		dlnaStream, _ = d["stream_id"].(string)
+	}
 	extActive, extSource, extPlaying, extStatus, extAudioID := false, "", false, 0, ""
 	if ext, ok := s.externalPayload(); ok {
 		extActive = true
@@ -125,7 +132,7 @@ func (s *Session) stateSig() string {
 		}
 		extAudioID, _ = ext["audio_id"].(string)
 	}
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s|%s",
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s|%s|%v|%v|%v|%s",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
 		playErrSong, playErr,
@@ -137,7 +144,9 @@ func (s *Session) stateSig() string {
 		// 设备拉取能力位：决定服务端推窗还是设备自拉，是对外路由语义的变化。
 		// winIDs 是内部记账，绝不进这个签名（否则每次拉取都会推一帧空状态）。
 		s.devWindowPull.Load(),
-		extActive, extSource, extPlaying, extStatus, extAudioID, liveState)
+		extActive, extSource, extPlaying, extStatus, extAudioID, liveState,
+		// 投屏状态要进签名：起播/停止/暂停/换流都必须推帧给 WebUI 与 HA。
+		dlnaActive, dlnaPlaying, dlnaPaused, dlnaStream)
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。
@@ -164,8 +173,17 @@ func (s *Session) statePayload(ctx context.Context, freshProbe bool) map[string]
 		// 已执行的设备命令批次序号：前端用它做乐观显示的对账（见 docs/COMMAND-GATEWAY.md）。
 		"intent_seq": s.intentApplied.Load(),
 	}
-	// 播放来源：music（默认）、live 或 external。前端与 HA 据此展示。
-	if lv, ok := s.livePayload(); ok {
+	// 播放来源：music（默认）、live、dlna 或 external。前端与 HA 据此展示。
+	if d, ok := s.dlnaPayload(); ok {
+		out["mode"] = "dlna"
+		out["dlna"] = d
+		// HA 的 media_player.source 用户契约是 music/live/app/dlna/...：
+		// 投屏时 external 块仍要带上（source=dlna、playing/status），否则 HA 会把
+		// mode=dlna 判成 idle（2026-12-21 实机部署后发现）。
+		if ext, ok := s.externalPayload(); ok {
+			out["external"] = ext
+		}
+	} else if lv, ok := s.livePayload(); ok {
 		out["mode"] = "live"
 		out["live"] = lv
 	} else if ext, ok := s.externalPayload(); ok {

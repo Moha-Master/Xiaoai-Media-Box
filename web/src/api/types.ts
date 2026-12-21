@@ -89,6 +89,22 @@ export interface ExternalState {
   status: number
 }
 
+/** mode=dlna 时的投屏信息（服务端 dlna 块，绝不含带签名的完整 URL） */
+export interface DLNAState {
+  active: boolean
+  source: 'dlna'
+  title: string
+  /** 只给主机名:端口，完整 URL 不下发 */
+  uri_host: string
+  mode: string
+  stream_id: string
+  started_at: number
+  playing: boolean
+  paused: boolean
+  position_ms?: number
+  duration_ms?: number
+}
+
 /** 起播失败：下发之后设备始终没报出对应的 audio_id（见服务端 startack.go） */
 export interface PlayError {
   song_id: number
@@ -125,10 +141,12 @@ export interface StatePayload {
   unreachable?: boolean
   /** 起播失败：下发后设备一直没认领这首歌（不推进队列、不写播放记录） */
   play_error?: PlayError
-  /** 播放来源：music（默认）、live 或 external。缺省按 music 处理（旧帧兼容） */
-  mode?: 'music' | 'live' | 'external'
+  /** 播放来源：music（默认）、live、dlna 或 external。缺省按 music 处理（旧帧兼容） */
+  mode?: 'music' | 'live' | 'dlna' | 'external'
   /** mode=live 时的在播频道信息 */
   live?: LiveState
+  /** mode=dlna 时的投屏信息 */
+  dlna?: DLNAState
   /** mode=external 时的外部内容信息 */
   external?: ExternalState
   /** 已执行的设备命令批次序号：前端乐观显示的对账锚点 */
@@ -387,6 +405,8 @@ export interface Speaker {
   queue_total?: number
   /** 直播态摘要（nil = 这台在放音乐/空闲）；侧栏副标题优先显示它 */
   live?: LiveState
+  /** 投屏摘要（mode=dlna 时才有） */
+  dlna?: DLNAState
   /** 外部内容摘要（nil = 未检测到外部播放）；侧栏副标题次优先显示它 */
   external?: ExternalState
 }
@@ -452,6 +472,28 @@ export interface AppConfig {
   xiaomi?: XiaomiConfig
   speakers: SpeakerConfig[]
   live?: LiveConfig
+  dlna?: DLNAConfig
+}
+
+/** DLNA 投屏（电视投屏）配置块（对应 Go config.DLNAConfig；整块可缺省 = 启用）。
+ *  改动需要重启服务才生效（SSDP 重绑 + 转码管线构造期固定）。 */
+export interface DLNAConfig {
+  /** false = 不监听 SSDP/SOAP、不转码 */
+  enabled?: boolean
+  /** SSDP 广播与媒体分片用的局域网 IP；空 = 自动探测；不要填回环地址 */
+  advertise_ip?: string
+  /** auto=按 URL 判定（.m3u8/.ts 无界，其余有界）；bounded/unbounded 强制 */
+  mode?: string
+  /** 有界流转码保险丝（秒，ffmpeg -t）；0 = 86400（24h）。不要调小，长视频会被截断 */
+  max_seconds?: number
+  /** HLS 分片长度（秒），默认 6 */
+  segment_seconds?: number
+  /** HLS 滚动窗口保留分片数（无界流），默认 20 */
+  window_size?: number
+  /** ffmpeg 可执行路径，空 = /usr/bin/ffmpeg */
+  ffmpeg?: string
+  /** 允许拉局域网/私网上游（投本地 NAS 内容需要）；回环/链路本地/组播永远禁止 */
+  allow_private_upstream?: boolean
 }
 
 /** 电视直播配置块（对应 Go config.LiveConfig） */

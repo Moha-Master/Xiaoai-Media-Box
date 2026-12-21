@@ -58,6 +58,10 @@ type WindowTrack struct {
 	SongID   int64
 	Duration int
 	URL      string
+	// Source 是上报给设备的 cp.name。空 = wangyiyun（网易云自有队列）。
+	// DLNA 投屏填 "dlna"：设备的 payload_source() 据此上报 source=dlna，
+	// 服务端 external.go 才能正确分流（2026-12-21 实机验证）。
+	Source string
 }
 
 // WindowPlayer 是可选能力：把整窗推给 mediaplayer 的 player_play_music。
@@ -108,10 +112,14 @@ func WindowPayloadWithBehavior(items []WindowTrack, behavior string) string {
 	}
 	list := make([]map[string]any, 0, len(items))
 	for i, it := range items {
+		cp := "wangyiyun"
+		if it.Source != "" {
+			cp = it.Source
+		}
 		list = append(list, map[string]any{
 			"item_id": map[string]any{
 				"audio_id": strconv.FormatInt(it.SongID, 10),
-				"cp":       map[string]any{"name": "wangyiyun"},
+				"cp":       map[string]any{"name": cp},
 			},
 			"offset": i,
 			"stream": map[string]any{

@@ -27,6 +27,16 @@ function defaults(): AppConfig {
       refresh_minutes: 360,
       display: 'channel',
     },
+    dlna: {
+      enabled: true,
+      advertise_ip: '',
+      mode: 'auto',
+      max_seconds: 86400,
+      segment_seconds: 6,
+      window_size: 20,
+      ffmpeg: '/usr/bin/ffmpeg',
+      allow_private_upstream: true,
+    },
   }
 }
 
@@ -51,6 +61,7 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
   loadedFrom = cfg
   const raw = cfg.config
   const live = raw.live || {}
+  const dlna = raw.dlna || {}
   adminDraft.value = {
     listen: raw.listen || '0.0.0.0:8088',
     public_base: raw.public_base || 'http://127.0.0.1:8088',
@@ -71,6 +82,16 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
       subscriptions: (live.subscriptions || []).map((x) => ({ ...x })),
       refresh_minutes: live.refresh_minutes ?? 360,
       display: live.display === 'program' ? 'program' : 'channel',
+    },
+    dlna: {
+      enabled: dlna.enabled ?? true,
+      advertise_ip: dlna.advertise_ip || '',
+      mode: dlna.mode || 'auto',
+      max_seconds: dlna.max_seconds ?? 86400,
+      segment_seconds: dlna.segment_seconds ?? 6,
+      window_size: dlna.window_size ?? 20,
+      ffmpeg: dlna.ffmpeg || '/usr/bin/ffmpeg',
+      allow_private_upstream: dlna.allow_private_upstream ?? true,
     },
   }
   baseline.value = JSON.stringify(adminDraft.value)

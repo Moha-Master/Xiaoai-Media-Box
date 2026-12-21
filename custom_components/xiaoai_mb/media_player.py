@@ -212,6 +212,13 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         return self._queue.get("current")
 
     @property
+    def _dlna(self) -> dict | None:
+        """在播投屏（mode=dlna 时才有）；否则 None。"""
+        if (self._data.get("mode") or "music") != "dlna":
+            return None
+        return self._data.get("dlna") or None
+
+    @property
     def _live(self) -> dict | None:
         """在播直播（mode=live 时才有）；否则 None。"""
         if (self._data.get("mode") or "music") != "live":
@@ -220,10 +227,23 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def _external(self) -> dict | None:
-        """在播外部内容（mode=external 时才有）；否则 None。"""
-        if (self._data.get("mode") or "music") != "external":
+        """在播外部内容（mode=external 或 dlna 时才有）；否则 None。"""
+        if (self._data.get("mode") or "music") not in ("external", "dlna"):
             return None
-        return self._data.get("external") or None
+        ext = self._data.get("external")
+        if ext:
+            return ext
+        # 服务端投屏模式同时带 dlna 块；老版本/裁剪响应没有 external 时兜底。
+        dlna = self._data.get("dlna")
+        if not dlna:
+            return None
+        return {
+            "active": True,
+            "source": "dlna",
+            "label": dlna.get("title") or "DLNA 投屏",
+            "playing": bool(dlna.get("playing")),
+            "status": 1 if dlna.get("playing") else 2,
+        }
 
     @property
     def _live_media(self) -> dict:
@@ -292,6 +312,9 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
     def media_title(self) -> str | None:
         if self._live is not None:
             return self._live_media["title"]
+        dlna = self._dlna
+        if dlna is not None:
+            return dlna.get("title") or "DLNA 投屏"
         if self._external is not None:
             return self._external.get("label") or "外部内容"
         cur = self._current
@@ -351,6 +374,10 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_duration(self) -> float | None:
+        dlna = self._dlna
+        if dlna is not None:
+            ms = dlna.get("duration_ms") or 0
+            return ms / 1000 if ms else None
         if self._live is not None or self._external is not None:
             now = self._live_program_now
             start, stop = now.get("start_ms"), now.get("stop_ms")
@@ -369,6 +396,12 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
 
     @property
     def media_position(self) -> float | None:
+        dlna = self._dlna
+        if dlna is not None:
+            ms = dlna.get("position_ms")
+            if not isinstance(ms, (int, float)):
+                ms = self._device.get("position_ms")
+            return ms / 1000 if isinstance(ms, (int, float)) else None
         if self._external is not None:
             return None
         if self._live is not None:
@@ -429,13 +462,22 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         hot = self._data.get("hotmode") or {}
         err = self._data.get("play_error") or {}
         ext = self._external or {}
-        mode = "live" if self._live is not None else ("external" if self._external is not None else "music")
+        dlna = self._dlna or {}
+        mode = (
+            "live" if self._live is not None
+            else "dlna" if dlna
+            else "external" if self._external is not None
+            else "music"
+        )
         attrs: dict[str, Any] = {
             "mode": mode,
             # source 由 MediaPlayerEntity.source 自动进属性（英文稳定枚举），
             # 这里补一个中文展示值给通知/卡片用，不参与自动化判断。
             # 未知的外部来源回退到服务端算好的 label（如「蓝牙音频」）。
             "source_label": SOURCE_LABELS.get(self.source or "") or ext.get("label"),
+            "dlna_title": dlna.get("title"),
+            "dlna_stream_id": dlna.get("stream_id"),
+            "dlna_mode": dlna.get("mode"),
             "external_active": bool(self._external),
             "external_source": ext.get("source"),
             "external_label": ext.get("label"),

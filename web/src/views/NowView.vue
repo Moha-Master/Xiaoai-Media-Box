@@ -15,6 +15,7 @@ const theme = useTheme()
 //   右＝可滚动的自定义列表（音乐歌词 / 直播节目单），共享「跟随 / 浏览」双模式。
 // 内容差异只通过这里的条件分支体现，骨架与交互保持一致。
 const isLive = computed(() => player.isLive)
+const isDlna = computed(() => player.isDlna)
 const cur = computed(() => player.current)
 const live = computed(() => player.live)
 
@@ -81,7 +82,7 @@ function applyGradient(next: string) {
 let palSeq = 0
 watch(
   // 直播的合成曲目 id 是 0：不请求调色板，直接用蓝灰兜底。
-  () => (isLive.value ? 0 : cur.value?.id || 0),
+  () => (isLive.value || isDlna.value ? 0 : cur.value?.id || 0),
   async (id) => {
     if (!id) return
     const seq = ++palSeq
@@ -99,8 +100,8 @@ watch(
 )
 
 // 进入直播：切回蓝灰兜底渐变（同时保证 accent 对比度用同一套色）
-watch(isLive, (lv) => {
-  if (!lv) return
+watch([isLive, isDlna], ([lv, dv]) => {
+  if (!lv && !dv) return
   vibrant.value = FALLBACK.vibrant
   palDark.value = FALLBACK.dark
   applyGradient(gradientOf(FALLBACK.vibrant, FALLBACK.dark))
@@ -371,6 +372,10 @@ async function pickLine(line: number) {
           <v-img v-if="cur.cover" :src="cur.cover" cover class="now-tile-img" />
           <v-icon v-else icon="$tv" size="56" class="mb-dim" />
         </div>
+        <!-- 投屏：方形台标，不旋转唱片 -->
+        <div v-else-if="isDlna" class="now-tile">
+          <v-icon icon="$live" size="56" class="mb-dim" />
+        </div>
         <!-- 音乐：旋转唱片 -->
         <button
           v-else
@@ -394,7 +399,7 @@ async function pickLine(line: number) {
         <div class="now-meta">
           <div class="now-title">
             {{ cur ? cur.name : '没有播放中的内容' }}
-            <template v-if="!isLive">
+            <template v-if="!isLive && !isDlna">
               <v-chip v-if="isTrial" size="x-small" variant="tonal" color="warning" class="ml-2" :title="trialTitle">
                 VIP
               </v-chip>
@@ -417,7 +422,16 @@ async function pickLine(line: number) {
 
         <!-- 按钮只在对应内容出现：音乐=红心/心动，直播=线路切换 -->
         <div v-if="cur" class="now-actions">
-          <template v-if="isLive">
+          <template v-if="isDlna">
+            <v-btn
+              icon="$stop"
+              variant="tonal"
+              color="secondary"
+              title="停止投屏"
+              @click="player.actions.stop()"
+            />
+          </template>
+          <template v-else-if="isLive">
             <v-btn
               icon="$tv"
               variant="tonal"
@@ -505,6 +519,15 @@ async function pickLine(line: number) {
               {{ backLabel }}
             </v-btn>
           </template>
+        </template>
+
+        <!-- 投屏：内容由控制点提供，没有歌词/节目单 -->
+        <template v-else-if="isDlna">
+          <div class="now-list-empty">
+            <v-icon icon="$live" size="40" class="mb-dim" />
+            <div class="mt-3 text-body-large">DLNA 投屏中</div>
+            <div class="text-caption mb-dim mt-1">{{ player.state?.dlna?.title || '' }}</div>
+          </div>
         </template>
 
         <!-- 音乐歌词 -->

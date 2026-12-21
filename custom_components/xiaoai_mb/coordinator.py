@@ -211,6 +211,7 @@ class XiaoAiCoordinator(DataUpdateCoordinator[dict]):
                     # 才能显示频道/台标/节目；外部内容（米家/DLNA/蓝牙/未知）由 external 块表达。
                     "mode": payload.get("mode") or "music",
                     "live": payload.get("live"),
+                    "dlna": payload.get("dlna"),
                     "external": payload.get("external"),
                 }
             )
@@ -290,6 +291,7 @@ class XiaoAiCoordinator(DataUpdateCoordinator[dict]):
             # 否则事件流断开时实体会掉回空闲。
             "mode": state.get("mode") or "music",
             "live": state.get("live"),
+            "dlna": state.get("dlna"),
             "external": state.get("external"),
             # 轮询模式下顺手取歌词；事件流模式下 _async_update_data 不会走到这里，
             # 歌词由 SSE 的 lyric 帧覆盖
