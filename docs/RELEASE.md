@@ -70,18 +70,43 @@ HACS 的更新判定 = 最新 release tag 与 `manifest.json` version 比对，�
 （`scripts/release.sh` + CI 校验强制）。`hide_default_branch: true` 表示只从
 release 安装，不提供默认分支。
 
-## PyPI 发布配置（一次性）
+## PyPI 发布：Trusted Publishing（无需 token）
 
-release workflow 用 `PYPI_API_TOKEN` secret 上传（与 Clash-Controller 同款方式）：
+release workflow 走 **Trusted Publishing**（OIDC）：GitHub 给每次运行签发短效
+身份令牌，PyPI 按登记的发布方（owner / repo / workflow 文件名）核验后放行——
+仓库里**零 Secret**，也没有长期凭据可泄露。
 
-1. 登录 pypi.org（账号需启用 2FA），Account Settings → API tokens 创建 token；
-   首次发布项目尚不存在，scope 选 **Entire account**（或先用 token 手动传一次
-   占位，再改项目级 scope）；
-2. GitHub 仓库 → Settings → Secrets and variables → Actions → 新建
-   `PYPI_API_TOKEN`；
-3. 完成。首次发布成功后建议在 PyPI 项目页把 token 收紧到项目级，或切换到
-   **trusted publishing**（PyPI → 项目 → Publishing，填 owner/repo/workflow
-   文件名 `release.yml`；切换后 secret 可删）。
+### 一次性设置：登记 pending publisher
+
+项目尚不存在时，**项目级设置页会 404**（action 日志里给的
+`/manage/project/…/settings/publishing/` 链接就是它）；新项目要走**账户级**入口：
+
+1. 登录 pypi.org（账号需 2FA）→ 头像 → Account settings → 侧栏 **Publishing**
+   （直达 <https://pypi.org/manage/account/publishing/>）；
+2. 添加 GitHub 发布方，填：
+   - PyPI project name：`xiaoai-media-box`
+   - Owner：`Moha-Master`
+   - Repository name：`Xiaoai-Media-Box`
+   - Workflow name：`release.yml`
+   - Environment：留空（单人项目，无需审批环境）；
+3. 完成。pending publisher 在**首次发布时自动创建项目**并转为正式 publisher，
+   之后零维护。
+
+注意：
+
+- pending publisher **不预留项目名**——若他人抢先注册 `xiaoai-media-box`，
+  登记会失效（2026-12 已查证该名字未被占用，但别拖太久）；
+- 已知首次发布怪癖（pypi/warehouse#14070）：OIDC 先建项目再上传，偶发竞态
+  导致失败——**重跑一次该 job 即可**；
+- workflow 侧的对应要求：job 需要 `permissions: id-token: write`，发布步骤
+  **不写** `password:` 输入（`release.yml` 已按此配置）。
+
+### 备选：API token（传统方式，Clash-Controller 在用）
+
+给发布步骤加回 `password: ${{ secrets.PYPI_API_TOKEN }}`，并在仓库
+Settings → Secrets 配置该 token（PyPI → Account settings → API tokens，
+项目未创建时 scope 选 Entire account）。功能等价，只是多一套长期凭据要管理，
+本项目不采用。
 
 ## 日常 CI
 

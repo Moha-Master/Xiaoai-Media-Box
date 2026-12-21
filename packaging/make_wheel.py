@@ -76,6 +76,9 @@ def main() -> None:
         f"Name: {DIST}",
         f"Version: {ver}",
         f"Summary: {proj['description']}",
+        # 必须声明：缺省时 twine/PyPI 按 text/x-rst 校验长描述，
+        # README 里的反引号会被当成 RST 内联字面量直接报错（2026-12-21 实跑踩中）。
+        "Description-Content-Type: text/markdown",
     ]
     authors = ", ".join(a["name"] for a in proj.get("authors", []))
     emails = ", ".join(a.get("email", "") for a in proj.get("authors", []))

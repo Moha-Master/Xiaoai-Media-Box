@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write  # Trusted Publishing（OIDC）必需：给发布步骤签发短效身份令牌
 
 jobs:
   release:
@@ -85,13 +86,18 @@ jobs:
         with:
           artifacts: release/*
           generateReleaseNotes: true
+          # 同一 tag 重跑（如 PyPI 步骤失败后重试）时更新已有 Release 而不是报错；
+          # replacesArtifacts 默认 true，产物会整体替换，重跑是幂等的。
+          allowUpdates: true
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      # 需要仓库 Secrets 里配置 PYPI_API_TOKEN（一次性设置见 docs/RELEASE.md）。
-      # skip-existing 让重跑安全：GitHub Release 已建时只补传 wheel。
+      # Trusted Publishing（OIDC）：无 password/Secret，PyPI 按登记的发布方
+      # （owner/repo/workflow）核验本次运行的 GitHub 身份令牌。
+      # 前置：pypi.org 账户级 Publishing 页登记 pending publisher（docs/RELEASE.md）。
+      # skip-existing 让重跑安全；已知首次发布怪癖（pypi/warehouse#14070：
+      # 建项目与上传之间的竞态）失败时重跑一次即可。
       - name: 发布到 PyPI（平台 wheel）
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
-          password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
