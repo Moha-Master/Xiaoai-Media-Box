@@ -415,7 +415,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-text-field
               v-model="form.listen"
-              label="监听地址 (listen)"
+              label="监听地址"
               density="compact"
               hint="例如 0.0.0.0:8088 或 127.0.0.1:8088"
               persistent-hint
@@ -424,7 +424,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-text-field
               v-model="form.public_base"
-              label="音箱取流地址 (public_base)"
+              label="音箱取流地址"
               density="compact"
               hint="音箱访问音频流使用的地址，例如 http://192.168.1.10:8088"
               persistent-hint
@@ -434,7 +434,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-select
               v-model="form.loop"
-              label="默认循环模式 (loop)"
+              label="默认循环模式"
               :items="loopOptions"
               item-title="title"
               item-value="value"
@@ -447,7 +447,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-select
               v-model="form.stream_mode"
-              label="音频取流通道 (stream_mode)"
+              label="音频取流通道"
               :items="streamModeOptions"
               item-title="title"
               item-value="value"
@@ -458,7 +458,7 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.window"
               type="number"
-              label="音箱播放窗口大小 (window)"
+              label="音箱播放窗口大小"
               density="compact"
               min="1"
               max="200"
@@ -470,7 +470,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-switch
               v-model="form.queue_persist"
-              label="播放队列快照持久化 (queue_persist)"
+              label="播放队列快照持久化"
               color="primary"
               density="compact"
               hint="重启后恢复播放队列和进度，不自动开始播放。"
@@ -530,7 +530,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-select
               v-model="form.quality"
-              label="音质级别 (quality)"
+              label="音质级别"
               :items="qualityOptions"
               item-title="title"
               item-value="value"
@@ -542,7 +542,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-select
               v-model="form.netease_identity"
-              label="客户端身份 (netease_identity)"
+              label="客户端身份"
               :items="identityOptions"
               item-title="title"
               item-value="value"
@@ -554,7 +554,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-text-field
               v-model="form.cookie_file"
-              label="网易云 Cookie 存储路径 (cookie_file)"
+              label="网易云 Cookie 存储路径"
               density="compact"
               hint="加密存储的认证文件，默认 cookie.json"
               persistent-hint
@@ -565,7 +565,7 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.hotmode_extend_below"
               type="number"
-              label="心动模式追加阈值 (hotmode_extend_below)"
+              label="心动模式追加阈值"
               density="compact"
               hint="剩余曲目不足该数量时自动追加推荐。填 0 时使用播放窗口大小。"
               persistent-hint
@@ -575,7 +575,7 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.hotmode_extend_max_fail"
               type="number"
-              label="心动模式最大重试次数 (hotmode_extend_max_fail)"
+              label="心动模式最大重试次数"
               density="compact"
               hint="推荐接口连续失败达到该次数后停止心动模式，默认 3 次。"
               persistent-hint
@@ -585,7 +585,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-switch
               v-model="form.scrobble"
-              label="写回播放记录 (scrobble)"
+              label="写回播放记录"
               color="primary"
               density="compact"
               hint="将播放记录写入网易云「最近播放 / 听歌排行」。"
@@ -596,7 +596,7 @@ async function submitConfig() {
             <v-text-field
               v-model.number="form.scrobble_min_seconds"
               type="number"
-              label="上报最低播放秒数 (scrobble_min_seconds)"
+              label="上报最低播放秒数"
               density="compact"
               min="1"
               max="3600"
@@ -700,7 +700,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-switch
               v-model="form.dlna!.enabled"
-              label="启用 DLNA 投屏 (enabled)"
+              label="启用 DLNA 投屏"
               color="primary"
               density="compact"
               hint="关闭后不监听 SSDP/SOAP、不转码，投屏入口消失。"
@@ -710,7 +710,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-text-field
               v-model="form.dlna!.advertise_ip"
-              label="广播地址 (advertise_ip)"
+              label="广播地址"
               density="compact"
               hint="SSDP 广播与分片拉流使用的局域网 IP；留空自动探测，不要填回环地址。"
               persistent-hint
@@ -719,7 +719,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-select
               v-model="form.dlna!.mode"
-              label="转码模式 (mode)"
+              label="转码模式"
               :items="dlnaModeOptions"
               item-title="title"
               item-value="value"
@@ -731,7 +731,7 @@ async function submitConfig() {
           <v-col cols="12" md="6">
             <v-switch
               v-model="form.dlna!.allow_private_upstream"
-              label="允许私网上游 (allow_private_upstream)"
+              label="允许私网上游"
               color="primary"
               density="compact"
               hint="投局域网 NAS 等内容需要开启；回环、链路本地、组播地址永远禁止。"
@@ -747,7 +747,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="form.dlna!.segment_seconds"
                     type="number"
-                    label="分片长度 (segment_seconds，秒)"
+                    label="分片长度（秒）"
                     density="compact"
                     min="2"
                     max="30"
@@ -759,7 +759,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="form.dlna!.window_size"
                     type="number"
-                    label="滚动窗口 (window_size，分片数)"
+                    label="滚动窗口（分片数）"
                     density="compact"
                     min="5"
                     max="100"
@@ -771,7 +771,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="form.dlna!.max_seconds"
                     type="number"
-                    label="保险丝 (max_seconds，秒)"
+                    label="转码时长上限（秒）"
                     density="compact"
                     min="0"
                     max="86400"
@@ -845,7 +845,7 @@ async function submitConfig() {
             <v-col cols="12" md="6">
               <v-select
                 v-model="speakerForm.runtime"
-                label="运行模式 (runtime)"
+                label="运行模式"
                 :items="runtimeOptions"
                 item-title="title"
                 item-value="value"
@@ -857,7 +857,7 @@ async function submitConfig() {
             <v-col cols="12" md="6">
               <v-select
                 v-model="speakerForm.control"
-                label="控制方式 (control)"
+                label="控制方式"
                 :items="controlOptions"
                 item-title="title"
                 item-value="value"
@@ -870,7 +870,7 @@ async function submitConfig() {
             <v-col cols="12">
               <v-select
                 v-model="speakerForm.status_mode"
-                label="状态感知方式 (status_mode)"
+                label="状态感知方式"
                 :items="statusModeOptions"
                 item-title="title"
                 item-value="value"
@@ -911,7 +911,7 @@ async function submitConfig() {
               <v-col cols="12" md="6">
                 <v-text-field
                   v-model="speakerForm.media"
-                  label="音频播放通道 (media)"
+                  label="音频播放通道"
                   density="compact"
                   hint="云端默认 app_ios"
                   persistent-hint
@@ -924,7 +924,7 @@ async function submitConfig() {
               <v-col cols="12" md="6">
                 <v-text-field
                   v-model="speakerForm.ssh_host"
-                  label="设备地址 (ssh_host)"
+                  label="设备地址"
                   density="compact"
                   hint="局域网 IP 或 域名[:端口]，不用写 user@"
                   persistent-hint
@@ -933,7 +933,7 @@ async function submitConfig() {
               <v-col cols="12" md="6">
                 <v-text-field
                   v-model="speakerForm.ssh_user"
-                  label="SSH 用户名 (ssh_user)"
+                  label="SSH 用户名"
                   density="compact"
                   hint="默认 root"
                   persistent-hint
@@ -965,7 +965,7 @@ async function submitConfig() {
               <v-col v-if="speakerForm.control === 'ssh'" cols="12" md="4">
                 <v-text-field
                   v-model="speakerForm.media"
-                  label="音频通道 (media)"
+                  label="音频通道"
                   density="compact"
                   hint="SSH 默认 common"
                   persistent-hint
@@ -990,7 +990,7 @@ async function submitConfig() {
               <v-col cols="12" md="6">
                 <v-switch
                   v-model="speakerForm.use_window"
-                  label="整窗下发 (use_window)"
+                  label="整窗下发"
                   color="primary"
                   density="compact"
                   hint="开启后一次下发整组曲目。默认开启。"
@@ -1001,7 +1001,7 @@ async function submitConfig() {
                 <v-text-field
                   v-model.number="speakerForm.status_poll"
                   type="number"
-                  label="稳态回读间隔秒数 (status_poll)"
+                  label="稳态回读间隔秒数"
                   density="compact"
                   :disabled="speakerForm.status_mode === 'push' || speakerForm.status_mode === 'none'"
                   :hint="speakerForm.status_mode === 'push'
@@ -1016,7 +1016,7 @@ async function submitConfig() {
                 <v-text-field
                   v-model.number="speakerForm.poll_burst"
                   type="number"
-                  label="操作后加密回读间隔秒数 (poll_burst)"
+                  label="操作后加密回读间隔秒数"
                   density="compact"
                   hint="填 0 使用默认值 5 秒。仅轮询模式生效。"
                   persistent-hint
@@ -1026,7 +1026,7 @@ async function submitConfig() {
                 <v-text-field
                   v-model.number="speakerForm.poll_rounds"
                   type="number"
-                  label="加密回读轮数 (poll_rounds)"
+                  label="加密回读轮数"
                   density="compact"
                   hint="填 0 使用默认值 3 轮。仅轮询模式生效。"
                   persistent-hint
@@ -1046,7 +1046,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="speakerForm.report_interval"
                     type="number"
-                    label="上报脚本采样间隔秒数 (report_interval)"
+                    label="上报脚本采样间隔秒数"
                     density="compact"
                     hint="填 0 使用默认值 5 秒。"
                     persistent-hint
@@ -1056,7 +1056,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="speakerForm.report_hb_play"
                     type="number"
-                    label="播放中心跳秒数 (report_hb_play)"
+                    label="播放中心跳秒数"
                     density="compact"
                     hint="填 0 使用默认值 15 秒。"
                     persistent-hint
@@ -1066,7 +1066,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="speakerForm.report_hb_idle"
                     type="number"
-                    label="暂停/空闲心跳秒数 (report_hb_idle)"
+                    label="暂停/空闲心跳秒数"
                     density="compact"
                     hint="填 0 使用默认值 30 秒。"
                     persistent-hint
@@ -1076,7 +1076,7 @@ async function submitConfig() {
                   <v-text-field
                     v-model.number="speakerForm.report_seek_tol_ms"
                     type="number"
-                    label="位置异常容差毫秒 (report_seek_tol_ms)"
+                    label="位置异常容差毫秒"
                     density="compact"
                     hint="填 0 使用默认值 8 秒。用于校正位置偏差。"
                     persistent-hint

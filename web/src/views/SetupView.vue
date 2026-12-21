@@ -375,7 +375,7 @@ onMounted(async () => {
           <div>
             <v-text-field
               v-model="form.listen"
-              label="监听地址 (listen)"
+              label="监听地址"
               density="compact"
               persistent-hint
               hint="浏览器和反向代理通过此地址访问服务。修改端口后，向导会自动跳转到新地址。"
@@ -397,7 +397,7 @@ onMounted(async () => {
 
           <v-text-field
             v-model="form.public_base"
-            label="音箱取流地址 (public_base)"
+            label="音箱取流地址"
             density="compact"
             persistent-hint
             hint="音箱从该地址获取音频。"
