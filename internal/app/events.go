@@ -132,7 +132,10 @@ func (s *Session) stateSig() string {
 		}
 		extAudioID, _ = ext["audio_id"].(string)
 	}
-	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s|%s|%v|%v|%v|%s",
+	// 覆盖层闸门要进签名：TTS/播报开始与结束都必须推帧（HA/WebUI 的
+	// overlay 属性、音乐冻结视图都跟着变）。位置不在签名里，冻结本身不刷屏。
+	overlayOn := s.overlayActive()
+	return fmt.Sprintf("%d|%d|%d|%v|%v|%s|%v|%s|%d|%v|%d|%d|%v|%s|%v|%d|%v|%v|%d|%s|%d|%v|%v|%s|%d|%s|%s|%d|%d|%v|%v|%s|%v|%d|%s|%s|%v|%v|%v|%s|%v",
 		id, v.Index, v.Total, v.Playing, v.Liked, v.Repeat, v.Shuffle,
 		v.Source, vol, muted, st.Status, st.MediaType, ok, errMsg, alarmKnown, alarmVol, v.Unreachable,
 		playErrSong, playErr,
@@ -146,7 +149,8 @@ func (s *Session) stateSig() string {
 		s.devWindowPull.Load(),
 		extActive, extSource, extPlaying, extStatus, extAudioID, liveState,
 		// 投屏状态要进签名：起播/停止/暂停/换流都必须推帧给 WebUI 与 HA。
-		dlnaActive, dlnaPlaying, dlnaPaused, dlnaStream)
+		dlnaActive, dlnaPlaying, dlnaPaused, dlnaStream,
+		overlayOn)
 }
 
 // emitStateIfChanged 由调度循环每 tick 调一次；签名变了就推一帧全量快照。
@@ -197,6 +201,12 @@ func (s *Session) statePayload(ctx context.Context, freshProbe bool) map[string]
 	// 不依赖 device 块存在的、稳定的“这台音箱现在问不到”的信号。
 	if off, _ := s.unreachableView(); off {
 		out["unreachable"] = true
+	}
+	// 覆盖层闸门：TTS/播报进行中为 true（下发即真，恢复/超时解除）。
+	// 与 device.overlay（设备上报原值）不同——这一位是服务端音乐逻辑的
+	// 冻结开关，下发当拍就为真，不等设备帧。
+	if s.overlayActive() {
+		out["overlay"] = true
 	}
 	// 起播失败（设备迟迟不认领我们推的那首）：必须显式推给 UI，不许静默停住。
 	if pe, ok := s.startFaultInfo(); ok {

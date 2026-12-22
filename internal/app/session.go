@@ -204,6 +204,16 @@ type Session struct {
 	extMu sync.Mutex
 	ext   *ExternalState
 
+	// TTS 覆盖层闸门（见 overlay.go）：覆盖层期间音乐推进/写回/对账整体
+	// 冻结，队列真值不改一个字。overlayMu 护住下面五个字段：写点在
+	// PlayTTS（HTTP goroutine）与 consumeDeviceFrame（调度器），读点在
+	// 调度器/视图/状态签名。
+	overlayMu    sync.Mutex
+	overlayOn    bool
+	overlaySince time.Time
+	overlayUntil time.Time
+	overlayPos   int64 // 覆盖层开始时的队列位置（对外视图冻结用）
+
 	// 闹钟音量：独立于播放音量，走云端 MiNA 的 alarm.* ubus 方法
 	alarm      xiaomi.AlarmVolumeController
 	alarmMu    sync.Mutex
@@ -377,6 +387,10 @@ func (s *Session) startCurrent(ctx context.Context) error {
 	s.exitDLNA("音乐起播")
 	s.exitLive("音乐起播")
 	s.clearExternal()
+	// 覆盖层闸门一并解除：设备侧 start_current 同样会 overlay_cancel（丢弃
+	// stash、不恢复），两边保持一致；万一设备没丢（同曲重推不打断），下一帧
+	// overlay=1 也会把闸门重新置上。
+	s.clearOverlay("音乐起播")
 	s.clearPendingEdit()
 	if s.windowMode {
 		if wp, ok := s.player.(player.WindowPlayer); ok {
@@ -414,6 +428,8 @@ func (s *Session) next(ctx context.Context) error {
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
 	s.clearPendingEdit()
+	// 切歌会顶掉覆盖层（设备侧 start_current → overlay_cancel），闸门同步解除。
+	s.clearOverlay("切歌")
 	if s.windowMode {
 		if s.windowDirtyState() {
 			// 设备窗口是编辑前的旧列表：不能走设备 next（会掉进旧窗口的下一首），
@@ -451,6 +467,8 @@ func (s *Session) prev(ctx context.Context) error {
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
 	s.clearPendingEdit()
+	// 同 next：切歌顶掉覆盖层。
+	s.clearOverlay("切歌")
 	if s.windowMode {
 		if s.windowDirtyState() {
 			// 同 next：窗口是旧的，先按权威队列移动再重推。
@@ -641,14 +659,19 @@ func (s *Session) fullView() queue.QueueFullView {
 
 // freezeView 把不可达状态盖到对外视图上：位置停在冻结值、playing 归零、
 // 打上 Unreachable，让 WebUI / HA 显示「未知」。
+// 覆盖层（TTS/播报）期间音乐实际被借走：位置钉在覆盖层开始那一刻，不让
+// 本地插值继续走——否则恢复后设备把位置锚回 stash 值，进度条会回跳，
+// 看起来像跳歌。队列真值不受影响（playing 等字段原样）。
 func (s *Session) freezeView(v *queue.QueueView) {
-	off, pos := s.unreachableView()
-	if !off {
+	if off, pos := s.unreachableView(); off {
+		v.Unreachable = true
+		v.Playing = false
+		v.PositionMs = pos
 		return
 	}
-	v.Unreachable = true
-	v.Playing = false
-	v.PositionMs = pos
+	if pos, ok := s.overlayFreezePos(); ok {
+		v.PositionMs = pos
+	}
 }
 
 // Seek 拖动进度条。入参是**原曲轴**（歌词/前端显示同轴）。
@@ -1188,9 +1211,11 @@ func (s *Session) runScheduler(ctx context.Context) {
 			s.checkPushLiveness()
 			live := s.isLive()
 			casting := s.isDLNA()
+			overlay := s.overlayActive()
 			// 预计播完：设备侧可能已经切歌了，立刻探一次，别等下一个 status_poll。
 			// 「播完」按可播区间算——试听曲在片段终点就该切，不能按 4 分钟的原曲总长爬。
-			if v := s.q.View(0); !live && !casting && v.Current != nil && v.Playing && v.DurationMs > 0 &&
+			// 覆盖层期间不探：设备在播 TTS，主曲位置是 stash 冻结值。
+			if v := s.q.View(0); !live && !casting && !overlay && v.Current != nil && v.Playing && v.DurationMs > 0 &&
 				v.PositionMs >= v.Current.PlayableEndMs()-1200 {
 				if s.endProbeID != v.Current.ID || time.Since(s.endProbeAt) > 2*time.Second {
 					s.endProbeID = v.Current.ID
@@ -1201,27 +1226,19 @@ func (s *Session) runScheduler(ctx context.Context) {
 			// 设备真相：只在新数据到达时同步一次。
 			// 稳态间隔被拉长到几十秒后，反复拿同一份过期位置去 SyncPosition
 			// 会把进度条钉死在旧值上（然后再跳一下），这里必须按代次去重。
+			// 直播/投屏/覆盖层的分路对账都在 consumeDeviceFrame 里。
 			if st, fresh := s.deviceFresh(); fresh {
 				if g := s.device.generation(); g != s.lastDevGen {
 					s.lastDevGen = g
-					if live {
-						// 直播对账：认频道身份/播放态，绝不碰音乐队列（见 live.go）。
-						// 音乐路径在直播下会把陌生 audio_id 判成「外部内容抢占」→ 重推窗口。
-						s.liveSync(st)
-					} else if casting {
-						// 投屏对账：只更新投屏自己的状态，绝不碰音乐队列，
-						// 也不把服务端自己下发的 dlna 内容当外部抢占。
-						s.dlnaSync(st)
-					} else {
-						s.syncWithDevice(ctx, st)
-					}
+					s.consumeDeviceFrame(ctx, st)
 				}
 			}
-			if live || casting {
-				// 直播 / 投屏模式整体旁路音乐推进：不自动接歌、不续杯、不累计播放时长
-				// （否则会把直播当歌唱到点切歌，还会把时长写回网易云）、不推歌词。
-				// 落盘照常：接管时队列已清空，这里只会把「空队列」这一事实记下去。
-				// 自动换线在增强壳侧（设备看真实播放结果），服务端只等上报。
+			if live || casting || s.overlayActive() {
+				// 直播 / 投屏 / 覆盖层：整体旁路音乐推进——不自动接歌、不续杯、
+				// 不累计播放时长（否则会把直播当歌唱到点切歌，还会把时长写回
+				// 网易云；覆盖层期间音乐其实没在放，同理）、不推歌词。
+				// 覆盖层下队列真值同样一个字不改：设备播完自动回原曲原位置。
+				// 落盘照常。自动换线在增强壳侧（设备看真实播放结果），服务端只等上报。
 				s.emitStateIfChanged()
 				s.saveStateIfChanged()
 				continue

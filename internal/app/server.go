@@ -473,6 +473,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/speakers", a.hSpeakers)
 	mux.HandleFunc("POST /api/jump", a.hJump)
 	mux.HandleFunc("POST /api/play", a.hPlay)
+	mux.HandleFunc("POST /api/tts", a.hTTS)
 	mux.HandleFunc("POST /api/next", a.hNext)
 	mux.HandleFunc("POST /api/prev", a.hPrev)
 	mux.HandleFunc("POST /api/pause", a.hPause)
@@ -544,7 +545,8 @@ var version = "dev"
 
 // apiVer 是给外部控制器（HA 集成）做兼容判断用的契约版本，改动契约时同步 +1。
 // 与发布版本号相互独立。
-const apiVer = 1
+// v2：新增 POST /api/tts（覆盖层播报）与 /api/state 顶层 overlay 位。
+const apiVer = 2
 
 // Version 返回当前构建的版本号（/healthz、设置页、-version flag、启动日志共用）。
 func Version() string { return version }
@@ -1501,7 +1503,9 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 	s.execMu.Lock()
 	defer s.execMu.Unlock()
 	// 停止 = 停掉这台音箱当前的一切。直播态下就是关直播。
+	// 覆盖层（TTS/播报）也一并停掉：设备侧 stop 会清 overlay/stash，闸门同步解除。
 	if s.StopLive(r.Context()) {
+		s.clearOverlay("用户停止")
 		writeJSON(w, 200, map[string]any{"ok": true, "live_stopped": true})
 		return
 	}
@@ -1512,6 +1516,7 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 502, err)
 			return
 		}
+		s.clearOverlay("用户停止")
 		writeJSON(w, 200, map[string]any{"ok": true, "dlna_stopped": true})
 		return
 	}
@@ -1519,6 +1524,7 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err)
 		return
 	}
+	s.clearOverlay("用户停止")
 	s.q.Reset()
 	s.clearExternal()
 	s.clearPendingEdit()

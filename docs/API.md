@@ -4,7 +4,7 @@
 |---|---|---|
 | GET | `/` | 内置播放器 WebUI（见上） |
 | GET | `/healthz` | 存活 + `version`/`api` + 登录状态 + 播放器类型 |
-| GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段（含能力位 `window_pull` 与壳侧诊断字段 `source`/`audio_type`/`overlay`/`loadmore`）；`mode` 三态 `music`/`live`/`external`，另两个来源各带同名的元数据块（见下方两节）；设备无法访问时 `unreachable=true`（推送静默超时，或轮询连续 3 次探测失败；此时队列视图冻结、`playing=false`）；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
+| GET | `/api/state` | 队列视图（当前曲、位置、接下来 5 首、`loop`/`repeat`/`shuffle`/`liked`）+ 顶层 `volume`/`muted`/`poll`；有设备状态时附带 `device` 段（含能力位 `window_pull` 与壳侧诊断字段 `source`/`audio_type`/`overlay`/`loadmore`）；`mode` 三态 `music`/`live`/`external`，另两个来源各带同名的元数据块（见下方两节）；设备无法访问时 `unreachable=true`（推送静默超时，或轮询连续 3 次探测失败；此时队列视图冻结、`playing=false`）；TTS/播报进行中时顶层 `overlay=true`（见「TTS 覆盖层」一节）；下发后设备迟迟不认领当前曲时 `play_error={song_id,label,at,reason}` |
 | GET | `/api/queue` | **完整队列**（`tracks[]` + 当前下标），WebUI / HA 浏览用。曲目上的 `trial_start_ms`/`trial_end_ms` 是**上次解析**到的可播区间（VIP 曲在无畅听权益时只有片段）；权益/版权变化后由这首歌下次进入窗口时刷新，正在播的那首需重新起播 |
 | POST | `/api/queue/remove` | 删除第 N 首：`{"index":5}`；`{"all":true}` = 清空并停止。播放中**不打断当前曲**：只标脏，推送模式在曲尾换窗、轮询模式等设备换歌后同步；暂停中只记标记、等 `/api/resume` 再同步（**不会突然出声**） |
 | POST | `/api/queue/move` | 重排：`{"from":8,"to":2}`（`to` 是移动后的下标）。当前曲身份不变，设备侧同步规则同上 |
@@ -24,6 +24,7 @@
 | GET | `/api/user/playlists` | 我的歌单列表（只读，WebUI 侧栏 / HA 浏览树用） |
 | GET | `/api/account` | 账号信息 |
 | POST | `/api/play` | 建队列并播放，body 五选一：`{"query"}` `{"playlist_id"}` `{"album_id"}` `{"song_ids":[]}` `{"daily":true}` |
+| POST | `/api/tts` | **TTS/播报覆盖层**：body `{"url":"http(s)://…","duration_ms":8000}`（`speaker` 可省略/走 query）。设备以覆盖层方式播报该音频，**音乐队列不动**，播完自动回原曲原位置（见「TTS 覆盖层」一节）。Bearer/会话鉴权，**不接受 `?token=`** |
 | POST | `/api/enqueue` | 加歌但**不打断当前曲**：body 同 `/api/play`，`"next":true` 插到当前曲后面，否则加到队尾。队列立即生效，设备侧窗口在曲尾（推送模式）或设备换歌（轮询模式）时重建 |
 | POST | `/api/hotmode` | **心动模式**：`{"seed":"current"\|"liked"\|<歌曲id>}`，拉一批推荐**替换**当前队列并从种子开始播；之后无限续杯（见下） |
 | POST | `/api/hotmode/stop` | 退出心动模式（回到普通列表播放）；停止原因会写进 `/api/state` 的 `hotmode.stop_reason` |
@@ -248,6 +249,53 @@ Authorization: Bearer <访问密码>
 `media_player.py` 在外部态下 `media_title=label`、`media_artist="音箱外部播放 (<source>)"`、
 `media_album_name="ID: <audio_id>"`，`media_position` 置空（没有可信时间轴），
 `supported_features` 去掉 `SEEK` / 队列相关能力，只留播放/暂停/停止/音量。
+
+### TTS 覆盖层：`POST /api/tts`
+
+HA 的 `tts.speak` / 通知音走这里：音箱把一段外部音频当**覆盖层**播出，
+音乐队列真值一个字不改，播完设备自动回原曲原位置（增强壳 `overlay_start`/
+`overlay_finish` 的 stash/restore；原厂壳由厂商库的 mibrain 通道做同样的事，
+`type=1` 与整点报时同款，2026-11-24 实机对照见 xiaoai-ha-agent `VOICE-HA.md` §5.1）。
+
+```
+POST /api/tts?speaker=living
+Authorization: Bearer <访问密码>
+{"url": "https://home.example.org/api/tts_proxy/abc123.mp3", "duration_ms": 8000}
+```
+
+- `url`：必填，**http(s) 且带 host**（设备直接拉流，不做服务端中继）；
+  HA 集成会先把 `media-source://tts/…` 解析成 `/api/tts_proxy/…` 再补成
+  带签名的绝对地址。**日志不记完整 URL**（tts_proxy 路径里带访问凭据）。
+- `duration_ms`：可选。>0 时随 `player_play_url` 下发（设备侧仅作展示/估算），
+  并用于服务端覆盖层时限估算；不填按默认宽限处理。
+- 响应：`{"ok":true,"speaker":"living","overlay":true}`。
+  播放器不支持覆盖层（`control=noop`）回 **501**；设备下发失败回 **502**（不重发）。
+- 鉴权走全局 gate：Bearer / 登录会话；**不接受 `?token=`**（那是设备状态上报专用）。
+
+**服务端闸门（`internal/app/overlay.go`）**：覆盖层期间调度器整体旁路音乐——
+不推进、不续杯、不推歌词、**不累计/写回播放时长**、不做 `syncWithDevice` 对账
+（覆盖层帧里的 position/audio_id 是主曲的 stash 冻结值，对账没有意义）；
+对外视图位置冻结在覆盖层开始那一刻（恢复后设备锚回 stash 位置，进度条不回跳）。
+闸门的置位/解除：
+
+- **置位**：`/api/tts` 下发成功当拍（不等设备帧）；或收到 `overlay=1` 的上报帧
+  （设备原生覆盖层：整点报时/闹钟/音量播报，不经过本服务）；
+- **解除**：收到 `overlay=0` 的新帧（且已过 1.5s 最小保持时间——dispatch 前
+  在途的旧帧不可信；恢复中的 `status=3` 过渡帧——gap_hold、无曲目数据——也
+  不解除，等下一帧带数据的，解除与位置重锚同拍完成，进度不回跳）；或时限
+  到期（`duration_ms`+90s / 默认 150s，每收到一帧 `overlay=1` 顺延 60s，
+  覆盖闹钟循环响铃）；或新内容接管（`/api/play`、切歌、直播、投屏、停止——
+  设备侧同样会 `overlay_cancel`，两边一致）。
+
+**状态暴露**：`/api/state` 与 SSE 的 `state` 帧在闸门生效期间带顶层 `overlay:true`
+（`stateSig` 含这一位，开始/结束都推帧）。它与 `device.overlay`（设备上报原值）
+是两回事：前者是服务端音乐逻辑的冻结开关，下发当拍就为真。
+HA 集成透传为实体属性 `overlay`（自动化可据此判断「正在播报」）。
+
+**与音乐的关系**：覆盖层不打断音乐——TTS 结束后设备从原位置续播（暂停曲恢复后
+仍是暂停态）。覆盖层期间用户仍可正常操作（音量/暂停/切歌/停止都作用于设备当前
+发声内容）；切歌/停止/新起播会顶掉覆盖层（设备 `overlay_cancel` 丢弃 stash，
+不恢复），服务端闸门同步解除。
 
 `/api/play` 也接受 query 参数写法（`?q=` / `?playlist_id=` / `?daily=1`），方便 HA 的 `rest_command` 直接拼 URL。
 

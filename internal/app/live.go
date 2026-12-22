@@ -113,6 +113,9 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	s.StopHotmode("已切换到电视直播")
 	s.clearPendingEdit()
 	s.clearStartWait() // 音乐那条起播登记作废，别在直播里触发补发
+	// 覆盖层闸门解除：设备侧直播起播同样 overlay_cancel（h_play_url 直播分支），
+	// 两边保持一致。
+	s.clearOverlay("切换到电视直播")
 	if v := s.q.View(0); v.Current != nil && v.Playing {
 		if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 			log.Printf("[%s] 切直播时停音乐失败（继续下发直播）：%v", s.speaker.Name, err)

@@ -283,6 +283,13 @@ static void reset_edge(void) { g_prev_raw = -1; }
  * effective_status 需要在覆盖层语义下压掉 ENDED 瞬间的假 0。 */
 static int g_overlay;
 
+/* 唤醒避让标志（player_wakeup start → stop 期间为 1，见 h_wakeup）。
+ * 与 g_overlay 正交：g_overlay=引擎正被播报借用；g_wakeup=对话抑制主内容，
+ * 恢复由 wakeup stop 统一触发。两者可叠加（对话期间来 TTS），stash 槽共用
+ * （契约 §10 单槽不叠加）。play_status_json 在两者任一定位时都报 overlay=1，
+ * 服务端据此冻结音乐逻辑（不误判停止/切歌）。 */
+static int g_wakeup;
+
 /* 自动接歌/TTS 恢复的换曲瞬间，引擎 raw 会短暂停在 Ended/Stopped(5/6)，
  * 直接回报 status=0 会让服务端误判「用户停止」。在这个窗口内改报 3（过渡态），
   * 与原厂行为一致：原厂切歌回读看不到 0。 */
@@ -547,17 +554,27 @@ static const char *play_status_json(void) {
     int status = effective_status(engine_get_status());
     int pos = engine_get_time_ms();
     int dur = engine_get_length_ms();
+
+    /* 唤醒避让（非 TTS）：主内容被对话抑制（引擎已停），对外报「暂停」+
+     * stash 里冻结的主曲位置——与覆盖层上报同形，服务端按 overlay=1 冻结
+     * 音乐逻辑，不会误判停止/切歌后重下整窗（恢复后从头播）。
+     * TTS 仍在播（g_overlay）走下面既有逻辑：status 反映引擎、detail 报 stash。 */
+    if (g_wakeup && !g_overlay && g_stash.valid) {
+        status = 2;
+        pos = g_stash.position_ms;
+    }
     st.status = status;
     st.position_ms = pos;
     st.duration_ms = dur;
 
-    /* 覆盖层（TTS/报时/闹钟）期间引擎位置是播放条的 0~4 秒，audio_id 也会被
-     * overlay_start 换成播报 id。服务端拿它 SyncPosition 会把主曲进度拉回 0。
-     * stash 里保存的正是起播前的主曲位置/audio_id：这里只改上报，不改引擎。 */
+    /* 覆盖层（TTS/报时/闹钟）或唤醒避让期间引擎位置是播放条的 0~4 秒（或已停），
+     * audio_id 也会被 overlay_start 换成播报 id。服务端拿它 SyncPosition 会把
+     * 主曲进度拉回 0。stash 里保存的正是起播前的主曲位置/audio_id：
+     * 这里只改上报，不改引擎。 */
     char rep_id[sizeof(st.audio_id)];
     snprintf(rep_id, sizeof(rep_id), "%s", st.audio_id);
     int rep_pos = pos;
-    if (g_overlay && g_stash.valid) {
+    if ((g_overlay || g_wakeup) && g_stash.valid) {
         rep_pos = g_stash.position_ms;
         snprintf(rep_id, sizeof(rep_id), "%s", g_stash.audio_id);
     }
@@ -579,14 +596,16 @@ static const char *play_status_json(void) {
                  "\"overlay\": %d, \"loadmore\": \"%s\"%s }",
                  status, st.volume, st.loop_type, st.media_type,
                  rep_id, rep_pos, dur, tl,
-                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm), lsuf);
+                 g_source, g_audio_type, (g_overlay || g_wakeup) ? 1 : 0,
+                 loadmore_source_name(&g_lm), lsuf);
     } else {
         snprintf(g_info, sizeof(g_info),
                  "{ \"status\": %d, \"volume\": %d, \"loop_type\": %d, "
                  "\"window_pull\": 1, \"source\": \"%s\", \"audio_type\": \"%s\", "
                  "\"overlay\": %d, \"loadmore\": \"%s\"%s }",
                  status, st.volume, st.loop_type,
-                 g_source, g_audio_type, g_overlay ? 1 : 0, loadmore_source_name(&g_lm), lsuf);
+                 g_source, g_audio_type, (g_overlay || g_wakeup) ? 1 : 0,
+                 loadmore_source_name(&g_lm), lsuf);
     }
     return g_info;
 }
@@ -604,9 +623,9 @@ static const char *context_json(void) {
      * 无内容时整个字段不存在——服务端与 HA 靠“字段在不在”判，别给空对象。 */
     char rep_id[sizeof(st.audio_id)];
     snprintf(rep_id, sizeof(rep_id), "%s", st.audio_id);
-    if (g_overlay && g_stash.valid)
+    if ((g_overlay || g_wakeup) && g_stash.valid)
         snprintf(rep_id, sizeof(rep_id), "%s", g_stash.audio_id);
-    if (off > 0 && rep_id[0] && (st.status == 1 || st.status == 2 || st.status == 3 || g_overlay)) {
+    if (off > 0 && rep_id[0] && (st.status == 1 || st.status == 2 || st.status == 3 || g_overlay || g_wakeup)) {
         const char *cp = !strcmp(g_source, "app") ? "xiaomi" :
                          (!strcmp(g_source, "music") ? "wangyiyun" : "");
         off += snprintf(g_info + off, sizeof(g_info) - (size_t)off,
@@ -618,9 +637,9 @@ static const char *context_json(void) {
     return g_info;
 }
 
-/* 覆盖层/直播期间不取批；只有队列在播才会在 queue_next 之后触发。 */
+/* 覆盖层/唤醒避让/直播期间不取批；只有队列在播才会在 queue_next 之后触发。 */
 static void maybe_loadmore(void) {
-    if (g_overlay || g_direct) return;
+    if (g_overlay || g_wakeup || g_direct) return;
     loadmore_maybe(&g_lm);
 }
 
@@ -1036,11 +1055,14 @@ static void live_init(const char *conf_path) {
 static void overlay_cancel(void) {
     live_session_reset();
     overlay_queue_clear();
-    if (!g_overlay && !g_stash.valid && !g_alarm) return;
+    if (!g_overlay && !g_stash.valid && !g_alarm && !g_wakeup) return;
     g_overlay = 0;
     g_stash.valid = 0;
     g_resume_seek_ms = -1;
     g_alarm = 0;
+    /* 新内容接管：唤醒避让一并作废——对话结束后不再恢复旧主曲
+     *（现在播的是新内容；wakeup stop 到达时 g_wakeup 已清，自然空操作）。 */
+    g_wakeup = 0;
     if (g_alarm_vol_active) {
         volume_set_percent(g_alarm_prev_vol);
         g_alarm_vol_active = 0;
@@ -1068,60 +1090,73 @@ static void ovdbg(const char *fmt, ...) {
 #define ovdbg(...) ((void)0)
 #endif
 
+/* 把当前主内容（队列曲目或直连内容）存进 g_stash，返回 1 表示 stash 已有效。
+ * 只在引擎真的在播/暂停（status 1/2）时才存：空闲（0）时队列里还留着上一首的
+ * URL（stop 不清队列），若照样 stash，overlay_finish / wakeup stop 会把它
+ * “恢复”成正在播放——表现为空队列下语音调音量/播报时凭空放起音乐
+ *（2026-12-06 实机复现）。overlay_start 与 wakeup_start 共用。 */
+static int stash_current(void) {
+    if (g_stash.valid) return 1;
+    int cur_status = engine_get_status();
+    if (cur_status != 1 && cur_status != 2) return 0;
+    const char *cur = queue_current_url(&g_q);
+    if (cur && *cur) {
+        /* 恢复时必须仍带 auth：App 内容播到一半被 TTS 打断，
+         * 存裸 locator 会让恢复那一下 401（实测 303 时代就靠这个串）。
+         * 注意 auth_url 在 need_auth=0（我们推的 locator 即如此）时
+         * 原样返回入参、不写 out，必须显式拷贝——否则 g_stash.url
+         * 空串，overlay_finish 的 engine_play_url("") 静默返回，
+         * 报时结束后主曲永远恢复不了（服务端判停→重下整窗→从头播）。
+         * su == g_stash.url 时是 auth_url 已写入 out，不能重叠 snprintf。 */
+        const char *su = auth_url(cur, g_q.items[g_q.index].auth,
+                                  g_stash.url, sizeof(g_stash.url));
+        if (su != g_stash.url)
+            snprintf(g_stash.url, sizeof(g_stash.url), "%s", su ? su : "");
+        snprintf(g_stash.source, sizeof(g_stash.source), "%s", g_source);
+        snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
+        snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
+        g_stash.position_ms = engine_get_time_ms();
+        g_stash.status = cur_status;
+        g_stash.media_type = st.media_type;
+        g_stash.direct = 0;
+        g_stash.valid = 1;
+        ovdbg("stash(q): src=%s status=%d pos=%d aid=%s",
+              g_stash.source, g_stash.status, g_stash.position_ms, g_stash.audio_id);
+        return 1;
+    }
+    if (g_direct && g_cur_url[0]) {
+        /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
+        snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
+        snprintf(g_stash.source, sizeof(g_stash.source), "%s", g_source);
+        snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
+        snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
+        g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
+        g_stash.status = cur_status;
+        g_stash.media_type = st.media_type;
+        g_stash.direct = 1;
+        g_stash.valid = 1;
+        ovdbg("stash(d): src=%s status=%d pos=%d", g_stash.source, g_stash.status,
+              g_stash.position_ms);
+        return 1;
+    }
+    return 0;
+}
+
 static int overlay_start(const char *url, int media_type, const char *audio_id) {
     if (!url || !*url) return 0;
     overlay_queue_clear();
     int cur_status = engine_get_status();
     ovdbg("start: cur_status=%d g_source=%s stash.valid=%d qcnt=%d",
           cur_status, g_source, g_stash.valid, g_q.count);
-    /* 只有主播放器真的在播/暂停时才值得 stash。
-     * 空闲（0）时队列里还留着上一首的 URL（stop 不清队列），若照样 stash，
-     * TTS/提示音结束后 overlay_finish 会把它“恢复”成正在播放——表现为
-     * 空队列下语音调音量/播报时凭空放起音乐（2026-12-06 实机复现）。
-     * 3 = 已经处于覆盖层/过渡态：保留最早的 stash，绝不把 TTS 自己当原内容。 */
-    if (!g_stash.valid) {
-        if (cur_status == 1 || cur_status == 2) {
-            const char *cur = queue_current_url(&g_q);
-            if (cur && *cur) {
-                /* 恢复时必须仍带 auth：App 内容播到一半被 TTS 打断，
-                 * 存裸 locator 会让恢复那一下 401（实测 303 时代就靠这个串）。
-                 * 注意 auth_url 在 need_auth=0（我们推的 locator 即如此）时
-                 * 原样返回入参、不写 out，必须显式拷贝——否则 g_stash.url
-                 * 空串，overlay_finish 的 engine_play_url("") 静默返回，
-                 * 报时结束后主曲永远恢复不了（服务端判停→重下整窗→从头播）。
-                 * su == g_stash.url 时是 auth_url 已写入 out，不能重叠 snprintf。 */
-                const char *su = auth_url(cur, g_q.items[g_q.index].auth,
-                                          g_stash.url, sizeof(g_stash.url));
-                if (su != g_stash.url)
-                    snprintf(g_stash.url, sizeof(g_stash.url), "%s", su ? su : "");
-                snprintf(g_stash.source, sizeof(g_stash.source), "%s", g_source);
-                snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
-                snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
-                g_stash.position_ms = engine_get_time_ms();
-                g_stash.status = engine_get_status();
-                g_stash.media_type = st.media_type;
-                g_stash.direct = 0;
-                g_stash.valid = 1;
-                ovdbg("stash(q): src=%s status=%d pos=%d aid=%s",
-                      g_stash.source, g_stash.status, g_stash.position_ms, g_stash.audio_id);
-            } else if (g_direct && g_cur_url[0]) {
-                /* 直播/TTS 打断直连内容：位置 0 = 恢复时重发 URL 追直播边缘 */
-                snprintf(g_stash.url, sizeof(g_stash.url), "%s", g_cur_url);
-                snprintf(g_stash.source, sizeof(g_stash.source), "%s", g_source);
-                snprintf(g_stash.audio_type, sizeof(g_stash.audio_type), "%s", g_audio_type);
-                snprintf(g_stash.audio_id, sizeof(g_stash.audio_id), "%s", st.audio_id);
-                g_stash.position_ms = url_is_live(g_cur_url) ? 0 : engine_get_time_ms();
-                g_stash.status = engine_get_status();
-                g_stash.media_type = st.media_type;
-                g_stash.direct = 1;
-                g_stash.valid = 1;
-                ovdbg("stash(d): src=%s status=%d pos=%d", g_stash.source, g_stash.status,
-                      g_stash.position_ms);
-            }
-        }
-    } else if (cur_status == 0) {
-        /* 引擎已经停了，旧 stash 不再有意义（别在 TTS 结束后复活它）。 */
-        g_stash.valid = 0;
+    /* 3 = 已经处于覆盖层/过渡态：保留最早的 stash，绝不把 TTS 自己当原内容。 */
+    if (g_stash.valid) {
+        /* 引擎已经停了，旧 stash 不再有意义（别在 TTS 结束后复活它）。
+         * 例外：唤醒避让期间引擎停着正是 wakeup 干的，stash 里是 wakeup
+         * 要恢复的主曲——此时不能作废（play_wakeup_first 就是 start 后
+         * 紧跟着一条 type=1，走到这里引擎必为 0）。 */
+        if (cur_status == 0 && !g_wakeup) g_stash.valid = 0;
+    } else {
+        stash_current();
     }
     g_direct = 0;
     g_live_paused = 0;
@@ -1155,15 +1190,10 @@ static int overlay_play_queued(void) {
     return 1;
 }
 
-static void overlay_finish(void) {
-    g_overlay = 0;
-    engine_stop();
-    ovdbg("finish: valid=%d src=%s status=%d pos=%d L=%d",
-          g_stash.valid, g_stash.source, g_stash.status, g_stash.position_ms, L.active);
-    if (g_alarm_vol_active) {
-        volume_set_percent(g_alarm_prev_vol);
-        g_alarm_vol_active = 0;
-    }
+/* 覆盖层/唤醒结束后恢复主内容：直播会话 → 重开当前线路；否则按 g_stash
+ * 恢复位置与播放/暂停态。overlay_finish 与 wakeup stop 共用
+ *（调用方已清各自的标志并 engine_stop）。 */
+static void restore_main_content(void) {
     /* 直播会话在跑时：恢复的是"当前线路"（可能已在覆盖层期间换过），不是旧 stash URL；
      * 若覆盖层开始前在切源/退避，则交回 live_resume_after_overlay 继续状态机。 */
     if (L.active && L.state != LS_STOPPED && L.state != LS_PAUSED) {
@@ -1230,6 +1260,62 @@ static void overlay_finish(void) {
      * 3s 窗口会漏出一帧 status=0 被服务端判"设备已停止"→ 重下整窗 → 当前曲从头播。
      * 这里放宽到 8s；effective_status expire 后照旧如实报 0，真失败仍能判停。 */
     gap_hold_ms(8000);
+}
+
+static void overlay_finish(void) {
+    g_overlay = 0;
+    engine_stop();
+    ovdbg("finish: valid=%d src=%s status=%d pos=%d L=%d wakeup=%d",
+          g_stash.valid, g_stash.source, g_stash.status, g_stash.position_ms, L.active,
+          g_wakeup);
+    if (g_alarm_vol_active) {
+        volume_set_percent(g_alarm_prev_vol);
+        g_alarm_vol_active = 0;
+    }
+    /* 唤醒避让仍 active：主内容正被对话抑制（wakeup stop 才会统一恢复）。
+     * 这里提前恢复 = 对话还没结束音乐就响了（play_wakeup_first 的开场白
+     * 一播完主曲立刻盖过 mipns 的对话音频——唤醒避让修复前的经典症状）。 */
+    if (g_wakeup) return;
+    restore_main_content();
+}
+
+/* ---------------- 唤醒避让（player_wakeup） ---------------- */
+
+/* 唤醒开始（固件 /bin/wakeup.sh：play_wakeup / play_wakeup_first /
+ * play_wakeup_oneshot / multirounds 都发 action=start）：抑制主内容。
+ * 对齐原厂 wakeup 状态机（rootfs1 反汇编 0x15c20 → 0x1e044）：置 is_wakeup、
+ * lock_start、按当前曲目类型暂停/避让。
+ * - TTS/播报正占用引擎（g_overlay）：主内容已在 stash（或本无主内容），
+ *   wakeup 只置「延迟恢复」标记，不动 stash 与引擎；
+ * - 否则引擎在播/暂停：stash 主内容并停引擎。reset_edge 防止这次主动停
+ *   被 status_poll 当成「自然播完」而误触发自动接歌（= 屏蔽自动续播）。
+ * 重复 start 幂等：不覆盖已有 stash。 */
+static void wakeup_start(const char *source) {
+    if (g_wakeup) return;
+    g_wakeup = 1;
+    ovdbg("wakeup start: source=%s overlay=%d status=%d stash=%d",
+          source ? source : "", g_overlay, engine_get_status(), g_stash.valid);
+    if (g_overlay) return;
+    int cur = engine_get_status();
+    if (cur == 1 || cur == 2) {
+        stash_current();
+        engine_stop();
+        reset_edge();
+    }
+}
+
+/* 唤醒结束（ready / ready_delay / continous_md_end / stop）：从原位置恢复主内容，
+ * 对齐原厂 restoreCurrentPlayer（位置/播放态/暂停态都按 stash 还原）。
+ * TTS 还在播 → 交给 overlay_finish（它结束时 g_wakeup 已清，会正常恢复）；
+ * 无 stash（主内容本就没被抑制）→ 什么都不做，绝不复活队列残留。 */
+static void wakeup_stop(void) {
+    if (!g_wakeup) return;
+    g_wakeup = 0;
+    ovdbg("wakeup stop: overlay=%d stash=%d", g_overlay, g_stash.valid);
+    if (g_overlay || !g_stash.valid) return;
+    engine_stop();
+    reset_edge();
+    restore_main_content();
 }
 
 /* ---------------- 只读 handler ---------------- */
@@ -1355,6 +1441,30 @@ static int h_wakeup(struct ubus_context *ctx, struct ubus_object *obj,
     (void)obj; (void)method;
     PARSE(pol_wakeup, __W_MAX);
     if (!tb[W_ACTION]) { reply_code(ctx, req, 1); return 0; }
+    const char *act = blobmsg_get_string(tb[W_ACTION]);
+    const char *src = tb[W_SOURCE] ? blobmsg_get_string(tb[W_SOURCE]) : "";
+    if (!act || !*act) { reply_code(ctx, req, 1); return 0; }
+
+    /* 唤醒避让（对齐原厂 wakeup 状态机：rootfs1 反汇编方法表 0x31950 →
+     * handler 0x15c20 → 0x1e044，字符串印证 is_set_wakeup / lock_start /
+     * restoreCurrentPlayer）。固件 /bin/wakeup.sh 在唤醒/多轮开始发
+     * action=start（play_wakeup / play_wakeup_first / play_wakeup_oneshot /
+     * multirounds→multistart），对话结束发 action=stop（ready /
+     * ready_delay / continous_md_end / stop）。壳此前在此空转回 0，
+     * 整个「听 + 想」阶段背景音乐照常播（2026-12-22 修复）。 */
+    if (!strcmp(act, "start") || !strcmp(act, "multistart")) {
+        wakeup_start(src);
+    } else if (!strcmp(act, "stop")) {
+        wakeup_stop();
+    } else if (!strcmp(act, "stopalarm")) {
+        /* wakeup.sh 不调它（原厂有这一支：停闹钟响铃）。壳的闹钟也走
+         * 覆盖层机制：停 = 结束覆盖层；唤醒仍 active 时 overlay_finish
+         * 会延迟恢复主内容（与 TTS 语义一致）。 */
+        if (g_alarm) { g_alarm = 0; overlay_finish(); }
+    } else {
+        reply_code(ctx, req, 1);
+        return 0;
+    }
     reply_code(ctx, req, 0);
     return 0;
 }
@@ -1451,6 +1561,8 @@ static int h_play_operation(struct ubus_context *ctx, struct ubus_object *obj,
         g_live_paused = 0;
         g_gap_until = 0; /* 主动停止：过渡窗口作废，如实报 0 */
         overlay_queue_clear();
+        /* 用户主动停止接管一切：唤醒避让一并作废（对话结束后不再恢复旧主曲）。 */
+        g_wakeup = 0;
         if (g_alarm) {
             g_alarm = 0;
             overlay_finish();
@@ -2153,8 +2265,9 @@ static void status_poll(struct uloop_timeout *t) {
         set_source("idle", "MUSIC");
 
     /* 直播看门狗：200ms 轮询里只做本地时间/位置比较；无进展 15s 触发换源。
-     * 覆盖层（TTS/报时）期间整体暂停，避免把覆盖层位置当成直播卡顿。 */
-    if (L.active && !g_overlay) {
+     * 覆盖层（TTS/报时）与唤醒避让期间整体暂停，避免把抑制/覆盖层位置
+     * 当成直播卡顿而误换源。 */
+    if (L.active && !g_overlay && !g_wakeup) {
         long now = live_now_ms();
         if (L.state == LS_PLAYING) {
             if (st.position_ms != L.last_pos) {

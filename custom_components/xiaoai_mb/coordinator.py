@@ -213,6 +213,8 @@ class XiaoAiCoordinator(DataUpdateCoordinator[dict]):
                     "live": payload.get("live"),
                     "dlna": payload.get("dlna"),
                     "external": payload.get("external"),
+                    # 覆盖层（TTS/播报）闸门：服务端音乐逻辑冻结期间为 true
+                    "overlay": bool(payload.get("overlay")),
                 }
             )
             # 这一帧带着采样时刻的 position_ms，才配当进度锚点。
@@ -293,6 +295,8 @@ class XiaoAiCoordinator(DataUpdateCoordinator[dict]):
             "live": state.get("live"),
             "dlna": state.get("dlna"),
             "external": state.get("external"),
+            # 覆盖层（TTS/播报）闸门：兜底轮询同样带上
+            "overlay": bool(state.get("overlay")),
             # 轮询模式下顺手取歌词；事件流模式下 _async_update_data 不会走到这里，
             # 歌词由 SSE 的 lyric 帧覆盖
             "lyric": lyric,

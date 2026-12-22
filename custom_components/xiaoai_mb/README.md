@@ -56,6 +56,9 @@
   「音量置 0 + 记住原值」；`volume_level` 在静音期间保持原值，不会被拽到 0；
 - **加入队列**：`MEDIA_ENQUEUE` → `/api/enqueue`，`enqueue: next` 插到当前曲后面、
   `enqueue: add` 加到队尾，**都不打断正在播的这一首**（内部靠“重推整窗 + seek 回原位”）；
+- **TTS / 播报**：`tts.speak` 与 `media-source://` 媒体 id 走设备**覆盖层**
+  （`/api/tts`）：音乐队列不动、播完自动回原曲原位置，播报期间实体属性
+  `overlay: true`（见下方「TTS / 播报」一节）；
 - **红心**：每台音箱一个 `switch.<speaker>_红心`，state 就是当前曲是否已收藏，
   `turn_on` / `turn_off` 直接调网易云收藏接口（HA 的 media_player 没有 LIKE 这个
   feature，所以只能做成独立实体）；`media_player` 上也有一份 `liked` 属性；
@@ -125,6 +128,32 @@
 
 「从当前歌曲出发」在队列为空时会报「当前没有在放的歌」，这是预期行为——
 没在放的时候用「从红心歌单出发」。
+
+## TTS / 播报（覆盖层播放）
+
+`speak` 服务（`tts.speak`）与任何带 `media-source://` id 的 `play_media`
+（包括 `announce: true` 的调用）都走音箱的**覆盖层**通道，而不是音乐队列：
+
+```yaml
+- service: tts.speak
+  data:
+    message: "大门有人按门铃"
+    media_player_entity_id: media_player.hou_ting_xiao_ai_yin_xiang_play
+```
+
+行为（服务端 `/api/tts`，设备侧 `player_play_url type=1 media=mibrain`）：
+
+- 音箱临时借用主引擎播报，**音乐队列一个字不改**；播完自动回**原曲原位置**
+  （原来在暂停就回到暂停态）；
+- 播报期间实体属性 `overlay: true`，自动化可据此判断「正在播报」
+  （例如播报完再恢复什么）；音乐进度条会冻结在打断点，恢复后不回跳；
+- 播报期间不写网易云播放记录、不会误切歌；
+- 覆盖层期间手动切歌 / 停止 / 点播放别的歌会**顶掉**播报（不恢复被打断的队列以外内容）；
+- 依赖服务端 ≥ 本版本（`/healthz` 的 `api` ≥ 2）。老服务端没有 `/api/tts`，
+  调用会报 404。
+
+设备原生播报（整点报时、闹钟、音量语音反馈）不经过 HA，但服务端同样能从
+状态上报里识别（`overlay=1`），行为一致。
 
 ## 电视直播
 

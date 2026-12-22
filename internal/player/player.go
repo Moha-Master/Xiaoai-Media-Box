@@ -76,6 +76,35 @@ type LiveSourcesPlayer interface {
 	PlayLive(ctx context.Context, url string, sources []string, key string, t netease.Track) error
 }
 
+// OverlayPlayer 是可选能力：把一段 URL 当 TTS 式覆盖层（播报）播出。
+//
+// 设备的覆盖层分支（增强壳的 type==1/11、原厂厂商库的 mibrain 通道）会临时
+// 借用主引擎播覆盖层音频，播完自动回到主内容的原位置与播放态（stash/restore，
+// 2026-11-24 实机：225.9s 处被 13s TTS 打断，结束后原位置续播；暂停曲恢复后
+// 仍是暂停态）。
+//
+// **只有 type=1/11 走 stash/restore 分支**，其余 type 都被当成「列表里的一条轨」，
+// 播完跳下一首（type=4 实测跳歌）。详见 xiaoai-ha-agent/docs/VOICE-HA.md §5.1。
+//
+// durationMs 可选（>0 才下发）：设备侧仅作展示/估算，不影响覆盖层语义。
+// noop 播放器**不实现**本接口——它不出声，服务端据此给出明确的"不支持"。
+type OverlayPlayer interface {
+	PlayOverlay(ctx context.Context, url string, durationMs int) error
+}
+
+// OverlayPayload 编 player_play_url 的覆盖层参数（ubusSSH 与 mina 共用）。
+//
+// type=1 + media=mibrain 是实测唯一的覆盖层组合（与原厂整点报时同款；type=11
+// 行为相同但不点 LED3，要换随时可换）。auth 必须 false：URL 是外部地址
+// （HA TTS 代理等），设备直接拉流，拼设备授权反而会 401。
+func OverlayPayload(url string, durationMs int) map[string]any {
+	p := map[string]any{"url": url, "type": 1, "media": "mibrain", "auth": false}
+	if durationMs > 0 {
+		p["duration"] = durationMs
+	}
+	return p
+}
+
 // LoopSetter 是可选能力：设置设备侧循环模式。
 //
 // payload 建立的列表**播完即停**（不像 musics[] 的 `play_mode: LoopSequence` 会自己循环），
@@ -236,6 +265,15 @@ func (noopPlayer) Volume(ctx context.Context, v int) error {
 func (noopPlayer) Describe() string { return "noop（只打日志，不碰设备）" }
 
 // ---------- ubus over ssh ----------
+
+// 编译期能力断言：ubusSSHPlayer 支持窗口 / 增量窗 / 循环 / 直播多源 / 覆盖层。
+var (
+	_ WindowPlayer      = (*ubusSSHPlayer)(nil)
+	_ WindowAppender    = (*ubusSSHPlayer)(nil)
+	_ LoopSetter        = (*ubusSSHPlayer)(nil)
+	_ LiveSourcesPlayer = (*ubusSSHPlayer)(nil)
+	_ OverlayPlayer     = (*ubusSSHPlayer)(nil)
+)
 
 type ubusSSHPlayer struct {
 	host    string // 原始 root@host:port，只用于日志
@@ -554,6 +592,12 @@ func (p *ubusSSHPlayer) PlayLive(ctx context.Context, url string, sources []stri
 		p.timeout)
 	_, err = p.runOutInput(callCtx, remote, raw)
 	return err
+}
+
+// PlayOverlay 实现 player.OverlayPlayer：TTS/通知音式覆盖层播报。
+// 设备播完自动回主内容原位置（见 OverlayPlayer 注释），服务端不重发、不补发。
+func (p *ubusSSHPlayer) PlayOverlay(ctx context.Context, url string, durationMs int) error {
+	return p.ubusCall("player_play_url", OverlayPayload(url, durationMs))
 }
 
 // WindowStartAudioID 返回整窗下发的 startaudioid：窗口第 start 首的 audio_id。

@@ -441,6 +441,9 @@ func (s *Session) startDLNAAtLocked(ctx context.Context, uri, metadata, mode str
 	s.clearPendingEdit()
 	s.clearStartWait()
 	s.exitLive("DLNA 投屏")
+	// 覆盖层闸门解除：投屏起播走 player_play_music → 设备侧 start_current
+	// 会 overlay_cancel，两边保持一致。
+	s.clearOverlay("DLNA 投屏")
 	if v := s.q.View(0); v.Current != nil && v.Playing {
 		if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
 			log.Printf("[%s] 切投屏时停音乐失败（继续下发）：%v", s.speaker.Name, err)

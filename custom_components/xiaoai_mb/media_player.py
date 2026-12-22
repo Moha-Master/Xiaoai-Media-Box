@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 import aiohttp
+from homeassistant.components import media_source
 from homeassistant.components.media_player import (
     BrowseMedia,
     MediaClass,
@@ -18,6 +19,7 @@ from homeassistant.components.media_player import (
     RepeatMode,
     SearchMedia,
     SearchMediaQuery,
+    async_process_play_media_url,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -482,6 +484,9 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
             "external_source": ext.get("source"),
             "external_label": ext.get("label"),
             "external_audio_id": ext.get("audio_id"),
+            # 覆盖层（TTS/播报）进行中：服务端音乐逻辑冻结，队列/进度不变。
+            # 自动化可用它判断「现在是不是正在播报」。
+            "overlay": bool(self._data.get("overlay")),
             "speaker_id": self._speaker_id,
             "speaker_name": self._speaker_name,
             "daemon_url": self.coordinator.base_url,
@@ -643,9 +648,39 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         await self._post("/api/mode", {"repeat": mode})
         await self.coordinator.async_refresh_fresh(self._speaker_id)
 
+    async def _play_tts_overlay(self, media_id: str) -> None:
+        """把 TTS 媒体源解析成绝对地址，走设备覆盖层播报（/api/tts）。
+
+        - `media_source.async_resolve_media` 把 `media-source://tts/…` 解析成
+          播放地址（通常是相对路径 `/api/tts_proxy/…`）；
+        - `async_process_play_media_url` 给指向 HA 的相对地址补上对外地址与
+          访问签名，音箱在局域网里就能直接拉流；
+        - 服务端只下发覆盖层，音乐队列不受影响（播完自动恢复原曲）。
+        """
+        try:
+            resolved = await media_source.async_resolve_media(
+                self.hass, media_id, self.entity_id
+            )
+        except media_source.Unresolvable as err:
+            raise HomeAssistantError(f"无法解析 TTS 媒体源 {media_id}: {err}") from err
+        url = async_process_play_media_url(self.hass, resolved.url)
+        await self._post("/api/tts", {"url": url})
+        await self.coordinator.async_refresh_fresh(self._speaker_id)
+
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
     ) -> None:
+        # TTS / 播报（tts.speak 等）：media-source:// id → 解析成音箱可直接
+        # 拉取的音频地址，走设备覆盖层（/api/tts），**不动音乐队列**——设备
+        # 播完自动回原曲原位置。普通媒体路径（歌单/搜索/直播/心动）不变。
+        if media_id and media_source.is_media_source_id(media_id):
+            await self._play_tts_overlay(media_id)
+            return
+        if kwargs.get("announce"):
+            raise HomeAssistantError(
+                "播报（announce）需要 media-source id（media-source://…），"
+                "普通媒体请去掉 announce"
+            )
         if media_id.startswith("live:"):
             key = media_id[len("live:c:") :] if media_id.startswith("live:c:") else media_id[len("live:") :]
             key = key.split("|", 1)[0].strip()

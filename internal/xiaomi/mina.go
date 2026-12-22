@@ -530,6 +530,22 @@ func (p *minaPlayer) PlayLive(ctx context.Context, url string, sources []string,
 	return err
 }
 
+// PlayOverlay 实现 player.OverlayPlayer：云端通道走同一个 player_play_url，
+// type=1 + media=mibrain 的覆盖层语义与增强壳一致（原厂厂商库同款 stash/restore，
+// 整点报时就是 type=1，2026-11-24 实机对照见 VOICE-HA §5.1）。
+func (p *minaPlayer) PlayOverlay(ctx context.Context, url string, durationMs int) error {
+	_, err := p.call(ctx, "mediaplayer", "player_play_url", player.OverlayPayload(url, durationMs))
+	return err
+}
+
+// 编译期能力断言：云端播放器支持窗口 / 循环 / 直播多源 / 覆盖层。
+var (
+	_ player.WindowPlayer      = (*minaPlayer)(nil)
+	_ player.LoopSetter        = (*minaPlayer)(nil)
+	_ player.LiveSourcesPlayer = (*minaPlayer)(nil)
+	_ player.OverlayPlayer     = (*minaPlayer)(nil)
+)
+
 func (p *minaPlayer) PlayWindow(ctx context.Context, items []player.WindowTrack, start int) error {
 	_, err := p.call(ctx, "mediaplayer", "player_play_music", map[string]any{
 		"music": player.WindowPayload(items), "media": p.media,

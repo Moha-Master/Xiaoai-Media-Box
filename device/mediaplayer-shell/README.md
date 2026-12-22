@@ -264,7 +264,7 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
 | `window_pull` | `1` | 能力位：**服务端读到 true 后不再替这台自动续推整窗** |
 | `source` | `music` / `app` / `live` / `tts` / `alarm` / `url` / `dlna` / `bt` / `idle` | 壳按入口自己判定：play_music 带 `list_params`=`app`，`audio_items[0].item_id.cp.name="dlna"`（DLNA 渲染器）=`dlna`，其余=`music`（2026-12-21 补）；play_resource 的 speak=`tts`，audio_player+src=alarm=`alarm`，chimehourly=`tts`；play_url=`url`（m3u8=`live`）；media_control/set_dlna_status=`dlna`/`bt` |
 | `audio_type` | 字符串 | `MUSIC` 或 `TTS`，对齐原厂 `audio_meta.audio_type` 的字符串形态 |
-| `overlay` | `0` / `1` | TTS/报时/闹钟占用主引擎期间为 1 |
+| `overlay` | `0` / `1` | TTS/报时/闹钟占用主引擎、**或唤醒避让（player_wakeup）抑制主内容**期间为 1（2026-12-22 起） |
 | `loadmore` | `cloud` / `server` / `none` | 当前上游来源；直播/单 URL 为 `none` |
 
 **覆盖层位置冻结（本批必修）**：`play_status_json` 在 `overlay=1` 且 stash 有效时，
@@ -394,6 +394,41 @@ LM_SERVER（服务端拉取）自动关闭，App 云端内容仍可走 LM_CLOUD�
 - **`player_play_operation` 必须支持 `action:"toggle"`**：机身播放/暂停键走
   `mphelper play_toggle` → `toggle`，缺了它按键静默失灵。语义：1→暂停、2→恢复、
   0 且队列非空→重新起播；直播下按"停拉流 / 重发 m3u8 追边缘"处理，不能走 `engine_pause`。
+
+## 唤醒避让（player_wakeup，2026-12-22 补齐）
+
+固件 `/bin/wakeup.sh` 在语音对话的开始/结束调 `player_wakeup`：
+`play_wakeup` / `play_wakeup_first` / `play_wakeup_oneshot` / `multirounds`(multistart)
+发 `action=start`；`ready` / `ready_delay` / `continous_md_end` / `stop` 发 `action=stop`。
+原厂 mediaplayer 据此做**唤醒避让**（rootfs1 反汇编 0x15c20 → 0x1e044：
+is_wakeup / lock_start / restoreCurrentPlayer）——对话开始压住音乐、结束从原位置恢复。
+壳此前把该接口做成空实现（只回 code=0），导致整个「听 + 想」阶段背景音乐照常播
+（xiaoai-ha 2026-12-22 报告）。现在对齐：
+
+- **start**：引擎在播/暂停（status 1/2）→ `stash_current()` 存主曲
+  （url/source/audio_type/audio_id/position/status/media_type/direct）→ `engine_stop()`
+  + `reset_edge()`（主动停不得被 status_poll 当成自然播完而自动接歌）。
+  **重复 start 幂等**，不覆盖已有 stash。TTS 正占用引擎（g_overlay=1）时只置
+  「延迟恢复」标记，不动 stash 与引擎（stash 里已经是主曲）。
+- **stop**：清标志；TTS 还在播 → 交给 `overlay_finish`（它结束时 g_wakeup 已清，
+  正常恢复）；有 stash → `restore_main_content()`（从 overlay_finish 抽出的共享恢复：
+  engine_arm + seek + 还原播放/暂停态；暂停曲恢复后仍是暂停态、零漏声）。
+  无 stash（主内容本就没被抑制）→ 什么都不做，**绝不复活队列残留**。
+- **multistart** 同 start（幂等）；**stopalarm** 停闹钟响铃（wakeup 中则延迟恢复）；
+  未知 action 回错误码 1。
+- **与 TTS 覆盖层的交互（关键坑）**：`g_wakeup` 与 `g_overlay` 正交、stash 槽共用。
+  `overlay_finish` 在 `g_wakeup` 存续时**只结束 TTS、不恢复主曲**——否则
+  `play_wakeup_first` 的开场白（start 后紧跟一条 type=1）一播完，主曲立刻盖过
+  mipns 的对话音频。`overlay_start` 同理：引擎已停 + `g_wakeup` 时**不作废旧 stash**
+  （引擎停着正是 wakeup 干的）。
+- **接管一致性**：新内容起播（`overlay_cancel`：start_current / 直播 / 单 URL）与
+  `player_play_operation stop` 同步清 `g_wakeup` 并作废 stash——对话结束后不再恢复旧主曲。
+- **上报语义**：wakeup 期间（非 TTS）`play_status_json` 报 `status=2`（暂停）+
+  `overlay=1` + stash 冻结的主曲 position/audio_id——与 TTS 覆盖层同形。服务端按
+  `overlay=1` 冻结音乐逻辑（不推进/不写回/不对账/不重推窗口），恢复后由
+  `overlay=0` 数据帧解除并重锚，不会误判停止导致从头播。
+- **直播**：wakeup 期间直播看门狗挂起（引擎停着会被误判卡顿而换源）；
+  stop 后经 `live_resume_after_overlay` 重开当前线路。
 
 ## 真机验证清单（主控方执行；本轮代码未在设备上替换）
 
