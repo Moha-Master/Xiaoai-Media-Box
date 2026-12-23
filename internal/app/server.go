@@ -1530,6 +1530,7 @@ func (a *App) hStop(w http.ResponseWriter, r *http.Request) {
 	s.clearPendingEdit()
 	s.clearWindowDirty()
 	s.clearStartWait()
+	s.devEmpty.Store(false) // 用户主动停止：引擎空是预期，不需要 resume 分流
 	s.probeSoon("停止")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
