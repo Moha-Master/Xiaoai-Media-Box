@@ -247,17 +247,19 @@ func (s *Session) applyDirtyWindow(ctx context.Context, fromID int64) error {
 	return nil
 }
 
-// resumePending 处理“暂停时改过队列”的恢复：先重推窗口再跳回原进度。
+// resumePending 处理“暂停时改过队列”或“设备引擎已空”的恢复：先重推窗口再跳回原进度。
 // 返回 handled=true 表示已经自己完成了恢复，调用方不必再走普通 Resume。
 func (s *Session) resumePending(ctx context.Context) (bool, error) {
 	pend, pos := s.pendingEdit()
 	dirty := s.windowDirtyState()
-	if !pend && !dirty {
+	empty := s.devEmpty.Load()
+	if !pend && !dirty && !empty {
 		return false, nil
 	}
 	if s.q.Len() == 0 {
 		s.clearPendingEdit()
 		s.clearWindowDirty()
+		s.devEmpty.Store(false)
 		return true, errQueueEmpty
 	}
 
@@ -266,6 +268,7 @@ func (s *Session) resumePending(ctx context.Context) (bool, error) {
 		if !ok {
 			s.clearPendingEdit()
 			s.clearWindowDirty()
+			s.devEmpty.Store(false)
 			return false, nil
 		}
 		if !pend {
@@ -280,11 +283,15 @@ func (s *Session) resumePending(ctx context.Context) (bool, error) {
 		return true, err
 	}
 	s.clearWindowDirty()
+	s.devEmpty.Store(false)
 	if pos > 0 {
 		if err := s.Seek(ctx, pos); err != nil {
 			// 位置没跳回去不算致命：窗口/曲目已经对了，探针会按设备回报纠偏
 			log.Printf("[%s] 队列编辑后恢复进度失败：%v", s.speaker.Name, err)
 		}
+	}
+	if empty {
+		log.Printf("[%s] 设备引擎已空（疑似进程/整机重启），resume 改为重新下发", s.speaker.Name)
 	}
 	s.clearPendingEdit()
 	return true, nil

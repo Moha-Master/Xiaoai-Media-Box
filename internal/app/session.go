@@ -83,6 +83,12 @@ type Session struct {
 	// 绝不拿"我们看不见的东西"去判用户失败。
 	devProgressSeen atomic.Bool
 	ackSkipped      atomic.Bool
+	// devEmpty：设备引擎里**已经没有内容**的最新证据（空闲帧：无曲目 + 已停）。
+	// 暂停态正常时设备会继续报 audio_id（status=2 残留），报 0 就是引擎被清空了
+	// （mediaplayer 被 OOM 杀掉重启、整机重启）。暂停期间发生时服务端毫无察觉，
+	// 等用户点 resume 走普通 Resume 只会是对空引擎的空操作——必须改走重推。
+	// 拿到任何非 0 曲目、成功起播/推窗、stop 时清除。
+	devEmpty atomic.Bool
 	// 设备主动拉取能力位（window_pull）。读不到该字段时保持 false → 服务端推窗；
 	// true 时服务端不再做“窗口续推”，只在用户动作下发整窗，之后由设备来拉。
 	devWindowPull atomic.Bool
@@ -392,6 +398,7 @@ func (s *Session) startCurrent(ctx context.Context) error {
 	// overlay=1 也会把闸门重新置上。
 	s.clearOverlay("音乐起播")
 	s.clearPendingEdit()
+	s.devEmpty.Store(false) // 重新下发：设备引擎即将有内容
 	if s.windowMode {
 		if wp, ok := s.player.(player.WindowPlayer); ok {
 			return s.pushWindow(ctx, wp)
@@ -558,6 +565,7 @@ func (s *Session) pushWindow(ctx context.Context, wp player.WindowPlayer) error 
 	if err := s.dev(func() error { return wp.PlayWindow(ctx, win, 0) }); err != nil {
 		return err
 	}
+	s.devEmpty.Store(false)
 	// 设备已经拿到权威队列的这一窗，脏标记作废（失败时保留，等下一个时机重试）。
 	s.clearWindowDirty()
 	// payload 建立的列表默认播完即停，每次推窗后都要重设"循环这一窗"，
@@ -1304,6 +1312,12 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		if s.awaitingStart() {
 			return
 		}
+		if st.Status == 0 {
+			// 空闲帧 = 引擎里已经没有内容的证据，与队列播放态无关（暂停态正常时
+			// 设备仍会带 audio_id 残留）。resume 据此分流：重推而不是对空引擎
+			// 做空操作 Resume。暂停期间发生的重启在这里被记账，等用户点播放。
+			s.devEmpty.Store(true)
+		}
 		if v.Playing && st.Status == 0 && v.PositionMs > 3000 {
 			// 队列编辑过的脏窗口：设备停下可能正是因为旧窗口播到尽头，
 			// 直接重推会重播读到的当前曲，改为按新队列从下一首开始。
@@ -1329,6 +1343,7 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		// 但 position/duration 一直是 0——它"以为"自己在播，其实一个字节都没放出来。
 		// 所以确认条件加上"有进度"：位置前进过，或设备报出了非零时长。
 		s.lastOwnID.Store(devTrack)
+		s.devEmpty.Store(false)
 		if st.Position > 0 || st.Duration > 0 {
 			s.confirmStart(devTrack, v.Current.Label())
 		}
@@ -1366,6 +1381,7 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		// 之后队列被清空（stop / 换歌单）而设备还挂着同一枚 id 时，
 		// syncExternal 靠它把自己刚停掉的内容认成自有残留，而不是「未知内容」。
 		s.lastOwnID.Store(devTrack)
+		s.devEmpty.Store(false)
 		if s.windowDirtyState() && s.windowMode {
 			if s.deviceOnQueueNext(curID, devTrack) {
 				// 设备走到的就是权威队列里的“下一首”：这一窗当前的顺序没坏
@@ -1395,6 +1411,7 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 		s.seekMu.Lock()
 		s.pendSeek = nil
 		s.seekMu.Unlock()
+		s.devEmpty.Store(false)
 		// 新曲的片段轴 → 原曲轴
 		newStart := t.TrialStartMs
 		if newStart < 0 {

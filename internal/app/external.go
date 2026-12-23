@@ -166,7 +166,8 @@ func (s *Session) syncExternal(st player.DeviceStatus) bool {
 
 	devTrack := st.TrackID()
 	if devTrack != 0 {
-		// 有明确 audio_id（有 CP 记账依据）
+		// 有明确 audio_id（有 CP 记账依据）→ 引擎里确实有内容
+		s.devEmpty.Store(false)
 		_, _, inQueue := s.q.FindByID(devTrack)
 		if inQueue {
 			// 在自有队列里：是自有的音乐
@@ -196,6 +197,7 @@ func (s *Session) syncExternal(st player.DeviceStatus) bool {
 			Status:    st.Status,
 			SeenAt:    time.Now(),
 		})
+		s.devEmpty.Store(false)
 		v := s.q.View(0)
 		if v.Playing {
 			s.q.MarkPaused()
