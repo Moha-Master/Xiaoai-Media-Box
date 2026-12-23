@@ -224,10 +224,16 @@ func pushTimingFromConfig(sp config.SpeakerConfig) pushTiming {
 		}
 		return time.Duration(v) * time.Second
 	}
+	// 默认心跳/离线阈值按内网稳定环境收紧（2026-12-23）：公网部署的 15/30
+	// 会把「设备真死了」的显示滞后拉到 60s；内网丢包极少，10/15 把离线阈值
+	// 压到 30s（max(3×10, 2×15)），显示滞后减半，误判风险可接受。
+	// ⚠️ 设备侧上报 conf 的 hb_play/hb_idle 必须同步改（增强壳是
+	// mediaplayer_shell.conf）：服务端阈值若小于设备心跳间隔，一次正常心跳
+	// 缺失就会误判离线。
 	t := pushTiming{
 		sample:  sec(sp.ReportInterval, 5),
-		hbPlay:  sec(sp.ReportHBPlay, 15),
-		hbIdle:  sec(sp.ReportHBIdle, 30),
+		hbPlay:  sec(sp.ReportHBPlay, 10),
+		hbIdle:  sec(sp.ReportHBIdle, 15),
 		seekTol: time.Duration(sp.ReportSeekToleranceMs) * time.Millisecond,
 	}
 	if t.seekTol <= 0 {

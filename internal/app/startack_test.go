@@ -75,8 +75,11 @@ func TestStartAckBlocksFakeTrackAdvance(t *testing.T) {
 	}
 }
 
-// 设备认领之后，同样的空闲帧就是真的"播完了"，照旧推进。
-func TestStartAckConfirmedThenIdleAdvances(t *testing.T) {
+// 设备认领之后又报「空闲」（devTrack=0 + status=0）：设备把队列弄丢了
+// （典型：播放器进程被 OOM 杀掉后 procd 重启，壳启动清空了队列）。
+// **不自动续播**（2026-12-23 决策）：队列对齐成暂停态、停在当前曲待命，
+// 用户手动点播放才恢复；不切歌、不重推、不下发任何指令。
+func TestStartAckConfirmedThenIdleHalts(t *testing.T) {
 	s, _ := newAckSession(3)
 	s.q.MarkPlaying()
 	s.q.SyncPosition(8000, true)
@@ -86,8 +89,11 @@ func TestStartAckConfirmedThenIdleAdvances(t *testing.T) {
 		t.Fatal("确认后不该再待确认")
 	}
 	s.syncWithDevice(context.Background(), player.DeviceStatus{Status: 0})
-	if s.q.Index() != 1 {
-		t.Fatalf("确认后的空闲帧应判播完，index=%d", s.q.Index())
+	if s.q.Index() != 0 {
+		t.Fatalf("设备丢队列后不该自动切歌/续播，index=%d", s.q.Index())
+	}
+	if s.q.View(0).Playing {
+		t.Fatal("设备丢队列后应停在暂停态")
 	}
 }
 
@@ -184,10 +190,13 @@ func TestStartAckSkipsWhenNoProgressCapability(t *testing.T) {
 	if s.awaitingStart() {
 		t.Fatal("对账不适用时应清掉待确认，别每拍都判")
 	}
-	// 空闲帧照旧按"播完"处理（行为回退到改动前）
+	// 空闲帧（设备丢了队列）：不自动续播，停在暂停态（2026-12-23 决策）
 	s.syncWithDevice(context.Background(), player.DeviceStatus{Status: 0})
-	if s.q.Index() != 1 {
-		t.Fatalf("回退后应正常接歌，index=%d", s.q.Index())
+	if s.q.Index() != 0 {
+		t.Fatalf("设备丢队列后不该自动切歌，index=%d", s.q.Index())
+	}
+	if s.q.View(0).Playing {
+		t.Fatal("应停在暂停态")
 	}
 }
 
@@ -202,7 +211,10 @@ func TestStartAckSkippedWithoutDeviceTruth(t *testing.T) {
 		t.Fatal("没有设备真值通道时不该登记待确认")
 	}
 	s.syncWithDevice(context.Background(), player.DeviceStatus{Status: 0})
-	if s.q.Index() != 1 {
-		t.Fatalf("应照旧按播完处理，index=%d", s.q.Index())
+	if s.q.Index() != 0 {
+		t.Fatalf("设备丢队列后不该自动切歌，index=%d", s.q.Index())
+	}
+	if s.q.View(0).Playing {
+		t.Fatal("应停在暂停态")
 	}
 }

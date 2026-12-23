@@ -74,8 +74,8 @@
 | `poll_rounds` | int | `3` | 不稳定态持续几轮 |
 | `poll_drift_ms` | int | `4000` | 位置偏差多大算不可靠（毫秒） |
 | `report_interval` | int | `5` | 仅 `status_mode=push`：daemon 本地采样间隔（秒），0–60。**必须与设备上 `state_reporter.conf` 一致** |
-| `report_hb_play` | int | `15` | 仅 push：播放中心跳（秒），0–300。离线阈值 = max(3×此值, 2×空闲值) |
-| `report_hb_idle` | int | `30` | 仅 push：暂停/空闲心跳（秒），0–300 |
+| `report_hb_play` | int | `10` | 仅 push：播放中心跳（秒），0–300。离线阈值 = max(3×此值, 2×空闲值)，默认 30s |
+| `report_hb_idle` | int | `15` | 仅 push：暂停/空闲心跳（秒），0–300 |
 | `report_seek_tol_ms` | int | `8000` | 仅 push：位置异常容差（毫秒），0–60000 |
 
 > push 四项是**服务端判定用的期望值**，与设备端 daemon 配置不一致会误判离线，

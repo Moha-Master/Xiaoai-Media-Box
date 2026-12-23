@@ -77,8 +77,8 @@ report_url=http://192.168.1.122:8907/api/device/state?speaker=living
 report_token=<访问密码>
 # window_url 可省略：缺省从 report_url 派生（只把 path 换成 /api/device/window，保留 query）
 window_url=http://192.168.1.122:8907/api/device/window?speaker=living
-hb_play=15
-hb_idle=30
+hb_play=10
+hb_idle=15
 seek_tol=8000
 ```
 

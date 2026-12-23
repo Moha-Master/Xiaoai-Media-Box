@@ -418,6 +418,13 @@ func (s *Session) livePayload() (map[string]any, bool) {
 		out["group_index"] = idx
 		out["group_total"] = total
 	}
+	// 设备不可达时不能宣称"正在播"：live 块必须与顶层 unreachable 自洽，否则
+	// 只读 live 块的消费者会看到 mode=live + playing=true 的矛盾快照（HA/WebUI
+	// 在顶层兜底了，但 payload 自身也要一致）。与 freezeView 对队列的处理同构：
+	// playing 归 false，"未知"交给顶层 unreachable 表达。
+	if s.unreachable.Load() {
+		out["playing"] = false
+	}
 	return out, true
 }
 

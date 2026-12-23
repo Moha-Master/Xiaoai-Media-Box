@@ -82,11 +82,12 @@ type SpeakerConfig struct {
 	PollDriftMs int    `json:"poll_drift_ms"` // 位置偏差多大算不可靠，0=默认 4000
 
 	// 以下四项只在 status_mode=push 时有意义，是**服务端判定用的期望值**，
-	// 必须与音箱上 daemon 的 /data/etc/state_reporter.conf 保持一致
+	// 必须与音箱上的上报 conf 保持一致：增强壳用 /data/etc/mediaplayer_shell.conf
+	// （hb_play/hb_idle），原厂机 sh daemon 用 /data/etc/state_reporter.conf
 	// （daemon 的静默阈值由这里推出来，两边不一致就会误判离线）。
 	ReportInterval        int `json:"report_interval,omitempty"`    // daemon 本地采样间隔（秒），0=默认 5
-	ReportHBPlay          int `json:"report_hb_play,omitempty"`     // 播放中心跳（秒），0=默认 15
-	ReportHBIdle          int `json:"report_hb_idle,omitempty"`     // 暂停/空闲心跳（秒），0=默认 30
+	ReportHBPlay          int `json:"report_hb_play,omitempty"`     // 播放中心跳（秒），0=默认 10
+	ReportHBIdle          int `json:"report_hb_idle,omitempty"`     // 暂停/空闲心跳（秒），0=默认 15
 	ReportSeekToleranceMs int `json:"report_seek_tol_ms,omitempty"` // 位置异常容差（毫秒），0=默认 8000
 }
 

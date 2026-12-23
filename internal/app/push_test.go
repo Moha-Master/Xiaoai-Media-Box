@@ -220,11 +220,11 @@ func TestWrapPosWindow(t *testing.T) {
 // 阈值由 daemon 心跳推出来：改了心跳，静默阈值必须跟着变。
 func TestPushTimingDerived(t *testing.T) {
 	def := pushTimingFromConfig(config.SpeakerConfig{})
-	if def.sample != 5*time.Second || def.hbPlay != 15*time.Second || def.hbIdle != 30*time.Second {
+	if def.sample != 5*time.Second || def.hbPlay != 10*time.Second || def.hbIdle != 15*time.Second {
 		t.Fatalf("默认节奏不对：%+v", def)
 	}
-	if def.offline != 60*time.Second {
-		t.Fatalf("默认静默阈值应为 60s（max(3×15, 2×30)），实际 %s", def.offline)
+	if def.offline != 30*time.Second {
+		t.Fatalf("默认静默阈值应为 30s（max(3×10, 2×15)），实际 %s", def.offline)
 	}
 	// 心跳拉长 → 阈值也要拉长，否则会误判离线
 	long := pushTimingFromConfig(config.SpeakerConfig{ReportHBPlay: 60, ReportHBIdle: 120})

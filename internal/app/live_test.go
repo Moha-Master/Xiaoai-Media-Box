@@ -181,6 +181,32 @@ func TestLivePayloadShape(t *testing.T) {
 	}
 }
 
+// 设备不可达时 live 块不能宣称「正在播」——必须与顶层 unreachable 自洽，
+// 否则只读 live 块的消费者会看到 mode=live + playing=true 的矛盾快照
+// （HA/WebUI 在顶层兜底，但 payload 自身也要一致，见 livePayload 注释）。
+func TestLivePayloadUnreachableNotPlaying(t *testing.T) {
+	s, _ := newLiveSession(t)
+	ch := sampleChannel(t)
+	if err := s.StartLive(context.Background(), ch, 0); err != nil {
+		t.Fatal(err)
+	}
+	if lv, ok := s.livePayload(); !ok || lv["playing"] != true {
+		t.Fatalf("在线时 live.playing 应为 true：%v", lv)
+	}
+	// 模拟设备静默被判离线（正常由 checkPushLiveness 置位）
+	s.unreachable.Store(true)
+	if lv, ok := s.livePayload(); !ok || lv["playing"] != false {
+		t.Fatalf("不可达时 live.playing 应兜底为 false（且仍处直播态）：%v", lv)
+	}
+	out := s.statePayload(context.Background(), false)
+	if out["unreachable"] != true || out["mode"] != "live" {
+		t.Fatalf("离线时应 unreachable=true 且 mode=live，实际 %v/%v", out["unreachable"], out["mode"])
+	}
+	if lv2, _ := out["live"].(map[string]any); lv2 == nil || lv2["playing"] != false {
+		t.Fatalf("不可达时 live 块的 playing 应为 false：%v", out["live"])
+	}
+}
+
 func TestLiveMusicActionExitsLive(t *testing.T) {
 	s, _ := newLiveSession(t)
 	ch := sampleChannel(t)

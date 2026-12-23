@@ -1312,11 +1312,14 @@ func (s *Session) syncWithDevice(ctx context.Context, st player.DeviceStatus) {
 					return
 				}
 			}
-			if s.windowMode {
-				s.repush(ctx, "设备已停止")
-			} else {
-				s.finishCurrent(ctx, "设备已停止")
-			}
+			// 设备报「无曲目 + 已停」而我们这边还在播：典型是播放器进程被 OOM
+			// 杀掉后 procd 重启（壳启动清空了队列）或设备整机重启。**不自动续播**
+			// （2026-12-23 决策）：把队列对齐成暂停态，UI 显示已停止，队列保留
+			// 待命，用户手动点播放才恢复。不向设备下发任何指令——它已经空了，
+			// 重推/切歌只会造成「莫名其妙自己响起来」。
+			s.q.MarkPaused()
+			s.clearStartWait()
+			log.Printf("[%s] ⏸ 设备已停止且无曲目（疑似进程重启/重启），不自动续播，队列保持待命", s.speaker.Name)
 		}
 		return
 	}
