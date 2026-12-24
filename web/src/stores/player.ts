@@ -77,7 +77,7 @@ function createPlayerStore() {
       id: 0, // 不是网易云歌曲，别去请求调色板/歌词
       name: d.title || 'DLNA 投屏',
       artists: 'DLNA 投屏',
-      album: d.mode === 'unbounded' ? '直播流' : d.uri_host,
+      album: d.mode === 'unbounded' ? '直播流' : d.mode ? d.uri_host : `${d.uri_host}（直连）`,
       cover: '',
       duration_ms: d.duration_ms || 0,
     }

@@ -16,15 +16,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/relay"
 )
 
 // Service 是 DMR 的全部 HTTP 面：设备描述、SCPD、SOAP 控制、GENA 订阅。
+// 转码管线（媒体面）在 relay 包，这里只持有引用——app 层装配共享实例，
+// DLNA 投屏与直播/网易云中继走同一条管线实现。
 type Service struct {
-	cfg      PipelineConfig
 	backend  Backend
 	base     string
 	ssdp     *ssdp
-	pipeline *Pipeline
+	pipeline *relay.Pipeline
 
 	subMu sync.Mutex
 	subs  map[string]*subscription // SID -> 回调
@@ -36,10 +39,10 @@ type subscription struct {
 	seq      int
 }
 
-func NewService(cfg PipelineConfig, base string, b Backend) *Service {
+func NewService(pipeline *relay.Pipeline, base string, b Backend) *Service {
 	base = strings.TrimRight(base, "/")
-	return &Service{cfg: cfg, base: base, backend: b, ssdp: newSSDP(b, base),
-		pipeline: NewPipeline(cfg), subs: make(map[string]*subscription)}
+	return &Service{base: base, backend: b, ssdp: newSSDP(b, base),
+		pipeline: pipeline, subs: make(map[string]*subscription)}
 }
 
 // Start 只在根 ctx 活着时工作；ctx 结束后发 ssdp:byebye 并停掉全部转码。
@@ -64,13 +67,13 @@ func (s *Service) Close() {
 	s.subMu.Unlock()
 }
 
-func (s *Service) Pipeline() *Pipeline { return s.pipeline }
+func (s *Service) Pipeline() *relay.Pipeline { return s.pipeline }
 
 // ServeMedia 服务 audio-only HLS 的 playlist / 分片；由 App 注册在 /dm/{id}/{file}。
 // 与 DMR 控制端点一样只允许 LAN 客户端：媒体 locator 不带任何认证，反代过来的
 // 公网请求（RemoteAddr=127.0.0.1）必须挡掉。
 func (s *Service) ServeMedia(w http.ResponseWriter, r *http.Request, id, file string) {
-	if !lanOnly(w, r) {
+	if !LanOnly(w, r) {
 		return
 	}
 	s.pipeline.ServeFile(w, r, id, file)
@@ -79,7 +82,7 @@ func (s *Service) ServeMedia(w http.ResponseWriter, r *http.Request, id, file st
 // ---------- HTTP ----------
 
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !lanOnly(w, r) {
+	if !LanOnly(w, r) {
 		return
 	}
 	// /dlna/<speakerID>/{description.xml|AVTransport.xml|control|event}
@@ -125,9 +128,9 @@ func (s *Service) findDevice(id string) *Device {
 	return nil
 }
 
-// lanOnly 把反代/公网请求挡在 DMR 之外。控制器和音箱都在 LAN 上，
+// LanOnly 把反代/公网请求挡在 DMR 之外。控制器和音箱都在 LAN 上，
 // 而 systemd 上反代过来的请求 RemoteAddr 是 127.0.0.1——正好当天然防火墙。
-func lanOnly(w http.ResponseWriter, r *http.Request) bool {
+func LanOnly(w http.ResponseWriter, r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -396,7 +399,7 @@ func (s *Service) subscribe(w http.ResponseWriter, r *http.Request, speaker stri
 		http.Error(w, "bad CALLBACK", 400)
 		return
 	}
-	sid, err := randomID()
+	sid, err := relay.NewID()
 	if err != nil {
 		http.Error(w, "sid", 500)
 		return

@@ -130,10 +130,18 @@ type DLNAConfig struct {
 	// AllowPrivateUpstream 允许拉私网/局域网地址（投本地 NAS 上的内容需要）。
 	// 回环、链路本地（含 169.254.169.254）、组播永远禁止。
 	AllowPrivateUpstream *bool `json:"allow_private_upstream,omitempty"`
+	// Relay 决定投屏内容是否经服务端转码：true/缺省 = ffmpeg 转 audio-only HLS
+	// （LX05 这类紧内存设备必需——原始流会在解封装阶段把设备 OOM）；
+	// false = 设备直连原始 URL（性能充裕的设备/智能屏可关，服务端零转码负担，
+	// 设备性能由用户自己负责）。控制面（SSDP/SOAP/状态上报）不受影响。
+	Relay *bool `json:"relay,omitempty"`
 }
 
 // DLNAEnabled 报告 DMR 是否启用（未配置 = 启用）。
 func (c Config) DLNAEnabled() bool { return c.DLNA == nil || c.DLNA.Enabled == nil || *c.DLNA.Enabled }
+
+// DLNARelay 报告投屏内容是否经服务端转码（未配置 = 中继）。
+func (c Config) DLNARelay() bool { return c.DLNA == nil || c.DLNA.Relay == nil || *c.DLNA.Relay }
 
 // DLNAAllowPrivate 是否允许拉私网源（未配置 = 允许）。
 func (c Config) DLNAAllowPrivate() bool {
@@ -155,6 +163,11 @@ type LiveConfig struct {
 	// 空 = 默认 channel。以前只存在 WebUI 的 localStorage，现在落服务端，
 	// 让 WebUI 与 HA 集成共用同一个口径（见 app.livePayload 的 live.media）。
 	Display string `json:"display,omitempty"`
+	// 直播播放模式：relay = 服务端 ffmpeg 中继成 audio-only HLS（默认，规避设备
+	// OOM——高码率视频流的 demux/缓冲能把 LX05 压到 ALSA NOMEM 崩溃）；
+	// direct = 设备直连源站（省服务器 CPU，但设备吃全量码率）。
+	// *bool 是为了让老配置（没有这个键）默认 relay。
+	Relay *bool `json:"relay,omitempty"`
 }
 
 // 直播信息展示口径。
@@ -162,6 +175,11 @@ const (
 	LiveDisplayChannel = "channel" // 标题=频道名，副标题=分组
 	LiveDisplayProgram = "program" // 标题=当前节目，副标题=频道名
 )
+
+// LiveRelay 报告直播是否走服务端中继（nil = 默认开启）。
+func (c *LiveConfig) LiveRelay() bool {
+	return c == nil || c.Relay == nil || *c.Relay
+}
 
 // DefaultLiveRefreshMinutes 是订阅自动刷新间隔缺省值。
 const DefaultLiveRefreshMinutes = 360

@@ -26,6 +26,7 @@ function defaults(): AppConfig {
       subscriptions: [],
       refresh_minutes: 360,
       display: 'channel',
+      relay: true,
     },
     dlna: {
       enabled: true,
@@ -36,6 +37,7 @@ function defaults(): AppConfig {
       window_size: 20,
       ffmpeg: '/usr/bin/ffmpeg',
       allow_private_upstream: true,
+      relay: true,
     },
   }
 }
@@ -82,6 +84,7 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
       subscriptions: (live.subscriptions || []).map((x) => ({ ...x })),
       refresh_minutes: live.refresh_minutes ?? 360,
       display: live.display === 'program' ? 'program' : 'channel',
+      relay: live.relay ?? true,
     },
     dlna: {
       enabled: dlna.enabled ?? true,
@@ -92,6 +95,7 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
       window_size: dlna.window_size ?? 20,
       ffmpeg: dlna.ffmpeg || '/usr/bin/ffmpeg',
       allow_private_upstream: dlna.allow_private_upstream ?? true,
+      relay: dlna.relay ?? true,
     },
   }
   baseline.value = JSON.stringify(adminDraft.value)

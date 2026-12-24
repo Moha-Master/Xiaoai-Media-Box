@@ -107,6 +107,18 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		return fmt.Errorf("线路 %d 不存在（共 %d 条）", line+1, len(ch.Lines))
 	}
 	url := ch.Lines[line].URL
+	// relay 模式：把源站 URL 换成中继 locator（每条线路一路 ffmpeg，
+	// owner = 频道 Key + 线路下标，换线互不顶掉）；locator 起播失败才退回直连。
+	relayOn := s.app.cfg.Live.LiveRelay() && s.app.relayP != nil
+	if relayOn {
+		if rl, err := s.app.relayLive(ch, line); err == nil {
+			url = rl
+		} else {
+			log.Printf("[%s] 直播中继启动失败（%s 线路 %d），退回直连：%v",
+				s.speaker.Name, ch.Name, line+1, err)
+			relayOn = false
+		}
+	}
 
 	// —— 接管：清除音乐播放态（不做暂停保位那类跨模块状态维护）——
 	s.exitDLNA("电视直播")
@@ -148,7 +160,21 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		Duration: 0, // 直播没有「总时长」
 	}
 	sources := make([]string, 0, len(ch.Lines))
-	for _, l := range ch.Lines {
+	for i, l := range ch.Lines {
+		if relayOn {
+			// 中继模式：设备拿到的「线路列表」全部是中继 locator。换线触发时
+			// 设备还会先拉 /api/device/live-sources（同样按 relay 逐路现起），
+			// 这里给出 locator 保证「不切到没有转码的线路」；各线路转码由
+			// relayLive 按 owner 复用，空闲 5 分钟自动回收。
+			rl, err := s.app.relayLive(ch, i)
+			if err != nil {
+				log.Printf("[%s] 直播中继启动失败（%s 线路 %d），该线路退回直连：%v",
+					s.speaker.Name, ch.Name, i+1, err)
+				rl = l.URL
+			}
+			sources = append(sources, rl)
+			continue
+		}
 		sources = append(sources, l.URL)
 	}
 	if err := s.dev(func() error { return s.livePlay(ctx, url, sources, ch.Key, t) }); err != nil {
@@ -535,6 +561,28 @@ func (a *App) registerLive(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/device/live-sources", a.hDeviceLiveSources)
 }
 
+// relayLive 为频道的第 line 条线路启动（或复用）中继转码，返回 locator。
+// owner = 频道 Key + "#" + 线路下标：同一线路复用，换线互不顶掉。
+func (a *App) relayLive(ch *live.Channel, line int) (string, error) {
+	if line < 0 || line >= len(ch.Lines) {
+		return "", fmt.Errorf("线路 %d 不存在", line+1)
+	}
+	owner := liveRelayOwner(ch.Key, line)
+	if st, ok := a.relayP.ByOwner(owner); ok {
+		return st.Locator, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	st, err := a.relayP.Start(ctx, owner, ch.Lines[line].URL, "unbounded", 0)
+	if err != nil {
+		return "", err
+	}
+	return st.Locator, nil
+}
+
+// liveRelayOwner 是直播线路在中继管线里的 owner 标识。
+func liveRelayOwner(key string, line int) string { return key + "#" + strconv.Itoa(line) }
+
 // hDeviceLiveSources 是增强壳在触发自动换线时拉取最新线路列表的端点。
 // 鉴权走 gate 的 Bearer（壳复用 report_token；不接受 ?token= 老固件兼容路径）。
 // 返回当前订阅快照里该频道的最新线路地址（订阅刷新/签名轮换后设备也能拿到新地址）。
@@ -564,8 +612,18 @@ func (a *App) hDeviceLiveSources(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, fmt.Errorf("找不到该频道（订阅可能刚刷新过）"))
 		return
 	}
+	relayOn := a.cfg.Live.LiveRelay() && a.relayP != nil
 	lines := make([]string, 0, len(ch.Lines))
-	for _, l := range ch.Lines {
+	for i, l := range ch.Lines {
+		if relayOn {
+			rl, err := a.relayLive(ch, i)
+			if err != nil {
+				log.Printf("直播中继启动失败（%s 线路 %d），该线路退回直连：%v", ch.Name, i+1, err)
+				rl = l.URL
+			}
+			lines = append(lines, rl)
+			continue
+		}
 		lines = append(lines, l.URL)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "key": key, "lines": lines})

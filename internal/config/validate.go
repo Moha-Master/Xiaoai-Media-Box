@@ -9,14 +9,16 @@ import (
 
 // 白名单。写配置（网页/手工）之前都要过一遍校验，
 // 否则一个拼错的 stream_mode 会悄悄退化成默认行为，比报错更难查。
+// stream_mode：redirect（302 到网易云 CDN）/ proxy（服务端代理音频字节）/
+// relay（ffmpeg 中继成 audio-only HLS，设备只拿稳定 locator）。
 var (
 	// 取值来自 netease-music 的 service.SongQualityLevel。
 	validQuality = map[string]bool{
 		"standard": true, "higher": true, "exhigh": true, "lossless": true, "hires": true,
 		"jyeffect": true, "sky": true, "jymaster": true,
 	}
-	validLoop       = map[string]bool{"none": true, "list": true, "single": true, "shuffle": true}
-	validStreamMode = map[string]bool{"redirect": true, "proxy": true}
+	validLoop  = map[string]bool{"none": true, "list": true, "single": true, "shuffle": true}
+	streamMode = map[string]bool{"redirect": true, "proxy": true, "relay": true}
 	// 取值见 internal/netease/wire.go 的 Identity 表。
 	validNeteaseIdentity = map[string]bool{"web": true, "android": true, "ios": true, "pc-client": true}
 	validControl         = map[string]bool{"ssh": true, "cloud": true, "noop": true}
@@ -61,8 +63,8 @@ func (c Config) Validate() error {
 	if !validNeteaseIdentity[c.NeteaseIdentity] {
 		add("netease_identity=%q 不支持（pc-client / android / ios / web）", c.NeteaseIdentity)
 	}
-	if !validStreamMode[c.StreamMode] {
-		add("stream_mode=%q 不支持（redirect / proxy）", c.StreamMode)
+	if !streamMode[c.StreamMode] {
+		add("stream_mode=%q 不支持（redirect / proxy / relay）", c.StreamMode)
 	}
 	if c.Window < 1 || c.Window > maxWindow {
 		add("window=%d 应在 1-%d 之间", c.Window, maxWindow)

@@ -134,9 +134,13 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 		if cur.Live.Subscriptions != nil {
 			lv.Subscriptions = append([]config.LiveSubscription(nil), cur.Live.Subscriptions...)
 		}
+		if cur.Live.Relay != nil {
+			v := *cur.Live.Relay
+			lv.Relay = &v
+		}
 		in.Live = &lv
 	}
-	// DLNA 同为指针块（内部还有 *bool：enabled / allow_private_upstream），坑同源：
+	// DLNA 同为指针块（内部还有 *bool：enabled / allow_private_upstream / relay），坑同源：
 	// 不深拷贝的话解码会写穿污染磁盘现值，ChangedKeys 永远查不出 dlna 变动——
 	// 配置页改 DLNA 保存后提示「已生效无需重启」，实际要重启才生效。
 	if cur.DLNA != nil {
@@ -148,6 +152,10 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 		if cur.DLNA.AllowPrivateUpstream != nil {
 			v := *cur.DLNA.AllowPrivateUpstream
 			dl.AllowPrivateUpstream = &v
+		}
+		if cur.DLNA.Relay != nil {
+			v := *cur.DLNA.Relay
+			dl.Relay = &v
 		}
 		in.DLNA = &dl
 	}

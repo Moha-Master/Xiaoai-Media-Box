@@ -44,7 +44,8 @@ DLNA 控制点 ──SSDP/SOAP──► xiaoai-mb (DMR, LAN-only)
   "segment_seconds": 6,
   "window_size": 20,
   "ffmpeg": "/usr/bin/ffmpeg",
-  "allow_private_upstream": true
+  "allow_private_upstream": true,
+  "relay": true
 }
 ```
 
@@ -57,6 +58,7 @@ DLNA 控制点 ──SSDP/SOAP──► xiaoai-mb (DMR, LAN-only)
 | `segment_seconds` / `window_size` | 6 / 20 | HLS 分片长度与保留片数 |
 | `ffmpeg` | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer（本机 8.0.1 验证） |
 | `allow_private_upstream` | `true` | 允许拉 LAN/私网源（投本地 NAS 内容需要）；回环、169.254/16、组播、CGNAT 永远禁止 |
+| `relay` | `true` | 投屏内容经服务端 ffmpeg 转 audio-only HLS 再送音箱（紧内存设备必需，见下「为什么中继」）。**`false` = 设备直连原始 URL**：服务端零转码，但设备自己消化全量码率——只建议性能充裕的设备（智能屏等）关闭；直连下 instant seek 与截断续转自动失效，seek 走整条重发，上游 URL 的 SSRF 校验也跳过（消费方是设备） |
 
 改 `dlna` 块会在管理页标记**需要重启**（SSDP 需重新绑定 1900、转码参数在构造时固定）。
 其它配置仍旧热生效。

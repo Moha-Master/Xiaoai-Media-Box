@@ -1,13 +1,15 @@
-// Package dlna 把 xiaoai-mb 变成 DLNA/UPnP MediaRenderer。
+// Package relay 是服务端音频中继管线：把任意上游 http(s) 流用 ffmpeg 转成
+// audio-only HLS 滑动窗口（或有限播放列表），设备只拿本服务的稳定 locator。
 //
-// 负责两件事：
-//   - 媒体面：把控制点给的直接 URL 用 ffmpeg 转成 audio-only HLS 短分片，
-//     服务端只把 LAN 上稳定的 locator 交给音箱，避免设备解封装 321MB 单 MP4
-//     时 RSS 暴涨被 OOM（2026-12-21 实机结论，见 device/mediaplayer-shell/README.md）。
-//   - 控制面：SSDP 发现 + AVTransport/RenderingControl/ConnectionManager SOAP。
+// 设计动机：音箱内存极紧（LX05 MemFree 常年 ~2MB），直接喂高码率/含视频的
+// 流会在 demux + 缓冲阶段把设备 OOM（2026-12-21 DLNA 投屏实测、
+// 2026-12-23 直播 ALSA NOMEM 崩溃，均见 device/mediaplayer-shell/README.md）。
+// 中继把解封装/缓冲的内存压力挪到服务器侧，设备只消化 128kbps AAC。
 //
-// 所有端点只接受 LAN 来源的请求；经反代过来的 loopback 请求一律拒绝。
-package dlna
+// 使用方：DLNA 投屏（/dm/<id>/…）、电视直播与网易云（/sr/<id>/…，stream_mode=relay）。
+//
+// 上游 URL 会做 SSRF 校验（回环/链路本地/组播默认禁止），除非调用方明确放行。
+package relay
 
 import (
 	"bytes"
@@ -40,13 +42,13 @@ const (
 	ModeUnbounded Mode = "unbounded" // 无限长：滚动窗口 + delete_segments（直播型投屏）
 )
 
-// Stream 是一次投屏对应的转码管线。
+// Stream 是一路活跃的中继转码。
 type Stream struct {
 	ID      string
-	Speaker string
-	URI     string // 控制点给的原始 URI（可能带签名，绝不能进日志）
+	Owner   string // 所有者标识（音箱 id / 频道 key），供 StopOwner 批量回收
+	URI     string // 上游原始 URI（可能带签名，绝不能进日志）
 	Mode    Mode
-	Locator string // http://<lan-ip>:<port>/dm/<id>/index.m3u8
+	Locator string // http://<host>:<port>/<prefix>/<id>/index.m3u8
 	Dir     string
 
 	// probedMs 是 ffprobe 探测出的流时长（毫秒），由异步探测协程写入
@@ -88,13 +90,14 @@ func (s *Stream) Running() bool {
 	}
 }
 
-// PipelineConfig 是转码管线的运行参数（已由 config.DLNAConfig 归一化）。
+// PipelineConfig 是中继管线的运行参数。
 type PipelineConfig struct {
 	FFMpeg string
 	// FFProbe 缺省 = 从 FFMpeg 路径推导（同目录 ffprobe），再缺省 = PATH 里的 ffprobe。
 	FFProbe        string
 	WorkDir        string
-	BaseURL        string // locators 的 http://<lan-ip>:<port>
+	BaseURL        string // locator 的 http://<host>:<port> 前缀
+	URLPrefix      string // locator 路径前缀（如 "dm" / "sr"）；空 = "dm"
 	Mode           string
 	MaxSeconds     int
 	SegmentSeconds int
@@ -103,9 +106,9 @@ type PipelineConfig struct {
 	// AllowLoopback 仅供单测使用（测试 HTTP server 绑 127.0.0.1）；生产恒 false。
 	AllowLoopback bool
 	// OnBoundedTruncated：有界流的 ffmpeg 干净退出、但 playlist 覆盖远小于
-	// 探测时长时回调（上游 CDN 提前掐断长连接，B站实测）。参数：音箱、流 id、
-	// 起点 offset（ms）、playlist 覆盖（ms）。由 app 层决定是否断点续转。
-	OnBoundedTruncated func(speaker, streamID string, offsetMs, coverageMs int)
+	// 探测时长时回调（上游 CDN 提前掐断长连接，B站实测）。参数：owner、流 id、
+	// 起点 offset（ms）、playlist 覆盖（ms）。由调用方决定是否断点续转。
+	OnBoundedTruncated func(owner, streamID string, offsetMs, coverageMs int)
 }
 
 // Pipeline 管理所有正在跑的转码。
@@ -114,6 +117,10 @@ type Pipeline struct {
 
 	mu      sync.Mutex
 	streams map[string]*Stream
+	// lastServed 记每条流最近一次被设备取用（playlist/分片请求）的时刻：
+	// 空闲回收的依据。调用方崩溃/漏掉 Stop 时（换台、切歌路径多且散），
+	// 没人取的分片流不该永远占着 ffmpeg 与磁盘。0 = 从未被取过（刚起）。
+	lastServed map[string]time.Time
 	// probedByURI 按上游 URI 缓存探测出的时长：seek/断点续转复用同一内容时
 	// 不再重新探测（并发探测会被 CDN 限速，实测全部超时被杀），分母也不会
 	// 随「哪条流活着」闪烁。probedOrder 做 FIFO 淘汰（上限 8 条）。
@@ -121,10 +128,63 @@ type Pipeline struct {
 	probedOrder []string
 }
 
+// idleTTL 是流的空闲回收阈值：设备超过这么久没来取分片就回收。
+// 直播壳的 playlist 轮询间隔约等于分片时长（6s），音乐引擎约 10s；
+// 5 分钟远大于正常取流间隔，又不会误杀「暂停很久」的场景——暂停时
+// 设备引擎仍会周期性重拉 playlist。
+const idleTTL = 5 * time.Minute
+
 func NewPipeline(cfg PipelineConfig) *Pipeline {
-	return &Pipeline{cfg: cfg, streams: make(map[string]*Stream),
+	p := &Pipeline{cfg: cfg, streams: make(map[string]*Stream),
+		lastServed:  make(map[string]time.Time),
 		probedByURI: make(map[string]time.Duration)}
+	pipelinesMu.Lock()
+	pipelinesAll = append(pipelinesAll, p)
+	pipelinesMu.Unlock()
+	return p
 }
+
+func init() {
+	go idleReaper()
+}
+
+// idleReaper 每分钟扫一次：回收空闲超时的流（进程退出清理 + 删目录）。
+// 全局只有一个 Pipeline 实例（app 装配期创建），扫全部也没有量。
+func idleReaper() {
+	for range time.Tick(time.Minute) {
+		pipelinesMu.Lock()
+		all := make([]*Pipeline, 0, len(pipelinesAll))
+		for _, p := range pipelinesAll {
+			all = append(all, p)
+		}
+		pipelinesMu.Unlock()
+		for _, p := range all {
+			p.reapIdle()
+		}
+	}
+}
+
+func (p *Pipeline) reapIdle() {
+	p.mu.Lock()
+	now := time.Now()
+	var stale []string
+	for id, t := range p.lastServed {
+		if !t.IsZero() && now.Sub(t) > idleTTL {
+			stale = append(stale, id)
+		}
+	}
+	p.mu.Unlock()
+	for _, id := range stale {
+		log.Printf("[relay] 回收空闲流 %s（>%v 无人取用）", id, idleTTL)
+		p.Stop(id)
+	}
+}
+
+// pipelinesAll 登记所有存活 Pipeline 供空闲回收扫描。
+var (
+	pipelinesMu  sync.Mutex
+	pipelinesAll []*Pipeline
+)
 
 // cacheProbed 记录探测结果并做 FIFO 淘汰。
 func (p *Pipeline) cacheProbed(uri string, d time.Duration) {
@@ -150,6 +210,41 @@ func (p *Pipeline) cachedProbed(uri string) (time.Duration, bool) {
 
 var streamFileRE = regexp.MustCompile(`^(index\.m3u8|seg-\d+\.ts)$`)
 
+// hlsFlags 与 hlsFlagsSafe：无界流的滚动窗口 flag。atomic_writing 让 playlist
+// 原子替换（设备读到半行不会解析失败），但旧版 ffmpeg（<4.3）不认识这个值、
+// 直接报 "Option not found" 退出——探测一次能力，不支持就降级成两个基础 flag。
+var (
+	hlsFlags     = "delete_segments+independent_segments+atomic_writing"
+	hlsFlagsSafe = "delete_segments+independent_segments"
+	flagProbed   atomic.Bool
+)
+
+func init() {
+	go probeHlsFlags()
+}
+
+func probeHlsFlags() {
+	if flagProbed.Load() {
+		return
+	}
+	flagProbed.Store(true)
+	// 用能力探测替代版本号解析：发行版会 backport flag，版本判断不可靠。
+	dir, err := os.MkdirTemp("", "xmb-relay-probe")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(dir)
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050", "-t", "0.2",
+		"-c:a", "aac", "-f", "hls", "-hls_flags", hlsFlags,
+		filepath.Join(dir, "p.m3u8"))
+	if err := cmd.Run(); err != nil {
+		// ffmpeg 不在 PATH 或不支持：一律用安全 flag（Start 会按配置覆盖路径）。
+		hlsFlags = hlsFlagsSafe
+		log.Printf("[relay] ffmpeg 不支持 atomic_writing，HLS flag 降级（playlist 非原子替换）")
+	}
+}
+
 // probeDuration 用 ffprobe 探测流时长（秒）。VOD（mp4/m4s/HLS-VOD）能拿到；
 // 直播流（HLS 无 END 标签）拿不到或超时，返回 0。
 // 20s 超时：B站 CDN 实测要 ~8s 才回（5s 会全部被杀），且探测是异步的，
@@ -168,13 +263,13 @@ func probeDuration(ctx context.Context, ffprobe, rawURI string) time.Duration {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		log.Printf("[dlna] ffprobe 失败（%s）：%v stderr=%s", ffprobe, err, strings.TrimSpace(stderr.String()))
+		log.Printf("[relay] ffprobe 失败（%s）：%v stderr=%s", ffprobe, err, strings.TrimSpace(stderr.String()))
 		return 0
 	}
 	trimmed := strings.TrimSpace(string(out))
 	sec, err := strconv.ParseFloat(trimmed, 64)
 	if err != nil || sec <= 0 || sec != sec { // NaN
-		log.Printf("[dlna] ffprobe 无有效时长：out=%q err=%v", trimmed, err)
+		log.Printf("[relay] ffprobe 无有效时长：out=%q err=%v", trimmed, err)
 		return 0
 	}
 	return time.Duration(sec * float64(time.Second))
@@ -196,8 +291,10 @@ func deriveFFProbe(ffmpeg string) string {
 
 // Start 校验上游、启动 ffmpeg、等第一个分片就绪后返回。
 //
-// 关键：**绝不让设备拿到原始 URL**。音箱只拿本服务的 locator。
-func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride string, offsetMs int) (*Stream, error) {
+// 关键：**绝不让设备拿到原始 URL**。设备只拿本服务的 locator。
+// owner 是所有者标识（音箱 id / 频道 key）：同一 owner 再次 Start 会顶掉
+// 旧的流（一台设备/一个频道同时只有一路转码有意义）。
+func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string, offsetMs int) (*Stream, error) {
 	finalURI, err := p.resolveUpstream(ctx, rawURI)
 	if err != nil {
 		return nil, err
@@ -215,7 +312,7 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(p.cfg.WorkDir, "dlna", id)
+	dir := filepath.Join(p.cfg.WorkDir, "relay", id)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("建转码目录失败：%w", err)
 	}
@@ -254,7 +351,7 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 		args = append(args, "-t", strconv.Itoa(max), "-hls_list_size", "0")
 	} else {
 		args = append(args, "-hls_list_size", strconv.Itoa(window),
-			"-hls_flags", "delete_segments+independent_segments+atomic_writing")
+			"-hls_flags", hlsFlags)
 	}
 	args = append(args, "-hls_segment_filename", filepath.Join(dir, "seg-%06d.ts"),
 		filepath.Join(dir, "index.m3u8"))
@@ -266,9 +363,13 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("启动 ffmpeg 失败：%w", err)
 	}
+	prefix := p.cfg.URLPrefix
+	if prefix == "" {
+		prefix = "dm"
+	}
 	s := &Stream{
-		ID: id, Speaker: speaker, URI: rawURI, Mode: mode,
-		Locator: strings.TrimRight(p.cfg.BaseURL, "/") + "/dm/" + id + "/index.m3u8",
+		ID: id, Owner: owner, URI: rawURI, Mode: mode,
+		Locator: strings.TrimRight(p.cfg.BaseURL, "/") + "/" + prefix + "/" + id + "/index.m3u8",
 		Dir:     dir, cmd: cmd, done: make(chan struct{}), started: time.Now(), offsetMs: offsetMs,
 	}
 	// 时长探测异步跑：同步等它会把 SetAVTransportURI/Seek 拖到 15~25s
@@ -287,7 +388,7 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 			if d := probeDuration(pctx, ffprobe, finalURI); d > 0 {
 				s.probedMs.Store(int64(d / time.Millisecond))
 				p.cacheProbed(rawURI, d)
-				log.Printf("[dlna] ffprobe 探测时长：%v（%s）", d, speaker)
+				log.Printf("[relay] ffprobe 探测时长：%v（%s）", d, owner)
 			}
 		}()
 	}
@@ -302,7 +403,7 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 		time.AfterFunc(2*time.Minute, func() { p.Stop(id) })
 		if err != nil && !errors.Is(err, context.Canceled) {
 			// stderr 里可能出现上游 URL：只打前 200 字节且剥掉 query，避免签名泄露。
-			log.Printf("[dlna/%s] ffmpeg 退出：%v（%s）", shortSpeaker(speaker), err,
+			log.Printf("[relay/%s] ffmpeg 退出：%v（%s）", shortOwner(owner), err,
 				sanitizeLog(stderr.String()))
 		} else if err == nil && s.Mode == ModeBounded && p.cfg.OnBoundedTruncated != nil {
 			// 干净退出但 playlist 覆盖远小于探测时长 = 上游提前掐断
@@ -312,9 +413,9 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 				expSec := int(exp.Seconds()) - s.offsetMs/1000
 				covSec := playlistSeconds(dir)
 				if expSec > 60 && covSec < expSec-30 {
-					log.Printf("[dlna/%s] 转码被上游提前截断：playlist %ds < 期望 %ds，请求断点续转",
-						shortSpeaker(speaker), covSec, expSec)
-					p.cfg.OnBoundedTruncated(speaker, id, s.offsetMs, covSec*1000)
+					log.Printf("[relay/%s] 转码被上游提前截断：playlist %ds < 期望 %ds，请求断点续转",
+						shortOwner(owner), covSec, expSec)
+					p.cfg.OnBoundedTruncated(owner, id, s.offsetMs, covSec*1000)
 				}
 			}
 		}
@@ -342,13 +443,22 @@ func (p *Pipeline) Start(ctx context.Context, speaker, rawURI, modeOverride stri
 	}
 
 	p.mu.Lock()
-	old := p.streams[id]
+	// 同 owner 顶掉旧流（换线/重放语义）：一条流一次只该有一路转码。
+	// 注意新旧流 id 不同，不能靠 map key 覆盖，必须显式清。
+	var olds []*Stream
+	for id2, s2 := range p.streams {
+		if s2.Owner == owner {
+			olds = append(olds, s2)
+			delete(p.streams, id2)
+			delete(p.lastServed, id2)
+		}
+	}
 	p.streams[id] = s
 	p.mu.Unlock()
-	if old != nil {
+	for _, old := range olds {
 		old.Stop()
 	}
-	log.Printf("[dlna/%s] 转码已就绪：%s 分片=%ds 缓冲=%d", speaker, mode, seg, window)
+	log.Printf("[relay/%s] 转码已就绪：%s 分片=%ds 缓冲=%d", owner, mode, seg, window)
 	return s, nil
 }
 
@@ -375,6 +485,9 @@ func (p *Pipeline) ServeFile(w http.ResponseWriter, r *http.Request, id, file st
 	}
 	p.mu.Lock()
 	s := p.streams[id]
+	if s != nil {
+		p.lastServed[id] = time.Now()
+	}
 	p.mu.Unlock()
 	if s == nil {
 		http.NotFound(w, r)
@@ -445,12 +558,12 @@ func (s *Stream) Stop() {
 	_ = os.RemoveAll(s.Dir)
 }
 
-// StopSpeaker 停掉某台音箱的所有转码（切换来源、停播、音箱被删时调用）。
-func (p *Pipeline) StopSpeaker(speaker string) {
+// StopOwner 停掉某 owner 的所有转码（切换来源、停播、音箱/频道被删时调用）。
+func (p *Pipeline) StopOwner(owner string) {
 	p.mu.Lock()
 	var ids []string
 	for id, s := range p.streams {
-		if s.Speaker == speaker {
+		if s.Owner == owner {
 			ids = append(ids, id)
 		}
 	}
@@ -460,10 +573,24 @@ func (p *Pipeline) StopSpeaker(speaker string) {
 	}
 }
 
+// ByOwner 返回 owner 当前活跃的流（无活流返回 nil）。
+// 直播/网易云的复用判断用：同一首循环重放不该重启 ffmpeg。
+func (p *Pipeline) ByOwner(owner string) (*Stream, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.streams {
+		if s.Owner == owner && s.Running() {
+			return s, true
+		}
+	}
+	return nil, false
+}
+
 func (p *Pipeline) Stop(id string) {
 	p.mu.Lock()
 	s := p.streams[id]
 	delete(p.streams, id)
+	delete(p.lastServed, id)
 	p.mu.Unlock()
 	if s != nil {
 		s.Stop()
@@ -477,6 +604,7 @@ func (p *Pipeline) Close() {
 		all = append(all, s)
 	}
 	p.streams = make(map[string]*Stream)
+	p.lastServed = make(map[string]time.Time)
 	p.mu.Unlock()
 	for _, s := range all {
 		s.Stop()
@@ -607,6 +735,9 @@ func randomID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+// NewID 生成 12 字节 hex 随机 id（流 id / GENA SID 共用）。
+func NewID() (string, error) { return randomID() }
+
 type limitedBuffer struct {
 	mu sync.Mutex
 	b  []byte
@@ -672,7 +803,7 @@ func (p *Pipeline) resolveUpstream(ctx context.Context, raw string) (string, err
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "xiaoai-mb-dlna/1.0")
+	req.Header.Set("User-Agent", "xiaoai-mb-relay/1.0")
 	req.Header.Set("Range", "bytes=0-0")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -733,7 +864,7 @@ func safeIP(ip net.IP, allowPrivate, allowLoopback bool) bool {
 	return ip.IsGlobalUnicast()
 }
 
-func shortSpeaker(s string) string {
+func shortOwner(s string) string {
 	if len(s) > 8 {
 		return s[:8]
 	}

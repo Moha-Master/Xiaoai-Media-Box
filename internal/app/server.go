@@ -21,6 +21,7 @@ import (
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/netease"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/player"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/queue"
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/relay"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/sshcred"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/webauth"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/xiaomi"
@@ -113,6 +114,8 @@ type App struct {
 	liveSvc *live.Service
 	// DLNA DMR（投屏接收端 + audio-only HLS 转码管线）。nil = 未启用/启动失败。
 	dlnaSvc *dlna.Service
+	// relayP 是共享中继管线：DLNA 投屏与直播/网易云的 stream_mode=relay 共用。
+	relayP  *relay.Pipeline
 	bootCtx context.Context // Start 时记下，供热更新后新建 Service 挂刷新循环用
 
 	// 直播的运行时参数快照（目前只有展示口径）：运行期 a.cfg 是只读的，
@@ -192,8 +195,42 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 	if subs := liveSubsOf(cfg.Live); len(subs) > 0 {
 		a.liveSvc = live.NewService(subs)
 	}
+	// 共享中继管线：DLNA 投屏（/dm/）与直播 / 网易云（/sr/，stream_mode=relay）
+	// 走同一个 ffmpeg 转码池；DLNA 关闭时直播/网易云中继仍可用。
+	a.relayP = newRelayPipeline(a, "dm", cfg.DLNA)
 	a.dlnaSvc = newDLNAService(a)
 	return a, nil
+}
+
+// newRelayPipeline 装配中继管线。urlPrefix 是 locator 路径前缀；
+// base 取 LAN advertise IP（与 DLNA 一致：媒体 locator 只在 LAN 有效）。
+// dlnaCfg 仅用于继承 ffmpeg 路径等参数（DLNA 块缺省时用默认值）。
+func newRelayPipeline(a *App, urlPrefix string, dlnaCfg *config.DLNAConfig) *relay.Pipeline {
+	base := dlnaAdvertiseBase(a.cfg)
+	ffmpeg := "/usr/bin/ffmpeg"
+	max, seg, win := 86400, 6, 20
+	allowPrivate := true
+	if dlnaCfg != nil {
+		if dlnaCfg.FFMpeg != "" {
+			ffmpeg = dlnaCfg.FFMpeg
+		}
+		if dlnaCfg.MaxSeconds > 0 {
+			max = dlnaCfg.MaxSeconds
+		}
+		if dlnaCfg.SegmentSeconds > 0 {
+			seg = dlnaCfg.SegmentSeconds
+		}
+		if dlnaCfg.WindowSize > 0 {
+			win = dlnaCfg.WindowSize
+		}
+		allowPrivate = a.cfg.DLNAAllowPrivate()
+	}
+	return relay.NewPipeline(relay.PipelineConfig{
+		FFMpeg: ffmpeg, WorkDir: a.cfg.BaseDir, BaseURL: base, URLPrefix: urlPrefix,
+		Mode: "auto", MaxSeconds: max, SegmentSeconds: seg, WindowSize: win,
+		AllowPrivate:       allowPrivate,
+		OnBoundedTruncated: a.resumeTruncatedCast,
+	})
 }
 
 // hasSSHSpeaker 判断配置里有没有走 SSH 通道的音箱（决定凭据文件读失败是否致命）。
@@ -505,8 +542,11 @@ func (a *App) Routes() http.Handler {
 		for _, m := range []string{"GET", "POST", "PUT", "DELETE", "SUBSCRIBE", "UNSUBSCRIBE"} {
 			mux.HandleFunc(m+" /dlna/", a.dlnaSvc.ServeHTTP)
 		}
-		mux.HandleFunc("GET /dm/{id}/{file}", a.hDLNAMedia)
 	}
+	// /dm/（DLNA 投屏）与 /sr/（直播/网易云中继）共用一条管线；匿名放行
+	// （设备取流不带 cookie），ServeFile 只接受管线自己的流 id。
+	mux.HandleFunc("GET /dm/{id}/{file}", a.hRelayMedia)
+	mux.HandleFunc("GET /sr/{id}/{file}", a.hRelayMedia)
 	a.registerLive(mux)
 	a.registerAuth(mux)
 	a.registerAdmin(mux)
@@ -1273,6 +1313,7 @@ func (a *App) applyConfig(in config.Config) error {
 		// 身份改了立刻生效：下一次取直链就用新身份（热生效，不需要重启）。
 		a.ne.SetIdentity(in.NeteaseIdentity)
 	}
+	streamModeChanged := a.cfg.StreamMode != in.StreamMode
 	a.cfg.NeteaseIdentity = in.NeteaseIdentity
 	a.cfg.Window = in.Window
 	a.cfg.Loop = in.Loop
@@ -1290,6 +1331,13 @@ func (a *App) applyConfig(in config.Config) error {
 	// 2b. DLNA：转码参数/监听地址在 Service 构造时就固定了，
 	// 改这块由管理页标记需要重启（见 admin.go）；这里只同步配置缓存。
 	a.cfg.DLNA = in.DLNA
+	// 取流模式切换后：清理 relay 管线里网易云（song id owner）的流，
+	// 让下次取流按新模式走；正在播的当前曲不受影响（设备已拿到 locator，
+	// 管线被清后会回退/重取）。直播线路流由 idleTTL 自然回收。
+	if streamModeChanged && a.relayP != nil {
+		a.relayP.Close()
+		log.Printf("⚙️ 取流模式已切换为 %s，中继管线已清空（在播内容下次取流时按新模式重建）", in.StreamMode)
+	}
 
 	// 3. 音箱列表
 	if err := a.applySpeakersLocked(in.Speakers); err != nil {
@@ -1930,11 +1978,52 @@ func (a *App) serveSong(w http.ResponseWriter, r *http.Request, id int64) {
 		writeErr(w, 404, err)
 		return
 	}
+	if a.cfg.StreamMode == "relay" {
+		a.relaySong(w, r, id, url)
+		return
+	}
 	if a.cfg.StreamMode != "proxy" {
 		http.Redirect(w, r, url, http.StatusFound)
 		return
 	}
 	a.proxyStream(w, r, url)
+}
+
+// relaySong 把网易云直链交给中继管线转成 audio-only HLS，302 到稳定 locator。
+// 同一首歌的旧流还在时由 Start 的「同 owner 顶掉」语义自然替换；
+// 设备已缓存窗口时可能多台设备取同一首——owner 按 songID 而不是音箱 id，
+// 避免互踢。
+func (a *App) relaySong(w http.ResponseWriter, r *http.Request, id int64, url string) {
+	if a.relayP == nil {
+		http.Redirect(w, r, url, http.StatusFound)
+		return
+	}
+	owner := strconv.FormatInt(id, 10)
+	// 同一首歌已有活流：直接复用（设备重复取流 / 队列循环重放不重启 ffmpeg）。
+	if _, ok := a.relayStreamByOwner(owner); ok {
+		http.Redirect(w, r, a.relayLocator(owner), http.StatusFound)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	st, err := a.relayP.Start(ctx, owner, url, "", 0)
+	if err != nil {
+		log.Printf("/s/%d relay 启动失败，回退 302：%v", id, err)
+		http.Redirect(w, r, url, http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, st.Locator, http.StatusFound)
+}
+
+// relayStreamByOwner 返回 owner 当前活跃的流（复用判断用）。
+func (a *App) relayStreamByOwner(owner string) (*relay.Stream, bool) {
+	return a.relayP.ByOwner(owner)
+}
+
+// relayLocator 拼出 owner 当前流的 locator（必须确认活流存在后调用）。
+func (a *App) relayLocator(owner string) string {
+	st, _ := a.relayP.ByOwner(owner)
+	return st.Locator
 }
 
 func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, target string) {

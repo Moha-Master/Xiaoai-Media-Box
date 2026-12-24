@@ -96,8 +96,8 @@ export interface DLNAState {
   title: string
   /** 只给主机名:端口，完整 URL 不下发 */
   uri_host: string
-  mode: string
-  stream_id: string
+  /** 转码模式（bounded/unbounded）；服务端直连模式（dlna.relay=false）没有转码，缺省 */
+  mode?: string
   started_at: number
   playing: boolean
   paused: boolean
@@ -494,6 +494,8 @@ export interface DLNAConfig {
   ffmpeg?: string
   /** 允许拉局域网/私网上游（投本地 NAS 内容需要）；回环/链路本地/组播永远禁止 */
   allow_private_upstream?: boolean
+  /** 投屏内容经服务端转码：true/缺省=ffmpeg 转 audio-only（防设备 OOM），false=设备直连原始 URL（性能充裕的设备用） */
+  relay?: boolean
 }
 
 /** 电视直播配置块（对应 Go config.LiveConfig） */
@@ -502,6 +504,8 @@ export interface LiveConfig {
   refresh_minutes?: number
   /** 播放器信息展示口径：channel=频道优先（缺省），program=节目优先；服务端持久设置 */
   display?: 'channel' | 'program'
+  /** 服务端中继转码：true/缺省=ffmpeg 转 audio-only 送音箱（防设备 OOM），false=设备直连源站 */
+  relay?: boolean
 }
 
 export interface LiveSubscription {

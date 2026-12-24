@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/relay"
 )
 
 type fakeBackend struct {
@@ -45,7 +47,7 @@ func (f *fakeBackend) Status(string) Status {
 
 func TestRootDescription(t *testing.T) {
 	b := &fakeBackend{}
-	svc := NewService(PipelineConfig{}, "http://192.168.1.122:8907", b)
+	svc := NewService(relay.NewPipeline(relay.PipelineConfig{WorkDir: t.TempDir()}), "http://192.168.1.122:8907", b)
 	body := rootDescription(b.Devices()[0], svc.base)
 	s := string(body)
 	var root struct{ XMLName xml.Name }
@@ -62,7 +64,7 @@ func TestRootDescription(t *testing.T) {
 
 func TestSOAPSetURIAndQueries(t *testing.T) {
 	b := &fakeBackend{}
-	svc := NewService(PipelineConfig{}, "http://192.168.1.122:8907", b)
+	svc := NewService(relay.NewPipeline(relay.PipelineConfig{WorkDir: t.TempDir()}), "http://192.168.1.122:8907", b)
 
 	soap := `<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>` +
 		`<u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">` +
@@ -98,7 +100,7 @@ func TestSOAPSetURIAndQueries(t *testing.T) {
 
 func TestLANOnly(t *testing.T) {
 	b := &fakeBackend{}
-	svc := NewService(PipelineConfig{}, "http://192.168.1.122:8907", b)
+	svc := NewService(relay.NewPipeline(relay.PipelineConfig{WorkDir: t.TempDir()}), "http://192.168.1.122:8907", b)
 	req := httptest.NewRequest("GET", "/dlna/abc123/description.xml", nil)
 	req.RemoteAddr = "127.0.0.1:12345" // 反代过来的公网请求
 	rec := httptest.NewRecorder()
@@ -119,7 +121,7 @@ func TestLANOnly(t *testing.T) {
 func TestSubscriptionAndNotify(t *testing.T) {
 	b := &fakeBackend{}
 	b.status = Status{HasMedia: true, State: "PLAYING", URI: "http://x/y.mp4", Position: time.Second, Duration: 10 * time.Second}
-	svc := NewService(PipelineConfig{}, "http://192.168.1.122:8907", b)
+	svc := NewService(relay.NewPipeline(relay.PipelineConfig{WorkDir: t.TempDir()}), "http://192.168.1.122:8907", b)
 	cb := httptest.NewServer(makeNotifyHandler())
 	defer cb.Close()
 	req := httptest.NewRequest("SUBSCRIBE", "/dlna/abc123/event", nil)

@@ -198,6 +198,7 @@ const loopOptions = [  { title: '列表循环 (list)', value: 'list' },
 const streamModeOptions = [
   { title: '重定向到 CDN (redirect - 推荐)', value: 'redirect' },
   { title: '代理转发音频流 (proxy - 适合音箱与外网隔离环境)', value: 'proxy' },
+  { title: '服务端中继转码 (relay - ffmpeg 转 audio-only，设备最省内存)', value: 'relay' },
 ]
 
 const dlnaModeOptions = [
@@ -452,6 +453,8 @@ async function submitConfig() {
               item-title="title"
               item-value="value"
               density="compact"
+              hint="relay 会把音乐也走服务端 ffmpeg 转码，起播多等 2~6 秒。"
+              persistent-hint
             />
           </v-col>
           <v-col cols="12" md="6">
@@ -735,6 +738,16 @@ async function submitConfig() {
               color="primary"
               density="compact"
               hint="投局域网 NAS 等内容需要开启；回环、链路本地、组播地址永远禁止。"
+              persistent-hint
+            />
+          </v-col>
+          <v-col cols="12" md="6">
+            <v-switch
+              v-model="form.dlna!.relay"
+              label="服务端转码（推荐）"
+              color="primary"
+              density="compact"
+              hint="开启后投屏内容经 ffmpeg 转成纯音频再送音箱，视频流不会把紧内存设备压到 OOM。关闭则设备直连原始 URL——只建议性能充裕的设备（智能屏等）关闭，设备稳定性由自己负责。"
               persistent-hint
             />
           </v-col>

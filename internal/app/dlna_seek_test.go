@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Moha-Master/Xiaoai-Media-Box/internal/dlna"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/player"
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/relay"
 )
 
 // TestSeekFreezeRelease 验证 seek 冻结的解除条件（B站 seek 风暴事故的回归）：
@@ -14,7 +14,7 @@ import (
 // 解除；当前内容的帧到达才解除；归属永远对不上时有超时保险丝。
 func TestSeekFreezeRelease(t *testing.T) {
 	_, s := newTestPushApp()
-	stream := &dlna.Stream{ID: "00112233445566778899aabb"}
+	stream := &relay.Stream{ID: "00112233445566778899aabb"}
 	cid := dlnaAudioID(stream)
 	if cid == 0 {
 		t.Fatal("dlnaAudioID 应为非零")
@@ -75,7 +75,7 @@ func TestSeekFreezeRelease(t *testing.T) {
 // TestDlnaAudioID 校验 audio_id 派生：16 位流 id → 8e15+ 十进制串，
 // 与壳侧 %lld 回报格式一致；异常 id 返回 0（调用方跳过归属校验）。
 func TestDlnaAudioID(t *testing.T) {
-	st := &dlna.Stream{ID: "00112233445566778899aabb"}
+	st := &relay.Stream{ID: "00112233445566778899aabb"}
 	got := dlnaAudioID(st)
 	// 按定义重算：8e15 + 流 id 前 12 位 hex。
 	base := int64(8_000_000_000_000_000)
@@ -84,7 +84,7 @@ func TestDlnaAudioID(t *testing.T) {
 	if got != want {
 		t.Fatalf("dlnaAudioID = %d, want %d", got, want)
 	}
-	if dlnaAudioID(nil) != 0 || dlnaAudioID(&dlna.Stream{ID: "zz"}) != 0 {
+	if dlnaAudioID(nil) != 0 || dlnaAudioID(&relay.Stream{ID: "zz"}) != 0 {
 		t.Fatal("异常流 id 应返回 0")
 	}
 }
@@ -94,7 +94,7 @@ func TestDlnaAudioID(t *testing.T) {
 // 新帧（视图 0-based，只高出几秒）才解除。
 func TestSeekFreezePositionCeiling(t *testing.T) {
 	_, s := newTestPushApp()
-	stream := &dlna.Stream{ID: "aabbccddeeff001122334455"}
+	stream := &relay.Stream{ID: "aabbccddeeff001122334455"}
 	cid := dlnaAudioID(stream)
 	s.cast = &castRef{stream: stream, uri: "http://x/u", metadata: "", title: "t",
 		startedAt: time.Now(), playing: true, offset: 600_000} // 用户从 10:00 回拖到…不对，offset=10min

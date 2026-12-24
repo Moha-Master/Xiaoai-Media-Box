@@ -1,4 +1,4 @@
-package dlna
+package relay
 
 import (
 	"context"
@@ -82,19 +82,9 @@ func TestPipelineHLSTranscode(t *testing.T) {
 	if n := p.Count(); n != 1 {
 		t.Fatalf("pipeline count=%d", n)
 	}
-	p.StopSpeaker("speaker1")
+	p.StopOwner("speaker1")
 	if _, err := os.Stat(s.Dir); !os.IsNotExist(err) {
 		t.Fatalf("停止后临时目录还在：%v", err)
-	}
-}
-
-func TestParseMetadata(t *testing.T) {
-	meta := `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/"><item id="x"><dc:title>Neuro &amp; 直播</dc:title><res duration="1:02:03">http://x/a.mp4</res></item></DIDL-Lite>`
-	if got := parseTitle(meta, "http://x/a.mp4"); got != "Neuro & 直播" {
-		t.Fatalf("title=%q", got)
-	}
-	if got := parseDuration(meta); got != time.Hour+2*time.Minute+3*time.Second {
-		t.Fatalf("duration=%v", got)
 	}
 }
 

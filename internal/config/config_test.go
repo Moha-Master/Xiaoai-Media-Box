@@ -243,3 +243,50 @@ func TestNeteaseIdentityNormalizeValidate(t *testing.T) {
 		t.Fatal("未知身份应校验失败")
 	}
 }
+
+// 直播播放模式：缺省（nil）= 中继；显式 false = 直连；stream_mode 枚举含 relay。
+func TestLiveRelayDefaultAndStreamModeValidate(t *testing.T) {
+	cfg := validBase()
+	cfg.Live = &LiveConfig{Subscriptions: []LiveSubscription{{Name: "a", URL: "http://x/s.m3u"}}}
+	if err := Normalize(&cfg, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Live.LiveRelay() {
+		t.Fatal("live.relay 缺省应为开（中继）")
+	}
+	off := false
+	cfg.Live.Relay = &off
+	if cfg.Live.LiveRelay() {
+		t.Fatal("显式 relay=false 应为直连")
+	}
+
+	cfg2 := validBase()
+	if err := Normalize(&cfg2, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	cfg2.StreamMode = "relay"
+	if err := cfg2.Validate(); err != nil {
+		t.Fatalf("stream_mode=relay 应合法：%v", err)
+	}
+	cfg2.StreamMode = "websocket"
+	if err := cfg2.Validate(); err == nil {
+		t.Fatal("未知 stream_mode 应校验失败")
+	}
+}
+
+// DLNA 投屏转码开关：缺省（nil）= 中继；显式 false = 设备直连原始 URL。
+func TestDLNARelayDefault(t *testing.T) {
+	cfg := validBase()
+	if !cfg.DLNARelay() {
+		t.Fatal("无 DLNA 块时应为中继（默认开）")
+	}
+	cfg.DLNA = &DLNAConfig{}
+	if !cfg.DLNARelay() {
+		t.Fatal("relay 缺省应为开")
+	}
+	off := false
+	cfg.DLNA.Relay = &off
+	if cfg.DLNARelay() {
+		t.Fatal("显式 relay=false 应为直连")
+	}
+}

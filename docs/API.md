@@ -187,6 +187,10 @@ Authorization: Bearer <访问密码>
 当前该音箱没在播这个频道 → 409；频道不在最新订阅快照里 → 404。壳拿到新列表后继续本地选线
 （地址变化的线路会重置已试标记）；全部线路失败进入本地退避（30s → 1m → 2m → 5m）。
 
+**中继模式**（`live.relay`，默认开）时 `lines[]` 与下发给设备的 `live_sources` 都是本服务的
+中继 locator（`/sr/<流id>/index.m3u8`），不是源站地址：服务端按「频道 Key + 线路下标」为每条
+线路维护一路 ffmpeg（audio-only HLS），设备超过 5 分钟无人取用的线路会被自动回收。
+
 壳在 `player_get_play_status` 的 `info` 里追加 `live_state`（`playing\|switching\|backoff\|paused\|stopped`）、
 `live_line`、`live_lines`、`live_line_switches`、`live_tried_mask`；服务端镜像到 `/api/state` 的 `live` 块
 （`state` / `line` / `lines` / `line_switches` / `last_switch_at` / `fault` / `fault_reason` / `lines_tried`）。

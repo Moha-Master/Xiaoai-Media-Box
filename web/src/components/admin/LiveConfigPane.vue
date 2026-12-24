@@ -165,6 +165,22 @@ onMounted(() => {
       </div>
     </div>
 
+    <div class="mt-5">
+      <v-switch
+        :model-value="form.relay !== false"
+        color="primary"
+        density="compact"
+        label="服务端中继转码（推荐）"
+        hide-details
+        @update:model-value="(v: unknown) => (form.relay = v === true)"
+      />
+      <div class="text-caption mb-dim mt-2">
+        开启后由服务端把电视流转成纯音频再送音箱，高码率/高清视频流也不会把设备压到 OOM
+        （2026-12-23 的播放崩溃即源于此）。代价是起播与换台多等 2~6 秒、服务器常驻一路 ffmpeg。
+        关闭则设备直连源站。保存后立即生效。
+      </div>
+    </div>
+
     <div class="d-flex align-center ga-3 mt-5">
       <v-btn color="primary" variant="flat" prepend-icon="$save" :loading="saving" @click="save">保存配置</v-btn>
       <v-btn variant="tonal" prepend-icon="$refresh" :loading="player.liveLoading" @click="refreshNow">立即拉取</v-btn>

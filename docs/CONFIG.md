@@ -40,7 +40,7 @@
 | `netease_identity` | string | `pc-client` | 取直链声明的客户端身份：`pc-client` / `android` / `ios` / `web`。上游按 `os`/`appver` 头判定客户端才按账号权益结算 VIP 曲；`web` 无直链。详见 AGENTS.md「客户端身份」 |
 | `window` | int | `20` | 一次下发给音箱的曲目数，1–200 |
 | `loop` | string | `list` | 默认循环：`none` / `list` / `single` / `shuffle` |
-| `stream_mode` | string | `redirect` | 取流通道：`redirect`（302 到 CDN，推荐）/ `proxy`（服务端中继，音箱与外网隔离时用） |
+| `stream_mode` | string | `redirect` | 取流通道：`redirect`（302 到 CDN，推荐）/ `proxy`（服务端代理音频字节）/ `relay`（服务端 ffmpeg 中继成 audio-only HLS，设备最省内存，起播多等 2~6s） |
 | `hotmode_extend_below` | int | `0` | 心动续杯阈值：当前曲之后不足 N 首时提前取下一批。`0` = 载入时归一为 `window`；负数 = 关闭主动续杯（仅手写配置有效，管理页校验拒绝负数） |
 | `hotmode_extend_max_fail` | int | `3` | 连续取推荐失败几次后放弃续杯，1–20 |
 | `queue_persist` | bool | `true` | 队列快照持久化（`state/queue-<id>.json`）；重启恢复但**不自动出声** |
@@ -98,6 +98,7 @@
 | `subscriptions[]` | `{name, url}` | — | m3u 订阅。`name` 不可重复（参与频道 Key）；`url` 必须 `http(s)://` 完整地址 |
 | `refresh_minutes` | int | `360` | 订阅（含 EPG）自动刷新间隔（分钟）：`0` = 默认，`-1` = 只手动刷新，上限 7 天 |
 | `display` | string | `channel` | 播放器信息口径：`channel`（频道优先）/ `program`（节目优先）；WebUI 与 HA 共用 |
+| `relay` | bool | `true` | 服务端中继转码：ffmpeg 把电视流转成 audio-only HLS 再送音箱（高清流不会把设备压到 OOM；起播/换台多等 2~6s）。`false` = 设备直连源站 |
 
 ## dlna（电视投屏 / DLNA MediaRenderer，整块可缺省 = 启用）
 
@@ -113,10 +114,11 @@
 | `window_size` | int | `20` | 无界流滚动窗口保留的分片数 |
 | `ffmpeg` | string | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer |
 | `allow_private_upstream` | bool | `true` | 允许拉私网/局域网源（投本地 NAS 需要）；回环、链路本地（含 169.254.169.254）、组播**永远禁止** |
+| `relay` | bool | `true` | 投屏内容经服务端转码：ffmpeg 转 audio-only HLS 再送音箱（视频流不会把紧内存设备 OOM）。`false` = 设备直连原始 URL——只建议性能充裕的设备（智能屏等）关闭；直连下 instant seek 与截断续转自动失效，seek 走整条重发 |
 
 ## 校验速查（Validate 白名单与范围）
 
-- 枚举：`quality`（8 档）、`loop`、`stream_mode`、`netease_identity`、
+- 枚举：`quality`（8 档）、`loop`、`stream_mode`（redirect / proxy / relay）、`netease_identity`、
   `control`（cloud/ssh/noop）、`runtime`（stock/enhanced）、`status_mode`
   （cloud/ssh/push/none）、`dlna.mode`（auto/bounded/unbounded）。
 - 范围：`window` 1–200；`hotmode_extend_below` 0–1000（UI 路径）；

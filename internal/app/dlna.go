@@ -20,11 +20,12 @@ import (
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/dlna"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/netease"
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/player"
+	"github.com/Moha-Master/Xiaoai-Media-Box/internal/relay"
 )
 
 // castRef 是一台音箱当前的投屏运行态。nil = 不在投屏模式。
 type castRef struct {
-	stream    *dlna.Stream
+	stream    *relay.Stream
 	uri       string
 	metadata  string
 	title     string
@@ -110,34 +111,8 @@ func newDLNAService(a *App) *dlna.Service {
 		return nil
 	}
 	base := dlnaAdvertiseBase(a.cfg)
-	ffmpeg := "/usr/bin/ffmpeg"
-	max, seg, win := 86400, 6, 20
-	mode := "auto"
-	allowPrivate := true
-	if cfg := a.cfg.DLNA; cfg != nil {
-		if cfg.FFMpeg != "" {
-			ffmpeg = cfg.FFMpeg
-		}
-		if cfg.MaxSeconds > 0 {
-			max = cfg.MaxSeconds
-		}
-		if cfg.SegmentSeconds > 0 {
-			seg = cfg.SegmentSeconds
-		}
-		if cfg.WindowSize > 0 {
-			win = cfg.WindowSize
-		}
-		if cfg.Mode != "" {
-			mode = cfg.Mode
-		}
-		allowPrivate = a.cfg.DLNAAllowPrivate()
-	}
-	pcfg := dlna.PipelineConfig{
-		FFMpeg: ffmpeg, WorkDir: a.cfg.BaseDir, BaseURL: base, Mode: mode,
-		MaxSeconds: max, SegmentSeconds: seg, WindowSize: win, AllowPrivate: allowPrivate,
-		OnBoundedTruncated: a.resumeTruncatedCast,
-	}
-	return dlna.NewService(pcfg, base, a)
+	// 转码管线用共享实例：DLNA 投屏与直播/网易云中继同一条 relay.Pipeline。
+	return dlna.NewService(a.relayP, base, a)
 }
 
 // ---------- dlna.Backend ----------
@@ -281,15 +256,18 @@ func (a *App) Status(speakerID string) dlna.Status {
 	return s.dlnaStatus()
 }
 
-// ---------- 设备媒体端点 ----------
-
-func (a *App) hDLNAMedia(w http.ResponseWriter, r *http.Request) {
-	if a.dlnaSvc == nil {
+// hRelayMedia 是设备取中继分片的入口（/dm/ 与 /sr/ 共用管线）。
+// /dm/ 保留 DLNA 时代的 LAN-only 检查；/sr/ 由流 id（12 字节随机 hex）把关，
+// 设备侧无法伪造不存在的 id，且locator 只发给了被下发的设备。
+func (a *App) hRelayMedia(w http.ResponseWriter, r *http.Request) {
+	if a.relayP == nil {
 		http.NotFound(w, r)
 		return
 	}
-	// 媒体取流由音箱发起，带 LAN 地址即可；不让 query token 之类混进来。
-	a.dlnaSvc.ServeMedia(w, r, r.PathValue("id"), r.PathValue("file"))
+	if strings.HasPrefix(r.URL.Path, "/dm/") && !dlna.LanOnly(w, r) {
+		return
+	}
+	a.relayP.ServeFile(w, r, r.PathValue("id"), r.PathValue("file"))
 }
 
 // ---------- Session 侧播放控制 ----------
@@ -317,7 +295,7 @@ const seekFreezeMaxAge = 45 * time.Second
 // 不得解除显示冻结。0 = 无法判定（流 id 异常）。
 // 8e15+：网易云真实 id <1e14、直播 SynthID 9e15+，不会撞车。壳侧对 16 位
 // SongID（<2^53，double 无精度损失）按 %lld 转字符串，与此格式一致。
-func dlnaAudioID(stream *dlna.Stream) int64 {
+func dlnaAudioID(stream *relay.Stream) int64 {
 	if stream == nil || len(stream.ID) < 12 {
 		return 0
 	}
@@ -354,7 +332,8 @@ func (s *Session) seekDLNAInstant(targetMs int) bool {
 	s.castMu.Lock()
 	ref := s.cast
 	s.castMu.Unlock()
-	if ref == nil || ref.stream == nil || ref.stream.Mode != dlna.ModeBounded {
+	// 直连模式（ref.stream==nil）没有分片视图，回退整条重发。
+	if ref == nil || ref.stream == nil || ref.stream.Mode != relay.ModeBounded {
 		return false
 	}
 	t0 := time.Now()
@@ -431,6 +410,14 @@ func (s *Session) startDLNAAtLocked(ctx context.Context, uri, metadata, mode str
 			s.clearSeekFreeze()
 		}
 	}()
+	// 直连模式：跳过转码管线，设备直接吃原始 URL（性能充裕的设备用）。
+	if !s.app.cfg.DLNARelay() {
+		err := s.startDLNADirect(ctx, uri, metadata, offsetMs)
+		if err == nil {
+			committed = true
+		}
+		return err
+	}
 	stream, err := s.app.dlnaSvc.Pipeline().Start(ctx, s.speaker.ID, uri, mode, offsetMs)
 	if err != nil {
 		return err
@@ -453,7 +440,7 @@ func (s *Session) startDLNAAtLocked(ctx context.Context, uri, metadata, mode str
 	s.castMu.Lock()
 	old := s.cast
 	s.castMu.Unlock()
-	if old != nil {
+	if old != nil && old.stream != nil {
 		old.stream.Stop()
 	}
 
@@ -484,8 +471,73 @@ func (s *Session) startDLNAAtLocked(ctx context.Context, uri, metadata, mode str
 	s.setExternal(&ExternalState{Active: true, Source: "dlna", Label: externalLabel("dlna"),
 		AudioID: strconv.FormatInt(id, 10), AudioType: "MUSIC", Playing: true,
 		Status: 1, SeenAt: time.Now()})
-	log.Printf("[%s] 📡 DLNA 起播：%s（%s）", s.speaker.Name, title, stream.Mode)
+	log.Printf("[%s] 📡 DLNA 起播（中继）：%s（%s）", s.speaker.Name, title, stream.Mode)
 	committed = true
+	return nil
+}
+
+// startDLNADirect 是 relay=false 的直连路径：不做任何转码，设备直接吃控制点
+// 给的原始 URL。给性能充裕的设备/智能屏用——服务端零转码负担，设备自己消化
+// 全量码率（LX05 这类紧内存设备必须保持中继，原始流会在解封装阶段 OOM）。
+//
+// 与中继路径的差异：
+//   - 没有 Stream/castRef.stream（castRef.stream=nil），instant seek 与
+//     截断续转自动失效：seek 走整条重发（重新 SetAVTransportURI 语义）；
+//   - audio_id 用 8e15+<offset 前 12 位十进制>合成：稳定、不与真实流冲突，
+//     归属校验（dlnaStatus 的冻结解除）照常工作；
+//   - 上游 URL 的 SSRF 校验跳过——URL 来自控制点，最终消费方是设备而非
+//     服务端，服务端不替设备做网络策略。
+func (s *Session) startDLNADirect(ctx context.Context, uri, metadata string, offsetMs int) error {
+	// 接管：清掉音乐/直播状态（与中继路径同序）。
+	s.StopHotmode("DLNA 投屏")
+	s.clearPendingEdit()
+	s.clearStartWait()
+	s.exitLive("DLNA 投屏")
+	s.clearOverlay("DLNA 投屏")
+	if v := s.q.View(0); v.Current != nil && v.Playing {
+		if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
+			log.Printf("[%s] 切投屏时停音乐失败（继续下发）：%v", s.speaker.Name, err)
+		}
+	}
+	s.q.Reset()
+	s.castMu.Lock()
+	old := s.cast
+	s.castMu.Unlock()
+	if old != nil && old.stream != nil {
+		old.stream.Stop()
+	}
+
+	title := dlnaTitle(metadata, uri)
+	dur := s.dlnaTrackDur(metadata)
+	// 合成 audio_id：8e15 段 + offset 毫秒值（同一内容稳定，重启后归属校验可对上）
+	id := int64(8_000_000_000_000_000 + offsetMs%1_000_000_000)
+	track := netease.Track{ID: id, Name: title, Artists: "DLNA 投屏", Album: "投屏", Duration: dur}
+	wt := player.WindowTrack{SongID: id, Duration: dur, URL: uri, Source: "dlna"}
+
+	if offsetMs > 0 {
+		if err := s.dev(func() error { return s.player.Seek(ctx, offsetMs) }); err != nil {
+			log.Printf("[%s] DLNA 直连 seek 失败（从头播）：%v", s.speaker.Name, err)
+		}
+	}
+	var playErr error
+	if wp, ok := s.player.(player.WindowPlayer); ok {
+		playErr = s.dev(func() error { return wp.PlayWindow(ctx, []player.WindowTrack{wt}, 0) })
+	} else {
+		playErr = s.dev(func() error { return s.player.Play(ctx, uri, track) })
+	}
+	if playErr != nil {
+		return playErr
+	}
+
+	ref := &castRef{stream: nil, uri: uri, metadata: metadata, title: title,
+		startedAt: time.Now(), playing: true, offset: offsetMs}
+	s.castMu.Lock()
+	s.cast = ref
+	s.castMu.Unlock()
+	s.setExternal(&ExternalState{Active: true, Source: "dlna", Label: externalLabel("dlna"),
+		AudioID: strconv.FormatInt(id, 10), AudioType: "MUSIC", Playing: true,
+		Status: 1, SeenAt: time.Now()})
+	log.Printf("[%s] 📡 DLNA 起播（直连）：%s", s.speaker.Name, title)
 	return nil
 }
 
@@ -536,7 +588,7 @@ func (s *Session) exitDLNA(reason string) {
 		return
 	}
 	if s.app.dlnaSvc != nil {
-		s.app.dlnaSvc.Pipeline().StopSpeaker(s.speaker.ID)
+		s.app.dlnaSvc.Pipeline().StopOwner(s.speaker.ID)
 	}
 	s.clearExternal()
 	log.Printf("[%s] 📴 退出投屏（%s）", s.speaker.Name, reason)
@@ -555,8 +607,12 @@ func (s *Session) StopDLNA(ctx context.Context) error {
 	if ref == nil {
 		return nil
 	}
-	_ = s.dev(func() error { return s.player.Stop(ctx) })
-	ref.stream.Stop()
+	if err := s.dev(func() error { return s.player.Stop(ctx) }); err != nil {
+		log.Printf("[%s] 停投屏时 Stop 失败：%v", s.speaker.Name, err)
+	}
+	if ref.stream != nil {
+		ref.stream.Stop()
+	}
 	s.clearExternal()
 	log.Printf("[%s] ⏹ DLNA 已停止", s.speaker.Name)
 	return nil
@@ -700,8 +756,10 @@ func (s *Session) dlnaStatus() dlna.Status {
 		// duration 会给出错误分母（30:00 事故）。直播流探测不出时长，保持 0。
 		if d := dlnaTitleDuration(ref.metadata); d > 0 {
 			dur = d
-		} else if d := ref.stream.ProbedDuration(); d > 0 {
-			dur = d
+		} else if ref.stream != nil {
+			if d := ref.stream.ProbedDuration(); d > 0 {
+				dur = d
+			}
 		}
 	}
 	vol, muted := s.VolumeState()
@@ -722,8 +780,6 @@ func (s *Session) dlnaPayload() (map[string]any, bool) {
 		"source":      "dlna",
 		"title":       ref.title,
 		"uri_host":    dlnaURIHost(ref.uri), // 完整签名 URL 绝不下发到 WebUI
-		"mode":        string(ref.stream.Mode),
-		"stream_id":   ref.stream.ID,
 		"started_at":  ref.startedAt.Unix(),
 		"playing":     ref.playing,
 		"paused":      ref.paused,
