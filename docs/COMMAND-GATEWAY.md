@@ -160,7 +160,7 @@ IDLE ──submit──► DEBOUNCE(60ms) ──到期──► EXECUTING ──
 | 命令 | 处理 |
 |---|---|
 | `pause` / `resume` / `stop` | **不合并**，但通过 `Session.execMu` 与导航 worker 串行；保证「next 后立刻 pause」的顺序 |
-| `volume` / `seek` | 保持现有机制（音量同值合并、seek 整段串行），不进入导航队列 |
+| `volume` / `seek` | 走各自的时间窗口合并（HTTP 侧静默后只下发最后目标；DLNA 控制与内部同步调用不变），不进入导航队列 |
 | `enqueue` | 不合并；如果以后发现连续入队也是重路径，再单独做批量 append |
 | 调度器自动切歌 | 不经过 intentQ，但执行 `startCurrent` 时同样持有 `execMu`，避免和用户意图交错 |
 | 队列编辑（remove/move） | 不合并；与 `execMu` 串行 |

@@ -1673,16 +1673,21 @@ func (a *App) hVolume(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	cur, _ := s.VolumeState()
-	v := cur + req.Delta
+	// 高频拖动（HA 滑块会在一串停顿点各发一条不同的值）：同值去重拦不住，
+	// 交给时间窗口合并，只把最后的目标真正下发一次。
+	var (
+		vol   int
+		muted bool
+	)
 	if req.Value != nil {
-		v = *req.Value
+		vol, muted, err = s.RequestVolume(r.Context(), *req.Value)
+	} else {
+		vol, muted, err = s.RequestVolumeDelta(r.Context(), req.Delta)
 	}
-	if err := s.SetVolume(r.Context(), v); err != nil {
+	if err != nil {
 		writeErr(w, 502, err)
 		return
 	}
-	vol, muted := s.VolumeState()
 	writeJSON(w, 200, map[string]any{"ok": true, "volume": vol, "muted": muted})
 }
 
@@ -1703,6 +1708,8 @@ func (a *App) hMute(w http.ResponseWriter, r *http.Request) {
 	if req.Value != nil {
 		on = *req.Value
 	}
+	// 丢弃还没落地的音量目标：否则延迟到达的音量会在静音之后把声音改回来。
+	s.CancelPendingVolume()
 	if err := s.SetMute(r.Context(), on); err != nil {
 		writeErr(w, 502, err)
 		return
@@ -1780,25 +1787,18 @@ func (a *App) hSeek(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	s.execMu.Lock()
-	defer s.execMu.Unlock()
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if s.isDLNA() {
-		// 投屏没有设备侧 seek：带 -ss 重启转码管线再重新下发。
-		if err := s.startDLNAAt(ctx, "", "", "", pos); err != nil {
-			writeErr(w, 502, err)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "position_ms": pos, "dlna": true})
-		return
-	}
-	if err := s.Seek(ctx, pos); err != nil {
+	// 进度跳转与音量同走时间窗口合并：正常 HA 拖动只在松手（change）发一条，
+	// 但自定义卡片 / 连点 / 自动化连发会打出一串目标，只执行最后落点即可。
+	// DLNA 投屏的每次 seek 都要重启转码管线，更需要合并。
+	if err := s.RequestSeek(r.Context(), pos); err != nil {
 		writeErr(w, 502, err)
 		return
 	}
-	s.probeSoon("进度跳转")
-	writeJSON(w, 200, map[string]any{"ok": true, "position_ms": pos})
+	out := map[string]any{"ok": true, "position_ms": pos}
+	if s.isDLNA() {
+		out["dlna"] = true
+	}
+	writeJSON(w, 200, out)
 }
 
 // hLike 收藏 / 取消收藏：{"song_id":123,"like":true}；省略 song_id = 当前曲，

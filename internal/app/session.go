@@ -180,6 +180,14 @@ type Session struct {
 	muted      bool
 	mutePrev   int
 
+	// 音量 / 进度的批次合并（见 coalesce.go 与 control_coalesce.go）。
+	// HTTP 侧的高频拖动先入这里，按时间窗口聚拢后只下发最新目标。
+	// 直接调 SetVolume / Seek 的路径（DLNA 控制、内部恢复进度、测试）保持同步。
+	coalesceOnce sync.Once
+	volDeltaMu   sync.Mutex
+	volQ         coalescer[int]
+	seekQ        coalescer[int]
+
 	// 设备命令的顺序性：seek 的「下发 + 回读确认」必须整段串行（只锁单次
 	// player 调用无法防止两次 seek 的确认步骤互相看到对方的位置）；next/prev
 	// 也要串行，否则连点时队列移动会交错。锁序：transportMu → seekApplyMu → 播放器。

@@ -623,9 +623,11 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
         await self.coordinator.async_refresh_fresh(self._speaker_id)
 
     async def async_set_volume_level(self, volume: float) -> None:
+        # 拖动期间会连续调用；服务端按时间窗口合并，只在最后落地下发。
+        # 不要在这里逐次 async_refresh_fresh：fresh=1 会阻塞等设备真值，
+        # 既把一次拖动放大成 N 次强拉，也会让滑块被旧状态来回拉扯。
         value = max(0, min(100, round(volume * 100)))
         await self._post("/api/volume", {"value": value})
-        await self.coordinator.async_refresh_fresh(self._speaker_id)
 
     async def async_mute_volume(self, mute: bool) -> None:
         await self._post("/api/mute", {"value": mute})
@@ -634,8 +636,9 @@ class XiaoAiMusicPlayer(CoordinatorEntity[XiaoAiCoordinator], MediaPlayerEntity)
     async def async_media_seek(self, position: float) -> None:
         if self._live is not None:
             raise HomeAssistantError("电视直播没有可拖动的时间轴（进度只是节目剩余时间）")
+        # 服务端自己会做下发/回读确认（轮询）或登记待核验（推送），
+        # HA 这边不再追加一次 fresh 强拉，状态由 SSE 回流。
         await self._post("/api/seek", {"position_ms": max(0, round(position * 1000))})
-        await self.coordinator.async_refresh_fresh(self._speaker_id)
 
     async def async_set_shuffle(self, shuffle: bool) -> None:
         await self._post("/api/mode", {"shuffle": shuffle})

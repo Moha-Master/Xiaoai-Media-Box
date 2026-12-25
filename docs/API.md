@@ -31,10 +31,10 @@
 | POST | `/api/jump` | 跳到队列第 N 首：`{"index":0}` |
 | POST | `/api/next` `/api/prev` | 切歌 |
 | POST | `/api/pause` `/api/resume` `/api/stop` | 传输控制 |
-| POST | `/api/seek` | 拖进度：`{"position_ms":60000}`（设备 `player_set_positon`，单位毫秒） |
+| POST | `/api/seek` | 拖进度：`{"position_ms":60000}`（设备 `player_set_positon`，单位毫秒）。连发目标按时间窗口（静默 120ms / 最长 350ms）合并，只执行最后落点 |
 | POST | `/api/loop` | 旧接口：`{"mode":"list"}` / `single` / `shuffle` / `none`（`shuffle` 等价于 list + 随机） |
 | POST | `/api/mode` | **播放模式（HA 用）**：`{"repeat":"off"\|"all"\|"one", "shuffle":true\|false}`，两个字段可分别省略 |
-| POST | `/api/volume` | `{"value":30}` 或 `{"delta":5}` |
+| POST | `/api/volume` | `{"value":30}` 或 `{"delta":5}`。高频拖动按时间窗口（静默 200ms / 最长 500ms）合并，只下发最后目标 |
 | POST | `/api/mute` | `{"value":true\|false}`，省略 `value` 则取反。设备无独立 mute 接口 → 音量置 0 + 记住原值 |
 | GET | `/api/alarm_volume` | **闹钟音量**（0-100，云端 ubus）。与播放音量互不影响 |
 | POST | `/api/alarm_volume` | 设闹钟音量：`{"value":40}` |
