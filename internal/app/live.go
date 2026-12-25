@@ -109,6 +109,9 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	url := ch.Lines[line].URL
 	// relay 模式：把源站 URL 换成中继 locator（每条线路一路 ffmpeg，
 	// owner = 频道 Key + 线路下标，换线互不顶掉）；locator 起播失败才退回直连。
+	// 只起当前线路：备用线路在设备触发换线、拉 /api/device/live-sources 时
+	// 按需现起（壳有 15s 无进展容忍，等一路转码就绪绰绰有余）。不做并行预热——
+	// 常态多跑 N-1 路 ffmpeg 产的分片没人听，且预热也躲不过 5 分钟空闲回收。
 	relayOn := s.app.cfg.Live.LiveRelay() && s.app.relayP != nil
 	if relayOn {
 		if rl, err := s.app.relayLive(ch, line); err == nil {
@@ -161,18 +164,11 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 	}
 	sources := make([]string, 0, len(ch.Lines))
 	for i, l := range ch.Lines {
-		if relayOn {
-			// 中继模式：设备拿到的「线路列表」全部是中继 locator。换线触发时
-			// 设备还会先拉 /api/device/live-sources（同样按 relay 逐路现起），
-			// 这里给出 locator 保证「不切到没有转码的线路」；各线路转码由
-			// relayLive 按 owner 复用，空闲 5 分钟自动回收。
-			rl, err := s.app.relayLive(ch, i)
-			if err != nil {
-				log.Printf("[%s] 直播中继启动失败（%s 线路 %d），该线路退回直连：%v",
-					s.speaker.Name, ch.Name, i+1, err)
-				rl = l.URL
-			}
-			sources = append(sources, rl)
+		if relayOn && i == line {
+			// 中继模式下发列表：当前线路给中继 locator；备用线路给直连 URL
+			// 占位——设备切换前会先拉 /api/device/live-sources，服务端在
+			// 那一刻才为备用线路现起转码（起播时刻预热是白转，没人听）。
+			sources = append(sources, url)
 			continue
 		}
 		sources = append(sources, l.URL)

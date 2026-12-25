@@ -189,7 +189,8 @@ Authorization: Bearer <访问密码>
 
 **中继模式**（`live.relay`，默认开）时 `lines[]` 与下发给设备的 `live_sources` 都是本服务的
 中继 locator（`/sr/<流id>/index.m3u8`），不是源站地址：服务端按「频道 Key + 线路下标」为每条
-线路维护一路 ffmpeg（audio-only HLS），设备超过 5 分钟无人取用的线路会被自动回收。
+线路维护一路 ffmpeg（audio-only HLS），转码就绪后由中继管线自行持有生命周期，与起播请求
+的上下文无关；设备超过 5 分钟无人取用的线路会被自动回收。
 
 壳在 `player_get_play_status` 的 `info` 里追加 `live_state`（`playing\|switching\|backoff\|paused\|stopped`）、
 `live_line`、`live_lines`、`live_line_switches`、`live_tried_mask`；服务端镜像到 `/api/state` 的 `live` 块

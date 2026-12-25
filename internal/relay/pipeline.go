@@ -58,6 +58,9 @@ type Stream struct {
 	// probeCancel 取消在飞的探测协程：流被替换/停止时探测不该继续打 CDN
 	// （并发探测挤同一个签名 URL 会互相拖慢，B站实测全部超时）。
 	probeCancel context.CancelFunc
+	// liveCancel 结束 ffmpeg 的开关（Stop 时触发）。ffmpeg 的生命周期
+	// 故意不绑调用方传进 Start 的 ctx——那个 ctx 只约束「启动等待」。
+	liveCancel context.CancelFunc
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -109,6 +112,9 @@ type PipelineConfig struct {
 	// 探测时长时回调（上游 CDN 提前掐断长连接，B站实测）。参数：owner、流 id、
 	// 起点 offset（ms）、playlist 覆盖（ms）。由调用方决定是否断点续转。
 	OnBoundedTruncated func(owner, streamID string, offsetMs, coverageMs int)
+	// PrefixFor 允许按 owner 决定 locator 前缀（多管线共用一个实例时用；
+	// 返回空串用 URLPrefix）。生产只有单管线时留空。
+	PrefixFor func(owner string) string
 }
 
 // Pipeline 管理所有正在跑的转码。
@@ -126,6 +132,22 @@ type Pipeline struct {
 	// 随「哪条流活着」闪烁。probedOrder 做 FIFO 淘汰（上限 8 条）。
 	probedByURI map[string]time.Duration
 	probedOrder []string
+}
+
+// PrefixForOwner 是内置的按 owner 分前缀的规则：DLNA 投屏（owner=音箱 id，
+// 12 位 hex）走 /dm/，电视直播（owner=频道 Key#线路）与网易云（owner=纯数字
+// song id）走 /sr/。owner 形态由各调用点保证，不认识的形态宁可走 /sr
+// （有随机 id 把关）也不要落到 /dm/ 的 LAN-only 语义外。
+func PrefixForOwner(owner string) string {
+	for _, r := range owner { // DLNA 音箱 id 是 12 位十六进制
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return "sr"
+		}
+	}
+	if len(owner) == 12 {
+		return "dm"
+	}
+	return "sr"
 }
 
 // idleTTL 是流的空闲回收阈值：设备超过这么久没来取分片就回收。
@@ -356,10 +378,17 @@ func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string
 	args = append(args, "-hls_segment_filename", filepath.Join(dir, "seg-%06d.ts"),
 		filepath.Join(dir, "index.m3u8"))
 
-	cmd := exec.CommandContext(ctx, p.cfg.FFMpeg, args...)
+	// ffmpeg 的生命周期必须与调用方的 ctx 解绑：Start 返回后调用方的
+	// defer cancel / WithTimeout 到期不能杀掉转码（2026-12-25 直播事故：
+	// relayLive 用 45s 超时 ctx + defer cancel，转码刚就绪就被 signal:killed，
+	// 设备拿到指向死流的 locator）。调用方 ctx 只约束「启动等待」；
+	// 停止统一走 Stream.Stop。
+	ffCtx, liveCancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ffCtx, p.cfg.FFMpeg, args...)
 	var stderr limitedBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		liveCancel()
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("启动 ffmpeg 失败：%w", err)
 	}
@@ -367,10 +396,16 @@ func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string
 	if prefix == "" {
 		prefix = "dm"
 	}
+	if p.cfg.PrefixFor != nil {
+		if custom := p.cfg.PrefixFor(owner); custom != "" {
+			prefix = custom
+		}
+	}
 	s := &Stream{
 		ID: id, Owner: owner, URI: rawURI, Mode: mode,
 		Locator: strings.TrimRight(p.cfg.BaseURL, "/") + "/" + prefix + "/" + id + "/index.m3u8",
 		Dir:     dir, cmd: cmd, done: make(chan struct{}), started: time.Now(), offsetMs: offsetMs,
+		liveCancel: liveCancel,
 	}
 	// 时长探测异步跑：同步等它会把 SetAVTransportURI/Seek 拖到 15~25s
 	// （B站 CDN 实测 ~8s），控制点会超时、拖动显得无效。探测完成后写
@@ -429,6 +464,7 @@ func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string
 		}
 		select {
 		case <-s.done:
+			liveCancel()
 			_ = os.RemoveAll(dir)
 			return nil, fmt.Errorf("ffmpeg 未能生成音频分片：%s", sanitizeLog(stderr.String()))
 		case <-ctx.Done():
@@ -546,6 +582,10 @@ func (s *Stream) Stop() {
 	if s.probeCancel != nil {
 		s.probeCancel()
 		s.probeCancel = nil
+	}
+	if s.liveCancel != nil {
+		s.liveCancel()
+		s.liveCancel = nil
 	}
 	s.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {

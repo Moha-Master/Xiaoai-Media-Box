@@ -230,6 +230,7 @@ func newRelayPipeline(a *App, urlPrefix string, dlnaCfg *config.DLNAConfig) *rel
 		Mode: "auto", MaxSeconds: max, SegmentSeconds: seg, WindowSize: win,
 		AllowPrivate:       allowPrivate,
 		OnBoundedTruncated: a.resumeTruncatedCast,
+		PrefixFor:          relay.PrefixForOwner,
 	})
 }
 
