@@ -44,7 +44,7 @@ print(f"manifest 版本：{old} → {ver}")
 EOF
 
 git add "$manifest"
-git commit -m "chore(release): $tag"
+git commit -m "chore: $tag"
 git tag -a "$tag" -m "$tag"
 
 echo
