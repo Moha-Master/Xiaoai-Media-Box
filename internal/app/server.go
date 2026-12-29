@@ -204,6 +204,8 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 
 // newRelayPipeline 装配中继管线。urlPrefix 是 locator 路径前缀；
 // base 取 LAN advertise IP（与 DLNA 一致：媒体 locator 只在 LAN 有效）。
+// 注意：/sr/（直播/网易云）的 locator 不经这里——它们是确定性 owner 句柄，
+// 由 relayLocatorOf 按 public_base 拼接，BaseURL 只服务 /dm/ 投屏。
 // dlnaCfg 仅用于继承 ffmpeg 路径等参数（DLNA 块缺省时用默认值）。
 func newRelayPipeline(a *App, urlPrefix string, dlnaCfg *config.DLNAConfig) *relay.Pipeline {
 	base := dlnaAdvertiseBase(a.cfg)
@@ -547,7 +549,7 @@ func (a *App) Routes() http.Handler {
 	// /dm/（DLNA 投屏）与 /sr/（直播/网易云中继）共用一条管线；匿名放行
 	// （设备取流不带 cookie），ServeFile 只接受管线自己的流 id。
 	mux.HandleFunc("GET /dm/{id}/{file}", a.hRelayMedia)
-	mux.HandleFunc("GET /sr/{id}/{file}", a.hRelayMedia)
+	mux.HandleFunc("GET /sr/{id}/{file}", a.hRelayLive)
 	a.registerLive(mux)
 	a.registerAuth(mux)
 	a.registerAdmin(mux)
@@ -2025,6 +2027,90 @@ func (a *App) relayStreamByOwner(owner string) (*relay.Stream, bool) {
 func (a *App) relayLocator(owner string) string {
 	st, _ := a.relayP.ByOwner(owner)
 	return st.Locator
+}
+
+// hRelayLive 是 /sr/<owner>/index.m3u8 的入口：确定性 locator 的惰性起流。
+//
+// owner（网易云 song id / 直播 Key#线路）是稳定句柄：设备手里的 locator 永远
+// 有效，上游 URL 在这一刻才解析——订阅刷新、签名轮换、网易云直链过期都无需
+// 设备知道（2026-12-27 直播事故的修法：起播时固化上游 URL 的 locator 在订阅
+// 刷新后会指向死流，设备缓存也救不回来）。分片请求（seg-*.ts）不经这里，
+// 由管线 ServeFile 直接按流 id 伺服。
+//
+// 解析函数由 hRelayServe 注入（app 层知道网易云/直播，relay 层只管转码），
+// 这里与 handler 合并：解析失败一律 404——设备对死 locator 的处理就是
+// 停止取流（直播壳会上报失败走换线），不该用 5xx 诱导重试风暴。
+func (a *App) hRelayLive(w http.ResponseWriter, r *http.Request) {
+	if a.relayP == nil {
+		http.NotFound(w, r)
+		return
+	}
+	file := r.PathValue("file")
+	// owner（稳定句柄）→ 当前流 id（随机）：playlist 里的分片是相对路径，
+	// 设备会拿 owner 编码来取 seg-*.ts，必须先映射回活流。
+	owner, ok := relayOwnerFromPath(r.PathValue("id"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if file != "index.m3u8" {
+		if st, ok := a.relayP.ByOwner(owner); ok {
+			a.relayP.ServeFile(w, r, st.ID, file)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	uri, mode, err := a.resolveRelayOwner(owner)
+	if err != nil {
+		log.Printf("[relay/sr] owner=%q 解析失败：%v", owner, err)
+		http.NotFound(w, r)
+		return
+	}
+	if st, ok := a.relayP.ByOwner(owner); ok {
+		a.relayP.ServeFile(w, r, st.ID, file)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	st, err := a.relayP.Start(ctx, owner, uri, mode, 0)
+	if err != nil {
+		log.Printf("[relay/sr] owner=%q 起流转码失败：%v", owner, err)
+		http.Error(w, "relay start failed", http.StatusServiceUnavailable)
+		return
+	}
+	a.relayP.ServeFile(w, r, st.ID, file)
+}
+
+// resolveRelayOwner 把确定性 owner 解析成（上游 URI, 转码模式）。
+//   - 纯数字 = 网易云 song id：现解析直链（bounded，有限长）；
+//   - 其它 = 直播频道 Key#线路下标：按**当前订阅快照**解析该线路源站 URL
+//     （unbounded，无界流）。
+func (a *App) resolveRelayOwner(owner string) (string, string, error) {
+	if songID, err := strconv.ParseInt(owner, 10, 64); err == nil {
+		u, err := a.resolve(songID)
+		if err != nil {
+			return "", "", err
+		}
+		return u, "", nil
+	}
+	hash := strings.LastIndexByte(owner, '#')
+	if hash <= 0 || hash == len(owner)-1 {
+		return "", "", fmt.Errorf("owner 形状不合法")
+	}
+	key := owner[:hash]
+	line, err := strconv.Atoi(owner[hash+1:])
+	if err != nil || line < 0 {
+		return "", "", fmt.Errorf("线路下标不合法")
+	}
+	ch, ok := a.liveChannelByKey(key)
+	if !ok {
+		return "", "", fmt.Errorf("频道 %q 不存在（订阅可能刚刷新）", key)
+	}
+	if line >= len(ch.Lines) {
+		return "", "", fmt.Errorf("频道 %q 线路 %d 不存在（现共 %d 条）", ch.Name, line+1, len(ch.Lines))
+	}
+	return ch.Lines[line].URL, "unbounded", nil
 }
 
 func (a *App) proxyStream(w http.ResponseWriter, r *http.Request, target string) {

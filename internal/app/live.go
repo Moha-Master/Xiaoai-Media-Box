@@ -24,7 +24,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Moha-Master/Xiaoai-Media-Box/internal/config"
@@ -107,20 +109,18 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		return fmt.Errorf("线路 %d 不存在（共 %d 条）", line+1, len(ch.Lines))
 	}
 	url := ch.Lines[line].URL
-	// relay 模式：把源站 URL 换成中继 locator（每条线路一路 ffmpeg，
-	// owner = 频道 Key + 线路下标，换线互不顶掉）；locator 起播失败才退回直连。
-	// 只起当前线路：备用线路在设备触发换线、拉 /api/device/live-sources 时
-	// 按需现起（壳有 15s 无进展容忍，等一路转码就绪绰绰有余）。不做并行预热——
-	// 常态多跑 N-1 路 ffmpeg 产的分片没人听，且预热也躲不过 5 分钟空闲回收。
+	// relay 模式：整组线路全部下发确定性中继 locator（owner = 频道 Key + 线路
+	// 下标，换线互不顶掉），不放任何源站直连 URL——中继的意义就是不暴露源站、
+	// 不依赖设备直连能力；设备换线前来取流时服务端才惰性起对应线路的转码
+	//（壳有 15s 无进展容忍，等一路转码就绪绰绰有余）。locator 解析失败
+	//（线路越界等）是配置错误，直接报错给调用方，不静默退回直连。
 	relayOn := s.app.cfg.Live.LiveRelay() && s.app.relayP != nil
 	if relayOn {
-		if rl, err := s.app.relayLive(ch, line); err == nil {
-			url = rl
-		} else {
-			log.Printf("[%s] 直播中继启动失败（%s 线路 %d），退回直连：%v",
-				s.speaker.Name, ch.Name, line+1, err)
-			relayOn = false
+		rl, err := s.app.relayLive(ch, line)
+		if err != nil {
+			return err
 		}
+		url = rl
 	}
 
 	// —— 接管：清除音乐播放态（不做暂停保位那类跨模块状态维护）——
@@ -163,15 +163,18 @@ func (s *Session) StartLive(ctx context.Context, ch *live.Channel, line int) err
 		Duration: 0, // 直播没有「总时长」
 	}
 	sources := make([]string, 0, len(ch.Lines))
-	for i, l := range ch.Lines {
-		if relayOn && i == line {
-			// 中继模式下发列表：当前线路给中继 locator；备用线路给直连 URL
-			// 占位——设备切换前会先拉 /api/device/live-sources，服务端在
-			// 那一刻才为备用线路现起转码（起播时刻预热是白转，没人听）。
-			sources = append(sources, url)
+	for i := range ch.Lines {
+		if relayOn {
+			// 中继模式：整组线路都是确定性 locator。设备切到备用线路时先来
+			// 取流，服务端那一刻才按最新订阅快照现解析源站 URL、惰性起转码。
+			rl, err := s.app.relayLive(ch, i)
+			if err != nil {
+				return err
+			}
+			sources = append(sources, rl)
 			continue
 		}
-		sources = append(sources, l.URL)
+		sources = append(sources, ch.Lines[i].URL)
 	}
 	if err := s.dev(func() error { return s.livePlay(ctx, url, sources, ch.Key, t) }); err != nil {
 		return fmt.Errorf("下发直播失败：%w", err)
@@ -244,9 +247,10 @@ func (s *Session) PauseLive(ctx context.Context) error {
 // （无界媒体没有"暂停点"这回事），而不是 player.Resume —— 后者可能从暂停时的
 // 缓冲位置继续，看起来"落后于直播"。
 //
-// 地址不用 live.url 快照：签名线路的 URL 带 client_ip 与时间戳，长时间暂停后
-// 旧地址多半已失效。用 Key 回查最新 Channel 拿当前线路的新地址；回查不到
-// （订阅刚刷新、频道改名换 Key）才退回旧快照地址并记日志。
+// 地址不下发源站原始 URL（签名线路带 client_ip 与时间戳，长时间暂停后多半已
+// 失效），而是与 StartLive 同一套：中继模式发确定性 locator（设备取流时服务端
+// 才按最新订阅快照现解析源站 URL）；直连模式回查 Key 拿当前线路的最新地址，
+// 回查不到（订阅刚刷新、频道改名换 Key）才退回旧快照地址并记日志。
 func (s *Session) ResumeLive(ctx context.Context) error {
 	s.liveMu.Lock()
 	ref := s.live
@@ -268,10 +272,22 @@ func (s *Session) ResumeLive(ctx context.Context) error {
 		if line < 0 || line >= len(ch.Lines) {
 			line = 0
 		}
-		url = ch.Lines[line].URL
-		sources = sources[:0]
-		for _, l := range ch.Lines {
-			sources = append(sources, l.URL)
+		if s.app.cfg.Live.LiveRelay() && s.app.relayP != nil {
+			url, _ = s.app.relayLive(ch, line)
+			sources = sources[:0]
+			for i := range ch.Lines {
+				rl, err := s.app.relayLive(ch, i)
+				if err != nil {
+					return err
+				}
+				sources = append(sources, rl)
+			}
+		} else {
+			url = ch.Lines[line].URL
+			sources = sources[:0]
+			for _, l := range ch.Lines {
+				sources = append(sources, l.URL)
+			}
 		}
 	} else {
 		log.Printf("[%s] ⚠️ 恢复直播回查频道失败，退回旧地址（可能已过期）", s.speaker.Name)
@@ -557,23 +573,33 @@ func (a *App) registerLive(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/device/live-sources", a.hDeviceLiveSources)
 }
 
-// relayLive 为频道的第 line 条线路启动（或复用）中继转码，返回 locator。
-// owner = 频道 Key + "#" + 线路下标：同一线路复用，换线互不顶掉。
+// relayLive 返回频道的第 line 条线路的中继 locator（确定性）。
+//
+// locator 不再绑定某一路具体转码：owner = 频道 Key + "#" + 线路下标，路径固定为
+// /sr/<owner 编码>/index.m3u8。设备每次来取流时由 relayServe 按当前订阅快照
+// 现解析该线路的源站 URL、惰性起转码——订阅刷新/签名轮换后旧 locator 依然有效，
+// 设备缓存里存的 locator 永远是最新入口（2026-12-27 直播事故的修法）。
+// 返回的 error 只表示线路下标越界。
 func (a *App) relayLive(ch *live.Channel, line int) (string, error) {
 	if line < 0 || line >= len(ch.Lines) {
 		return "", fmt.Errorf("线路 %d 不存在", line+1)
 	}
-	owner := liveRelayOwner(ch.Key, line)
-	if st, ok := a.relayP.ByOwner(owner); ok {
-		return st.Locator, nil
+	return a.relayLocatorOf(liveRelayOwner(ch.Key, line)), nil
+}
+
+// relayLocatorOf 拼 owner 的确定性中继 locator（/sr/ 前缀，base = public_base）。
+func (a *App) relayLocatorOf(owner string) string {
+	return strings.TrimRight(a.cfg.PublicBase, "/") + "/sr/" + url.PathEscape(owner) + "/index.m3u8"
+}
+
+// relayOwnerFromPath 校验 /sr/<id>/… 还原出的 owner。
+// ServeMux 的 PathValue 已按段解码（locator 里的 %23 → "#"），这里只做形状
+// 校验：非空、不是路径点、不含路径分隔符。
+func relayOwnerFromPath(id string) (string, bool) {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\") {
+		return "", false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	st, err := a.relayP.Start(ctx, owner, ch.Lines[line].URL, "unbounded", 0)
-	if err != nil {
-		return "", err
-	}
-	return st.Locator, nil
+	return id, true
 }
 
 // liveRelayOwner 是直播线路在中继管线里的 owner 标识。
@@ -610,17 +636,19 @@ func (a *App) hDeviceLiveSources(w http.ResponseWriter, r *http.Request) {
 	}
 	relayOn := a.cfg.Live.LiveRelay() && a.relayP != nil
 	lines := make([]string, 0, len(ch.Lines))
-	for i, l := range ch.Lines {
+	for i := range ch.Lines {
 		if relayOn {
+			// locator 是确定性的（只可能因线路越界失败，那属于配置错误，
+			// 直接 500 让壳走缓存重试），不再是「起流转码失败退直连」。
 			rl, err := a.relayLive(ch, i)
 			if err != nil {
-				log.Printf("直播中继启动失败（%s 线路 %d），该线路退回直连：%v", ch.Name, i+1, err)
-				rl = l.URL
+				writeErr(w, 500, err)
+				return
 			}
 			lines = append(lines, rl)
 			continue
 		}
-		lines = append(lines, l.URL)
+		lines = append(lines, ch.Lines[i].URL)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "key": key, "lines": lines})
 }

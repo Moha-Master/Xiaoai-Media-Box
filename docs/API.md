@@ -188,9 +188,16 @@ Authorization: Bearer <访问密码>
 （地址变化的线路会重置已试标记）；全部线路失败进入本地退避（30s → 1m → 2m → 5m）。
 
 **中继模式**（`live.relay`，默认开）时 `lines[]` 与下发给设备的 `live_sources` 都是本服务的
-中继 locator（`/sr/<流id>/index.m3u8`），不是源站地址：服务端按「频道 Key + 线路下标」为每条
-线路维护一路 ffmpeg（audio-only HLS），转码就绪后由中继管线自行持有生命周期，与起播请求
-的上下文无关；设备超过 5 分钟无人取用的线路会被自动回收。
+中继 locator（`/sr/<owner>/index.m3u8`，owner = 频道 Key#线路下标），不是源站地址，且
+**整组线路都是 locator、不含任何直连 URL**。locator 是确定性句柄：设备每次来取 playlist 时，
+服务端才按**当前订阅快照**解析该线路的源站 URL 并惰性起 ffmpeg（audio-only HLS）——
+订阅刷新/签名轮换后旧 locator 依然有效，设备缓存不需要更新；转码就绪后由中继管线自行
+持有生命周期，与起播请求的上下文无关；设备超过 5 分钟无人取用的线路会被自动回收。
+中继 playlist 面向设备播放器（VLC 2.2）做了两件事：`temp_file` 原子写（分片与 playlist 均
+rename 落地，设备读不到半行）+ 窗口钳到 8 个分片让 `MEDIA-SEQUENCE` 尽快滚动（设备靠
+sequence 前进识别新分片，长时间不滚 = 播完初始窗口后拿不到新内容而卡死）；拉上游时带
+`Referer`（部分 IPTV CDN 按它放行分片）并从倒数第 3 个分片起播（最老分片的防盗链签名
+多半已过期），保证输出 PTS 连续。
 
 壳在 `player_get_play_status` 的 `info` 里追加 `live_state`（`playing\|switching\|backoff\|paused\|stopped`）、
 `live_line`、`live_lines`、`live_line_switches`、`live_tried_mask`；服务端镜像到 `/api/state` 的 `live` 块

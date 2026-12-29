@@ -109,6 +109,24 @@ func newLiveSession(t *testing.T) (*Session, *livePlayer) {
 	return s, lp
 }
 
+// newSessionForRelay 是 newLiveSession 的变体：挂在给定 App 上（中继测试要
+// 真实的 relayP / liveSvc / PublicBase）。
+func newSessionForRelay(t *testing.T, a *App) *Session {
+	t.Helper()
+	lp := &livePlayer{}
+	s := &Session{
+		app:        a,
+		speaker:    config.SpeakerConfig{ID: "sp", Name: "sp"},
+		player:     lp,
+		q:          queue.NewQueue(queue.LoopList),
+		probeEvery: 5 * time.Second,
+		pushedTo:   -1,
+	}
+	a.sessions = map[string]*Session{"sp": s}
+	a.order = []string{"sp"}
+	return s
+}
+
 func TestLiveStartClearsMusicAndOverwrites(t *testing.T) {
 	s, lp := newLiveSession(t)
 	// 先摆一段正在播的音乐队列

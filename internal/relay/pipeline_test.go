@@ -176,3 +176,58 @@ func TestServeFileFromView(t *testing.T) {
 		t.Errorf("from=x 应 404，got %d", w.Code)
 	}
 }
+
+// TestPipelineLivePlaylistShape 是 2026-12-27/28 直播崩溃事故的回归：
+// 设备 VLC 2.2 对「VERSION:6（independent_segments）+ 滚动窗口」的处理会走到
+// INT32_MAX 相关运算后 SIGSEGV；MEDIA-SEQUENCE 长时间不滚又让它播完初始窗口后
+// 拿不到新分片而卡死。无界流的 playlist 必须：VERSION:3、无 INDEPENDENT-SEGMENTS、
+// 窗口被钳到 liveWindowMax（sequence 尽快滚动）、temp_file 原子写。
+func TestPipelineLivePlaylistShape(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("no ffmpeg")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.m3u8")
+	// 上游做成一个真实可读的 HLS（ffmpeg 起一路本地转码再 serve 太重；
+	// 直接生成 media playlist 文件，分片用相对路径指向同目录生成的 ts）
+	segSrc := filepath.Join(dir, "seg.ts")
+	out := exec.Command(ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050",
+		"-t", "20", "-c:a", "aac", "-f", "mpegts", segSrc)
+	if o, err := out.CombinedOutput(); err != nil {
+		t.Fatalf("生成分片失败：%v %s", err, o)
+	}
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n")
+	for i := 0; i < 3; i++ {
+		b.WriteString("#EXTINF:6.0,\nseg.ts\n")
+	}
+	if err := os.WriteFile(src, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer httpSrv.Close()
+
+	p := NewPipeline(PipelineConfig{FFMpeg: ffmpeg, WorkDir: t.TempDir(),
+		BaseURL: "http://127.0.0.1:8907", Mode: "auto",
+		SegmentSeconds: 2, WindowSize: 20, AllowPrivate: true, AllowLoopback: true})
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	s, err := p.Start(ctx, "live-owner", httpSrv.URL+"/src.m3u8", "unbounded", 0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer s.Stop()
+	body, err := os.ReadFile(filepath.Join(s.Dir, "index.m3u8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := string(body)
+	if strings.Contains(txt, "#EXT-X-INDEPENDENT-SEGMENTS") {
+		t.Fatalf("无界流 playlist 不应含 INDEPENDENT-SEGMENTS（VLC 2.2 崩溃触发器）：%q", txt)
+	}
+	if !strings.Contains(txt, "#EXT-X-VERSION:3") {
+		t.Fatalf("应为 VERSION:3：%q", txt)
+	}
+}

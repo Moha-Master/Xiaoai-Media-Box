@@ -506,6 +506,30 @@ is_wakeup / lock_start / restoreCurrentPlayer）——对话开始压住音乐�
 - **结论**：这是**硬件与供应商高清流的物理上限**，非壳的缺陷；纯音频流（如本地 audio-only HLS，RSS 仅 6.0MB）可长时间稳定播放。
 - **推荐方案**：若需恢复电视直播功能，建议在 NAS 端用 ffmpeg 对电视流做纯音频（audio-only）转码中继后再送音箱。
 
+## audio-only HLS 滚动窗口崩溃定位（2026-12-28 夜，服务端侧修复）
+
+audio-only 中继上线后设备 `mediaplayer`（`libxiaomimediaplayerlite.so`，静态 VLC 2.2）仍会在
+播放 **47s~3min** 后 SIGSEGV，三次会话崩溃 PC/LR 页内偏移完全一致（0x11e0/0x2074）、
+崩溃现场寄存器 `r4=r2=0x7fffffff`（INT32_MAX 参与运算）。两台设备同崩，与壳版本无关。
+
+三个触发因素（服务端中继 playlist 形态，全部已修）：
+
+1. **`EXT-X-INDEPENDENT-SEGMENTS`（→ `EXT-X-VERSION:6`）+ 滚动窗口 = 崩溃触发器**。
+   ffmpeg 的 `independent_segments` flag 会让 playlist 写成 VERSION:6；VLC 2.2 处理
+   该组合在直播滚动场景走到整数溢出崩溃。**bounded 流（不滚动）播同形态 3 分钟稳定**
+   （对照实验：position/duration 正常走完 180s）。audio-only TS 天然 IDR 对齐，
+   该标签零收益，中继 playlist 已去掉 → VERSION:3。
+2. **MEDIA-SEQUENCE 长时间不滚**：滚动窗口 20×6s=120s 内 sequence 恒为初值，
+   VLC 靠 sequence 前进识别新分片 → 播完初始窗口后认为"无新内容" → 缓冲耗尽 →
+   `playback too late (…): flushing buffers` → 卡死。窗口已钳到 8（48s）。
+3. **上游分片 403 造成输出 PTS 跳变**：IPTV CDN（ysp）按 Referer 放行分片且最老分片
+   签名已过期；ffmpeg 不带头拉取会随机 403 → 音频缺口 → 输出 PTS 跳变 →
+   设备时钟判定输入 late 185s。已加 `Referer: <上游 origin>` 并 `-live_start_index -3`
+   （跳过最老 3 个分片起播，实测 403 归零、PTS 连续）。
+
+修复后形态与源站（ysp）playlist 对齐：VERSION:3、无 INDEPENDENT、分片 6s、sequence 快速滚动、
+无 PDT（VLC 不依赖它）。
+
 ## 已知环境差异
 
 - **设备 musl 是 1.1.16**，工具链是 1.2（time64）：`compat_time64.c` 提供

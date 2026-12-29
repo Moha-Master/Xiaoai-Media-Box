@@ -44,11 +44,18 @@ func (s *Session) isDLNA() bool {
 
 // dlnaAdvertiseBase 是 SSDP LOCATION 与媒体 locator 的公共前缀。
 // 用 LAN IP 而不是 public_base：投屏设备都在同一个 LAN，没必要绕公网 frp。
+// dlnaAdvertiseBase 计算 /dm/ locator 与 SSDP LOCATION 的 base。
+// 优先 dlna.advertise_ip（显式配置，免受开机时序影响）；空 = 自动探测 LAN IPv4。
+// 探测失败退回 127.0.0.1 并打警告——这只影响 DLNA 投屏（locator 只发给同网段
+// 控制点）；直播/网易云中继走 public_base（relayLocatorOf），不受此竞态影响
+// （2026-12-26 事故：开机早于 DHCP 就绪 → 广播 127.0.0.1。显式配置 advertise_ip
+// 可彻底消除）。
 func dlnaAdvertiseBase(cfg config.Config) string {
 	ip := ""
 	if cfg.DLNA != nil {
 		ip = strings.TrimSpace(cfg.DLNA.AdvertiseIP)
 	}
+	configured := ip != ""
 	if ip == "" {
 		ip = detectLANIPv4()
 	}
@@ -57,7 +64,11 @@ func dlnaAdvertiseBase(cfg config.Config) string {
 		port = "8088"
 	}
 	if parsed := net.ParseIP(ip); parsed == nil || parsed.To4() == nil {
-		log.Printf("[dlna] 找不到可用 LAN IPv4，DMR locator 退回 127.0.0.1:%s（外部控制点将不可用）", port)
+		if configured {
+			log.Printf("[dlna] dlna.advertise_ip=%q 不是合法 IPv4，忽略", ip)
+		} else {
+			log.Printf("[dlna] 找不到可用 LAN IPv4，DMR locator 退回 127.0.0.1:%s（外部控制点将不可用；可在配置里固定 dlna.advertise_ip）", port)
+		}
 		ip = "127.0.0.1"
 	}
 	return "http://" + net.JoinHostPort(ip, port)

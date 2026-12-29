@@ -156,6 +156,11 @@ func PrefixForOwner(owner string) string {
 // 设备引擎仍会周期性重拉 playlist。
 const idleTTL = 5 * time.Minute
 
+// liveWindowMax 是无界流（直播）滚动窗口的上限（分片数）。
+// 8×6s=48s 媒体缓冲：MEDIA-SEQUENCE 在 ≤48s 后开始滚动（VLC live 判定依赖），
+// 又留出足够缓冲让设备在换线/重拉时有得吃。见 hlsFlags 注释。
+const liveWindowMax = 8
+
 func NewPipeline(cfg PipelineConfig) *Pipeline {
 	p := &Pipeline{cfg: cfg, streams: make(map[string]*Stream),
 		lastServed:  make(map[string]time.Time),
@@ -232,12 +237,25 @@ func (p *Pipeline) cachedProbed(uri string) (time.Duration, bool) {
 
 var streamFileRE = regexp.MustCompile(`^(index\.m3u8|seg-\d+\.ts)$`)
 
-// hlsFlags 与 hlsFlagsSafe：无界流的滚动窗口 flag。atomic_writing 让 playlist
-// 原子替换（设备读到半行不会解析失败），但旧版 ffmpeg（<4.3）不认识这个值、
-// 直接报 "Option not found" 退出——探测一次能力，不支持就降级成两个基础 flag。
+// hlsFlags 与 hlsFlagsSafe：无界流的滚动窗口 flag。
+//   - temp_file：分片与 playlist 均写临时文件后 rename，设备永远读不到半行
+//     （ffmpeg ≥4.x 支持；ffmpeg 8 已移除旧名 atomic_writing，别再用它探测）；
+//   - delete_segments：删除滚出窗口的分片文件。
+//   - **绝不加 independent_segments**：它让 ffmpeg 写 EXT-X-VERSION:6，设备上
+//     VLC 2.2 处理「VERSION:6 + 滚动窗口」在内部走到 INT32_MAX 相关运算后
+//     SIGSEGV（2026-12-28 实测：带它 47s~125s 必崩、寄存器与崩溃 PC 页内偏移
+//     三次完全一致；去掉后 bounded/unbounded 均稳）。audio-only TS 本来就
+//     IDR 对齐，这个标签没有任何收益。
+//
+// 窗口（WindowSize）必须小：VLC 2.2 的 live 判定看 MEDIA-SEQUENCE 是否前进，
+// 窗口 20×6s=120s 内 sequence 恒为初始值，设备播放器认为「playlist 永远没有新分片」，
+// 把初始窗口播完后缓冲耗尽 → "playback too late: flushing buffers" → 卡死 →
+// 重连路径 SIGSEGV（2026-12-27/28 两台设备三次会话实测，播放 47s~3min 必死）。
+// 窗口 8（48s 媒体）时 sequence 每 6s 前进一格，VLC 能正常追边；
+// 设备拉 playlist 的周期 ≈ 分片时长，按 playlist 滚动取流不会撞 delete 404。
 var (
-	hlsFlags     = "delete_segments+independent_segments+atomic_writing"
-	hlsFlagsSafe = "delete_segments+independent_segments"
+	hlsFlags     = "delete_segments+temp_file"
+	hlsFlagsSafe = "delete_segments"
 	flagProbed   atomic.Bool
 )
 
@@ -261,9 +279,9 @@ func probeHlsFlags() {
 		"-c:a", "aac", "-f", "hls", "-hls_flags", hlsFlags,
 		filepath.Join(dir, "p.m3u8"))
 	if err := cmd.Run(); err != nil {
-		// ffmpeg 不在 PATH 或不支持：一律用安全 flag（Start 会按配置覆盖路径）。
+		// ffmpeg 不在 PATH 或不支持 temp_file：一律用安全 flag（Start 会按配置覆盖路径）。
 		hlsFlags = hlsFlagsSafe
-		log.Printf("[relay] ffmpeg 不支持 atomic_writing，HLS flag 降级（playlist 非原子替换）")
+		log.Printf("[relay] ffmpeg 不支持 temp_file，HLS flag 降级（playlist 非原子替换）")
 	}
 }
 
@@ -347,17 +365,45 @@ func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string
 	if window <= 0 {
 		window = 20
 	}
+	if mode == ModeUnbounded {
+		// 无界流（直播）：窗口必须小到 MEDIA-SEQUENCE 能尽快滚动（见 hlsFlags 注释），
+		// 否则设备播放器在死水期内拿不到新分片，播完初始窗口即缓冲耗尽卡死。
+		// 有界流（音乐/视频）playlist 不滚动，保持配置的窗口原样。
+		if window > liveWindowMax {
+			window = liveWindowMax
+		}
+	}
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "warning", "-y"}
 	u, _ := url.Parse(finalURI)
 	if u != nil && (u.Scheme == "http" || u.Scheme == "https") && mode == ModeUnbounded {
 		args = append(args, "-reconnect", "1", "-reconnect_streamed", "1",
 			"-reconnect_delay_max", "5")
+		// 部分 IPTV CDN（ysp 实测）按 Referer 放行分片，不带则随机 403 →
+		// 音频缺口 → 输出 PTS 跳变 → 设备播放器 "playback too late" 卡死。
+		// 只给无界流加 Referer = 上游 origin（B站等对多余头敏感的 VOD 不受影响）。
+		args = append(args, "-headers",
+			"Referer: "+u.Scheme+"://"+u.Host+"/\r\n")
+		// 起播跳过 playlist 里最老的 3 个分片：直播 playlist 末尾才是新鲜内容，
+		// 最老分片的防盗链签名多半已过期（403 实测集中在首分片），跳过即避开
+		// 起播初期的音频缺口；分片不足 3 个时 ffmpeg 自动收敛到可用范围。
+		// 这是 hls demuxer 的私有选项：只对 HLS 上游（.m3u8）加，别的 demuxer
+		// 会报 "Option not found" 直接退出（ffmpeg 8 实测）。
+		if strings.Contains(strings.ToLower(u.Path), ".m3u8") {
+			args = append(args, "-live_start_index", "-3")
+		}
 	}
 	if offsetMs > 0 {
 		args = append(args, "-ss", strconv.FormatFloat(float64(offsetMs)/1000, 'f', 3, 64))
 	}
 	args = append(args, "-i", finalURI, "-map", "0:a:0?", "-vn", "-sn", "-dn",
-		"-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
+		"-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100")
+	// asetpts=N/SR/TB：按采样序号重生成输出 PTS。上游直播源中途 403/丢包会造成
+	// 输入 PTS 跳变，输出 HLS 的 EXTINF 随之出现 0.02s/12s 的怪分片——设备端老
+	// avformat 对滚动窗口里的时长违约分片容错极差，实测拉流引擎中途放弃、数十秒后
+	// SIGSEGV（2026-12-28 对照实验：上游平稳的本地滚动 HLS 播 8 分钟无恙，同形态
+	// 直播转码 3 分钟内必死）。本管线恒为音频转码（-c:a aac 非 copy），asetpts
+	// 无额外开销；跳洞处表现为一瞬静音，PTS 连续。作为输出 filter 必须在 -i 之后。
+	args = append(args, "-af", "asetpts=N/SR/TB",
 		"-f", "hls", "-hls_time", strconv.Itoa(seg))
 	if mode == ModeBounded {
 		// 有界 = 有限文件：ffmpeg 到 EOF 自然停，-t 只是 runaway 保险丝
@@ -569,7 +615,20 @@ func (p *Pipeline) ServeFile(w http.ResponseWriter, r *http.Request, id, file st
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFile(w, r, path)
+	// 不走 http.ServeFile：它会对 Range 请求回 206 并带 Accept-Ranges: bytes。
+	// 设备端老 avformat 对「可 seek 的直播流」处理有缺陷（VLC 2.2 时代）：
+	// is_streamed 判定 + seek 路径在滚动窗口下走到 INT32_MAX 边界崩溃
+	// （2026-12-28 定位：无 Range 头的静态服务器播同形态滚动 HLS 8 分钟稳定，
+	// 经 ServeFile 的同一内容 47s~3min 必死，崩溃 PC 页内偏移恒定）。
+	// HLS 分片都很小（128kbps×6s ≈ 100KB），直接 200 全量回。
+	w.Header().Del("Accept-Ranges")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
 }
 
 // Stop 结束一条转码并删掉它的临时文件。可重复调用。

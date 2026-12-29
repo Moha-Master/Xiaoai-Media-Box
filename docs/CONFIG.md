@@ -33,7 +33,7 @@
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `listen` | string | `0.0.0.0:8088` | 监听地址，`host:port`；改动需重启 |
-| `public_base` | string | `http://127.0.0.1:8088` | 音箱取流地址（`http(s)://主机[:端口]`）；向导里硬拦回环地址 |
+| `public_base` | string | `http://127.0.0.1:8088` | 音箱取流地址（`http(s)://主机[:端口]`）；向导里硬拦回环地址。音乐 `/s/<id>` 与直播/网易云中继 `/sr/<owner>` 都用它（设备 → 反代 → 本服务） |
 | `cookie_file` | string | `cookie.json` | 网易云凭据容器路径（相对配置文件目录解析） |
 | `cookie_key_file` | string | 由 cookie_file 推导 | 密钥容器（0600） |
 | `quality` | string | `exhigh` | 取直链音质：`standard` / `higher` / `exhigh` / `lossless` / `hires` / `jyeffect` / `sky` / `jymaster` |
@@ -98,7 +98,7 @@
 | `subscriptions[]` | `{name, url}` | — | m3u 订阅。`name` 不可重复（参与频道 Key）；`url` 必须 `http(s)://` 完整地址 |
 | `refresh_minutes` | int | `360` | 订阅（含 EPG）自动刷新间隔（分钟）：`0` = 默认，`-1` = 只手动刷新，上限 7 天 |
 | `display` | string | `channel` | 播放器信息口径：`channel`（频道优先）/ `program`（节目优先）；WebUI 与 HA 共用 |
-| `relay` | bool | `true` | 服务端中继转码：ffmpeg 把电视流转成 audio-only HLS 再送音箱（高清流不会把设备压到 OOM；起播/换台多等 2~6s）。`false` = 设备直连源站 |
+| `relay` | bool | `true` | 服务端中继转码：ffmpeg 把电视流转成 audio-only HLS 再送音箱（高清流不会把设备压到 OOM；起播/换台多等 2~6s）。`false` = 设备直连源站。开启时下发给设备的 `live_sources` 全部是确定性 locator（`/sr/<频道Key#线路>/index.m3u8`，base = `public_base`），不含直连 URL；设备取流那一刻服务端才惰性起转码 |
 
 ## dlna（电视投屏 / DLNA MediaRenderer，整块可缺省 = 启用）
 
@@ -107,11 +107,11 @@
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `enabled` | bool | `true` | `false` = 不监听 SSDP/SOAP、不转码 |
-| `advertise_ip` | string | 自动探测 | SSDP LOCATION 与媒体 locator 用的 LAN IP；**不要填回环** |
+| `advertise_ip` | string | 自动探测 | SSDP LOCATION 与 DLNA 媒体 locator 用的 LAN IP；**不要填回环**。只影响 DLNA 投屏——开机早于 DHCP 就绪会探测失败退回 127.0.0.1（2026-12-26 事故），固定此值可消除该竞态；直播/网易云中继 locator 走 `public_base`，不受影响 |
 | `mode` | string | `auto` | `auto`（URL 含 `.m3u8`/`.ts` 走无界，其余有界）/ `bounded` / `unbounded` |
 | `max_seconds` | int | `86400` | 有界流转码的 runaway 保险丝（ffmpeg `-t`），0–86400；`0` = 86400。**不要调小**——会把长视频截断（B站 99 分钟被砍成 30 分钟的事故） |
 | `segment_seconds` | int | `6` | HLS 分片长度（秒），0–60 |
-| `window_size` | int | `20` | 无界流滚动窗口保留的分片数 |
+| `window_size` | int | `20` | 无界流滚动窗口保留的分片数；直播（无界）实际生效值钳到 8——窗口太大时 `MEDIA-SEQUENCE` 长时间不滚动，设备播放器认为 playlist 无新分片，播完初始窗口即缓冲耗尽卡死（VLC "playback too late" → SIGSEGV，2026-12-28 实测） |
 | `ffmpeg` | string | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer |
 | `allow_private_upstream` | bool | `true` | 允许拉私网/局域网源（投本地 NAS 需要）；回环、链路本地（含 169.254.169.254）、组播**永远禁止** |
 | `relay` | bool | `true` | 投屏内容经服务端转码：ffmpeg 转 audio-only HLS 再送音箱（视频流不会把紧内存设备 OOM）。`false` = 设备直连原始 URL——只建议性能充裕的设备（智能屏等）关闭；直连下 instant seek 与截断续转自动失效，seek 走整条重发 |

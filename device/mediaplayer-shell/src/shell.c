@@ -866,7 +866,10 @@ static void live_request_sources(void) {
     char path[384];
     const char *q = g_live_query;
     char sep = strchr(q, '?') ? '&' : '?';
-    snprintf(path, sizeof(path), "/api/device/live-sources%s%skey=%s", q, sep, L.key);
+    /* sep 是单字符（'&' 或 '?'），必须用 %c；写成 %s 会把字符值当指针
+     * 解引用（'&'=0x26），musl vfprintf 立刻 SIGSEGV。2026-12-28 直播换线
+     * 实机崩溃即此：上游卡顿 → live_fail_now → 这里 → r5=0x26。 */
+    snprintf(path, sizeof(path), "/api/device/live-sources%s%ckey=%s", q, sep, L.key);
     L.http_inflight = 1;
     if (http_get(&LHTTP, path, live_http_cb, (void *)(intptr_t)L.gen) != 0) {
         L.http_inflight = 0;
