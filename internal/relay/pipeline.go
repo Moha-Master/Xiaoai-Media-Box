@@ -120,6 +120,9 @@ type PipelineConfig struct {
 // Pipeline 管理所有正在跑的转码。
 type Pipeline struct {
 	cfg PipelineConfig
+	// knobs 是可热更新的转码参数（atomic：保存配置时原地换，不重建管线）。
+	// 已在跑的流不受影响（参数在 Start 时烤进命令行），新起的流按新参数走。
+	knobs atomic.Pointer[knobs]
 
 	mu      sync.Mutex
 	streams map[string]*Stream
@@ -132,6 +135,16 @@ type Pipeline struct {
 	// 随「哪条流活着」闪烁。probedOrder 做 FIFO 淘汰（上限 8 条）。
 	probedByURI map[string]time.Duration
 	probedOrder []string
+}
+
+// knobs 是热更新的转码参数子集（构造后可变的那部分）。
+// FFMpeg / BaseURL / WorkDir 等结构性字段不在内：换它们等价于重建服务。
+type knobs struct {
+	Mode           string
+	MaxSeconds     int
+	SegmentSeconds int
+	WindowSize     int
+	AllowPrivate   bool
 }
 
 // PrefixForOwner 是内置的按 owner 分前缀的规则：DLNA 投屏（owner=音箱 id，
@@ -165,10 +178,29 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 	p := &Pipeline{cfg: cfg, streams: make(map[string]*Stream),
 		lastServed:  make(map[string]time.Time),
 		probedByURI: make(map[string]time.Duration)}
+	p.knobs.Store(&knobs{
+		Mode: cfg.Mode, MaxSeconds: cfg.MaxSeconds,
+		SegmentSeconds: cfg.SegmentSeconds, WindowSize: cfg.WindowSize,
+		AllowPrivate: cfg.AllowPrivate,
+	})
 	pipelinesMu.Lock()
 	pipelinesAll = append(pipelinesAll, p)
 	pipelinesMu.Unlock()
 	return p
+}
+
+// UpdateTunables 原子替换可热更新的转码参数（配置保存时调用）。
+// 已在跑的流不受影响——参数在 Start 时已烤进 ffmpeg 命令行；设备端按
+// playlist 的 TARGETDURATION 走，旧流自然按旧节奏播完被回收。
+// 返回旧值供调用方打日志。
+func (p *Pipeline) UpdateTunables(mode string, maxSeconds, segmentSeconds, windowSize int, allowPrivate bool) knobs {
+	old := *p.knobs.Load()
+	p.knobs.Store(&knobs{
+		Mode: mode, MaxSeconds: maxSeconds,
+		SegmentSeconds: segmentSeconds, WindowSize: windowSize,
+		AllowPrivate: allowPrivate,
+	})
+	return old
 }
 
 func init() {
@@ -357,11 +389,12 @@ func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string
 		return nil, fmt.Errorf("建转码目录失败：%w", err)
 	}
 
-	seg := p.cfg.SegmentSeconds
+	kn := p.knobs.Load()
+	seg := kn.SegmentSeconds
 	if seg <= 0 {
 		seg = 6
 	}
-	window := p.cfg.WindowSize
+	window := kn.WindowSize
 	if window <= 0 {
 		window = 20
 	}
@@ -409,7 +442,7 @@ func (p *Pipeline) Start(ctx context.Context, owner, rawURI, modeOverride string
 		// 有界 = 有限文件：ffmpeg 到 EOF 自然停，-t 只是 runaway 保险丝
 		// （防被误判成有界的无限流跑飞），缺省 24h。旧缺省 1800 会把
 		// 99 分钟的视频砍成 30 分钟（B站实测）；时长显示靠异步 ffprobe 探测。
-		max := p.cfg.MaxSeconds
+		max := kn.MaxSeconds
 		if max <= 0 {
 			max = 86400
 		}
@@ -549,6 +582,13 @@ func (p *Pipeline) decideMode(rawURI, override string) Mode {
 	case "bounded":
 		return ModeBounded
 	case "unbounded":
+		return ModeUnbounded
+	}
+	// 管线级 Mode（热可变）只取两个显式值；auto/空 = 按 URL 判定。
+	switch Mode(strings.ToLower(p.knobs.Load().Mode)) {
+	case ModeBounded:
+		return ModeBounded
+	case ModeUnbounded:
 		return ModeUnbounded
 	}
 	lower := strings.ToLower(rawURI)
@@ -886,14 +926,15 @@ func (p *Pipeline) resolveUpstream(ctx context.Context, raw string) (string, err
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", fmt.Errorf("只支持 http(s):// 的完整 URL")
 	}
-	if err := validateHost(ctx, u, p.cfg.AllowPrivate, p.cfg.AllowLoopback); err != nil {
+	kn2 := p.knobs.Load()
+	if err := validateHost(ctx, u, kn2.AllowPrivate, p.cfg.AllowLoopback); err != nil {
 		return "", err
 	}
 	check := func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("上游重定向超过 5 次")
 		}
-		return validateHost(ctx, req.URL, p.cfg.AllowPrivate, p.cfg.AllowLoopback)
+		return validateHost(ctx, req.URL, p.knobs.Load().AllowPrivate, p.cfg.AllowLoopback)
 	}
 	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: check}
 	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -914,7 +955,7 @@ func (p *Pipeline) resolveUpstream(ctx context.Context, raw string) (string, err
 		return "", fmt.Errorf("上游返回 HTTP %d", resp.StatusCode)
 	}
 	final := resp.Request.URL
-	if err := validateHost(ctx, final, p.cfg.AllowPrivate, p.cfg.AllowLoopback); err != nil {
+	if err := validateHost(ctx, final, p.knobs.Load().AllowPrivate, p.cfg.AllowLoopback); err != nil {
 		return "", err
 	}
 	return final.String(), nil

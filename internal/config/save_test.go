@@ -276,11 +276,11 @@ func TestLiveConfigDecodeDoesNotAliasCurrent(t *testing.T) {
 
 // DLNA 块（含内部 *bool 字段）与 Live 同坑：PUT 解码前必须深拷贝指针目标，
 // 否则解码写穿污染磁盘现值，ChangedKeys 查不出 dlna 变动 → 重启提示不出现。
+// 转码参数已迁到 relay 块：dlna 里的旧键（mode 等）要能解析（兼容）且不再污染。
 func TestDLNAConfigDecodeDoesNotAliasCurrent(t *testing.T) {
 	yes := true
 	cur := Config{Listen: "127.0.0.1:1", DLNA: &DLNAConfig{
 		Enabled: &yes,
-		Mode:    "auto",
 	}}
 	// 模拟 hAdminConfigPut 的深拷贝
 	in := cur
@@ -291,7 +291,7 @@ func TestDLNAConfigDecodeDoesNotAliasCurrent(t *testing.T) {
 	}
 	in.DLNA = &dl
 
-	body := `{"dlna":{"enabled":false,"mode":"bounded"}}`
+	body := `{"dlna":{"enabled":false},"relay":{"mode":"bounded","segment_seconds":10}}`
 	if err := json.Unmarshal([]byte(body), &in); err != nil {
 		t.Fatal(err)
 	}
@@ -301,21 +301,61 @@ func TestDLNAConfigDecodeDoesNotAliasCurrent(t *testing.T) {
 	if cur.DLNA.Enabled == nil || *cur.DLNA.Enabled != true {
 		t.Fatalf("磁盘现值被解码污染了：enabled=%v", cur.DLNA.Enabled)
 	}
-	if cur.DLNA.Mode != "auto" {
-		t.Fatalf("磁盘现值被解码污染了：mode=%s", cur.DLNA.Mode)
-	}
 	if in.DLNA.Enabled == nil || *in.DLNA.Enabled {
 		t.Fatalf("新值没写进草稿：enabled=%v", in.DLNA.Enabled)
 	}
+	if in.Relay == nil || in.Relay.Mode != "bounded" || in.Relay.SegmentSeconds != 10 {
+		t.Fatalf("relay 块没解码到：%+v", in.Relay)
+	}
+	if in.Relay.SegmentSeconds != 10 || in.RelayCfg().SegmentSeconds != 10 {
+		t.Fatalf("RelayCfg 应返回 10：%+v", in.RelayCfg())
+	}
 	keys := ChangedKeys(cur, in)
-	hasDLNA := false
+	hasRelay := false
 	for _, k := range keys {
-		if k == "dlna" {
-			hasDLNA = true
+		if k == "relay" {
+			hasRelay = true
 		}
 	}
-	if !hasDLNA {
-		t.Fatalf("应报 dlna 变动：%v", keys)
+	if !hasRelay {
+		t.Fatalf("应报 relay 变动：%v", keys)
+	}
+}
+
+// 旧配置（转码参数在 dlna 块）经 Normalize 迁移到 relay：迁移后写回不含旧键。
+func TestRelayMigratedFromDLNA(t *testing.T) {
+	body := `{"dlna":{"enabled":true,"mode":"unbounded","segment_seconds":8,"window_size":12,"max_seconds":3600,"ffmpeg":"/opt/ff","allow_private_upstream":false}}`
+	var cfg Config
+	if err := json.Unmarshal([]byte(body), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := Normalize(&cfg, "/tmp/x.json"); err != nil {
+		t.Fatal(err)
+	}
+	rc := cfg.RelayCfg()
+	if rc.Mode != "unbounded" || rc.SegmentSeconds != 8 || rc.WindowSize != 12 ||
+		rc.MaxSeconds != 3600 || rc.FFMpeg != "/opt/ff" {
+		t.Fatalf("旧 dlna 转码键应迁移到 relay：%+v", rc)
+	}
+	if rc.AllowPrivateUpstream == nil || *rc.AllowPrivateUpstream {
+		t.Fatalf("allow_private_upstream 应迁移为 false：%+v", rc.AllowPrivateUpstream)
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var check map[string]any
+	if err := json.Unmarshal(out, &check); err != nil {
+		t.Fatal(err)
+	}
+	dl, _ := check["dlna"].(map[string]any)
+	for _, stale := range []string{"mode", "max_seconds", "segment_seconds", "window_size", "ffmpeg", "allow_private_upstream"} {
+		if _, ok := dl[stale]; ok {
+			t.Fatalf("迁移后 dlna 块不应再输出旧键 %s：%v", stale, dl)
+		}
+	}
+	if _, ok := check["relay"]; !ok {
+		t.Fatalf("迁移后应存在 relay 块：%v", check)
 	}
 }
 

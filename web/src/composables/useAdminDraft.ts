@@ -31,13 +31,15 @@ function defaults(): AppConfig {
     dlna: {
       enabled: true,
       advertise_ip: '',
+      relay: true,
+    },
+    relay: {
       mode: 'auto',
       max_seconds: 86400,
       segment_seconds: 6,
       window_size: 20,
       ffmpeg: '/usr/bin/ffmpeg',
       allow_private_upstream: true,
-      relay: true,
     },
   }
 }
@@ -64,6 +66,7 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
   const raw = cfg.config
   const live = raw.live || {}
   const dlna = raw.dlna || {}
+  const relay = raw.relay || {}
   adminDraft.value = {
     listen: raw.listen || '0.0.0.0:8088',
     public_base: raw.public_base || 'http://127.0.0.1:8088',
@@ -89,13 +92,15 @@ export function loadAdminDraft(cfg: AdminConfigReply | null) {
     dlna: {
       enabled: dlna.enabled ?? true,
       advertise_ip: dlna.advertise_ip || '',
-      mode: dlna.mode || 'auto',
-      max_seconds: dlna.max_seconds ?? 86400,
-      segment_seconds: dlna.segment_seconds ?? 6,
-      window_size: dlna.window_size ?? 20,
-      ffmpeg: dlna.ffmpeg || '/usr/bin/ffmpeg',
-      allow_private_upstream: dlna.allow_private_upstream ?? true,
       relay: dlna.relay ?? true,
+    },
+    relay: {
+      mode: relay.mode || 'auto',
+      max_seconds: relay.max_seconds ?? 86400,
+      segment_seconds: relay.segment_seconds ?? 6,
+      window_size: relay.window_size ?? 20,
+      ffmpeg: relay.ffmpeg || '/usr/bin/ffmpeg',
+      allow_private_upstream: relay.allow_private_upstream ?? true,
     },
   }
   baseline.value = JSON.stringify(adminDraft.value)

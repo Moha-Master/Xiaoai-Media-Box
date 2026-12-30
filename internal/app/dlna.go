@@ -138,10 +138,7 @@ func (a *App) Devices() []dlna.Device {
 	a.sessionMu.RLock()
 	defer a.sessionMu.RUnlock()
 	out := make([]dlna.Device, 0, len(a.order))
-	mode := "auto"
-	if a.cfg.DLNA != nil && a.cfg.DLNA.Mode != "" {
-		mode = a.cfg.DLNA.Mode
-	}
+	mode := a.cfg.RelayCfg().Mode
 	for _, id := range a.order {
 		s := a.sessions[id]
 		if s == nil {

@@ -33,19 +33,22 @@ DLNA 控制点 ──SSDP/SOAP──► xiaoai-mb (DMR, LAN-only)
 
 ## 配置
 
-`config.json` 可选 `dlna` 块（**留空 = 启用**）：
+`config.json` 可选 `dlna` 块（**留空 = 启用**）。转码参数已迁到顶层 `relay` 块
+（2026-12-30，DLNA 投屏与直播/网易云共用；旧配置里 dlna 块的同名键自动迁移）：
 
 ```json
 "dlna": {
   "enabled": true,
   "advertise_ip": "192.168.1.122",
+  "relay": true
+},
+"relay": {
   "mode": "auto",
   "max_seconds": 86400,
   "segment_seconds": 6,
   "window_size": 20,
   "ffmpeg": "/usr/bin/ffmpeg",
-  "allow_private_upstream": true,
-  "relay": true
+  "allow_private_upstream": true
 }
 ```
 
@@ -53,15 +56,21 @@ DLNA 控制点 ──SSDP/SOAP──► xiaoai-mb (DMR, LAN-only)
 |---|---|---|
 | `enabled` | `true` | false = 不监听 SSDP、不注册控制端点、不转码 |
 | `advertise_ip` | 自动探测 | SSDP LOCATION 与媒体 locator 的 LAN IP；**不要填回环地址** |
-| `mode` | `auto` | `bounded`（`-t max_seconds`，有限 playlist）/ `unbounded`（滚动窗口+delete_segments）/ `auto`（URL 含 `.m3u8`/`.ts` 走 unbounded） |
-| `max_seconds` | 86400 | bounded 流转码的 **runaway 保险丝**（ffmpeg `-t`）：有界内容到文件 EOF 自然停，保险丝只防被误判成有界的无限流跑飞。**不要调小**——旧缺省 1800 会把 99 分钟的视频砍成 30 分钟（B站实测事故） |
-| `segment_seconds` / `window_size` | 6 / 20 | HLS 分片长度与保留片数 |
-| `ffmpeg` | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer（本机 8.0.1 验证） |
-| `allow_private_upstream` | `true` | 允许拉 LAN/私网源（投本地 NAS 内容需要）；回环、169.254/16、组播、CGNAT 永远禁止 |
 | `relay` | `true` | 投屏内容经服务端 ffmpeg 转 audio-only HLS 再送音箱（紧内存设备必需，见下「为什么中继」）。**`false` = 设备直连原始 URL**：服务端零转码，但设备自己消化全量码率——只建议性能充裕的设备（智能屏等）关闭；直连下 instant seek 与截断续转自动失效，seek 走整条重发，上游 URL 的 SSRF 校验也跳过（消费方是设备） |
 
-改 `dlna` 块会在管理页标记**需要重启**（SSDP 需重新绑定 1900、转码参数在构造时固定）。
-其它配置仍旧热生效。
+`relay` 块（转码参数，全部中继共用）：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `mode` | `auto` | `bounded`（`-t max_seconds`，有限 playlist）/ `unbounded`（滚动窗口+delete_segments）/ `auto`（URL 含 `.m3u8`/`.ts` 走 unbounded） |
+| `max_seconds` | 86400 | bounded 流转码的 **runaway 保险丝**（ffmpeg `-t`）：有界内容到文件 EOF 自然停，保险丝只防被误判成有界的无限流跑飞。**不要调小**——旧缺省 1800 会把 99 分钟的视频砍成 30 分钟（B站实测事故） |
+| `segment_seconds` / `window_size` | 6 / 20 | HLS 分片长度与保留片数。分片越大设备端内存越省、起播/换线越慢 |
+| `ffmpeg` | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer（本机 8.0.1 验证） |
+| `allow_private_upstream` | `true` | 允许拉 LAN/私网源（投本地 NAS 内容需要）；回环、169.254/16、组播、CGNAT 永远禁止 |
+
+改 `dlna` 块的 `enabled` / `advertise_ip` 会在管理页标记**需要重启**（SSDP 需重新绑定 1900）；
+`relay` 块与其余配置保存即热生效——在播的流不受影响（参数在起流时烤进 ffmpeg 命令行），
+新起的流按新参数走。
 
 ## 端点
 

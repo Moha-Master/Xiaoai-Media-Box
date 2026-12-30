@@ -197,39 +197,24 @@ func NewApp(cfg config.Config, jar *auth.Jar, ne *netease.Netease) (*App, error)
 	}
 	// 共享中继管线：DLNA 投屏（/dm/）与直播 / 网易云（/sr/，stream_mode=relay）
 	// 走同一个 ffmpeg 转码池；DLNA 关闭时直播/网易云中继仍可用。
-	a.relayP = newRelayPipeline(a, "dm", cfg.DLNA)
+	a.relayP = newRelayPipeline(a, "dm")
 	a.dlnaSvc = newDLNAService(a)
 	return a, nil
 }
 
-// newRelayPipeline 装配中继管线。urlPrefix 是 locator 路径前缀；
+// newRelayPipeline 装配中继管线。urlPrefix 是 locator 的路径前缀；
 // base 取 LAN advertise IP（与 DLNA 一致：媒体 locator 只在 LAN 有效）。
 // 注意：/sr/（直播/网易云）的 locator 不经这里——它们是确定性 owner 句柄，
 // 由 relayLocatorOf 按 public_base 拼接，BaseURL 只服务 /dm/ 投屏。
-// dlnaCfg 仅用于继承 ffmpeg 路径等参数（DLNA 块缺省时用默认值）。
-func newRelayPipeline(a *App, urlPrefix string, dlnaCfg *config.DLNAConfig) *relay.Pipeline {
+// 转码参数来自顶层 relay 块（旧 dlna 块的键由 Normalize 迁移）。
+func newRelayPipeline(a *App, urlPrefix string) *relay.Pipeline {
 	base := dlnaAdvertiseBase(a.cfg)
-	ffmpeg := "/usr/bin/ffmpeg"
-	max, seg, win := 86400, 6, 20
-	allowPrivate := true
-	if dlnaCfg != nil {
-		if dlnaCfg.FFMpeg != "" {
-			ffmpeg = dlnaCfg.FFMpeg
-		}
-		if dlnaCfg.MaxSeconds > 0 {
-			max = dlnaCfg.MaxSeconds
-		}
-		if dlnaCfg.SegmentSeconds > 0 {
-			seg = dlnaCfg.SegmentSeconds
-		}
-		if dlnaCfg.WindowSize > 0 {
-			win = dlnaCfg.WindowSize
-		}
-		allowPrivate = a.cfg.DLNAAllowPrivate()
-	}
+	rc := a.cfg.RelayCfg()
+	allowPrivate := a.cfg.DLNAAllowPrivate()
 	return relay.NewPipeline(relay.PipelineConfig{
-		FFMpeg: ffmpeg, WorkDir: a.cfg.BaseDir, BaseURL: base, URLPrefix: urlPrefix,
-		Mode: "auto", MaxSeconds: max, SegmentSeconds: seg, WindowSize: win,
+		FFMpeg: rc.FFMpeg, WorkDir: a.cfg.BaseDir, BaseURL: base, URLPrefix: urlPrefix,
+		Mode: rc.Mode, MaxSeconds: rc.MaxSeconds,
+		SegmentSeconds: rc.SegmentSeconds, WindowSize: rc.WindowSize,
 		AllowPrivate:       allowPrivate,
 		OnBoundedTruncated: a.resumeTruncatedCast,
 		PrefixFor:          relay.PrefixForOwner,
@@ -1331,9 +1316,23 @@ func (a *App) applyConfig(in config.Config) error {
 	// 2. 电视直播
 	a.applyLiveConfig(in.Live)
 
-	// 2b. DLNA：转码参数/监听地址在 Service 构造时就固定了，
-	// 改这块由管理页标记需要重启（见 admin.go）；这里只同步配置缓存。
+	// 2b. DLNA：SSDP 绑定（enabled / advertise_ip）在 Service 构造时固定，
+	// 改这两项仍需重启；转码参数已拆到 relay 块，见 2c。
 	a.cfg.DLNA = in.DLNA
+	// 2c. 中继转码参数（relay 块）：原子热更新管线。已在跑的流不受影响
+	// （参数在起流时烤进 ffmpeg 命令行），新起的流按新参数走。
+	if a.relayP != nil {
+		rc := in.RelayCfg()
+		allowPrivate := a.cfg.DLNAAllowPrivate()
+		old := a.relayP.UpdateTunables(rc.Mode, rc.MaxSeconds, rc.SegmentSeconds, rc.WindowSize, allowPrivate)
+		if old.SegmentSeconds != rc.SegmentSeconds || old.WindowSize != rc.WindowSize ||
+			old.Mode != rc.Mode || old.MaxSeconds != rc.MaxSeconds {
+			log.Printf("⚙️ 中继转码参数已热更新：分片 %d→%ds 窗口 %d→%d 模式 %s→%s（在播流不受影响，新流按新参数）",
+				old.SegmentSeconds, rc.SegmentSeconds, old.WindowSize, rc.WindowSize,
+				old.Mode, rc.Mode)
+		}
+	}
+	a.cfg.Relay = in.Relay
 	// 取流模式切换后：清理 relay 管线里网易云（song id owner）的流，
 	// 让下次取流按新模式走；正在播的当前曲不受影响（设备已拿到 locator，
 	// 管线被清后会回退/重取）。直播线路流由 idleTTL 自然回收。

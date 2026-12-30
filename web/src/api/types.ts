@@ -458,6 +458,8 @@ export interface AppConfig {
   public_base: string
   cookie_file: string
   cookie_key_file?: string
+  /** 中继转码参数（全部中继共用：DLNA 投屏 /dm/、直播与网易云 /sr/）；保存即热生效 */
+  relay?: RelayConfig
   quality: string
   /** 取直链时声明的客户端身份：pc-client / android / ios / web */
   netease_identity?: string
@@ -476,12 +478,19 @@ export interface AppConfig {
 }
 
 /** DLNA 投屏（电视投屏）配置块（对应 Go config.DLNAConfig；整块可缺省 = 启用）。
- *  改动需要重启服务才生效（SSDP 重绑 + 转码管线构造期固定）。 */
+ *  只有 SSDP 绑定（enabled / advertise_ip）需要重启生效；转码参数在顶层 relay 块。 */
 export interface DLNAConfig {
   /** false = 不监听 SSDP/SOAP、不转码 */
   enabled?: boolean
   /** SSDP 广播与媒体分片用的局域网 IP；空 = 自动探测；不要填回环地址 */
   advertise_ip?: string
+  /** 投屏内容经服务端转码：true/缺省=ffmpeg 转 audio-only（防设备 OOM），false=设备直连原始 URL（性能充裕的设备用） */
+  relay?: boolean
+}
+
+/** 中继转码参数（对应 Go config.RelayConfig；保存即热生效，在播流不受影响）。
+ *  旧配置这些参数在 dlna 块，服务端 Normalize 自动迁移。 */
+export interface RelayConfig {
   /** auto=按 URL 判定（.m3u8/.ts 无界，其余有界）；bounded/unbounded 强制 */
   mode?: string
   /** 有界流转码保险丝（秒，ffmpeg -t）；0 = 86400（24h）。不要调小，长视频会被截断 */
@@ -494,8 +503,6 @@ export interface DLNAConfig {
   ffmpeg?: string
   /** 允许拉局域网/私网上游（投本地 NAS 内容需要）；回环/链路本地/组播永远禁止 */
   allow_private_upstream?: boolean
-  /** 投屏内容经服务端转码：true/缺省=ffmpeg 转 audio-only（防设备 OOM），false=设备直连原始 URL（性能充裕的设备用） */
-  relay?: boolean
 }
 
 /** 电视直播配置块（对应 Go config.LiveConfig） */

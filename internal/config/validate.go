@@ -165,19 +165,22 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.Relay != nil {
+		if !validDLNAMode[c.Relay.Mode] {
+			add("relay.mode=%q 不支持（auto / bounded / unbounded）", c.Relay.Mode)
+		}
+		if c.Relay.MaxSeconds < 0 || c.Relay.MaxSeconds > 24*3600 {
+			add("relay.max_seconds=%d 应在 0-%d 之间", c.Relay.MaxSeconds, 24*3600)
+		}
+		if c.Relay.SegmentSeconds < 0 || c.Relay.SegmentSeconds > 60 {
+			add("relay.segment_seconds=%d 应在 0-60 之间", c.Relay.SegmentSeconds)
+		}
+		if c.Relay.WindowSize < 0 || c.Relay.WindowSize > 200 {
+			add("relay.window_size=%d 应在 0-200 之间", c.Relay.WindowSize)
+		}
+	}
+
 	if c.DLNA != nil {
-		if !validDLNAMode[c.DLNA.Mode] {
-			add("dlna.mode=%q 不支持（auto / bounded / unbounded）", c.DLNA.Mode)
-		}
-		if c.DLNA.MaxSeconds < 0 || c.DLNA.MaxSeconds > 24*3600 {
-			add("dlna.max_seconds=%d 应在 0-%d 之间", c.DLNA.MaxSeconds, 24*3600)
-		}
-		if c.DLNA.SegmentSeconds < 0 || c.DLNA.SegmentSeconds > 60 {
-			add("dlna.segment_seconds=%d 应在 0-60 之间", c.DLNA.SegmentSeconds)
-		}
-		if c.DLNA.WindowSize < 0 || c.DLNA.WindowSize > 200 {
-			add("dlna.window_size=%d 应在 0-200 之间", c.DLNA.WindowSize)
-		}
 		if c.DLNA.AdvertiseIP != "" && net.ParseIP(c.DLNA.AdvertiseIP) == nil {
 			add("dlna.advertise_ip=%q 不是 IP 地址", c.DLNA.AdvertiseIP)
 		}

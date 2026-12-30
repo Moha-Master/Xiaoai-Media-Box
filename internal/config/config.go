@@ -117,10 +117,34 @@ type DLNAConfig struct {
 	Enabled *bool `json:"enabled,omitempty"`
 	// AdvertiseIP 是 SSDP LOCATION 与媒体 locator 用的 LAN IP。空 = 自动探测。
 	AdvertiseIP string `json:"advertise_ip,omitempty"`
+	// Relay 决定投屏内容是否经服务端转码：true/缺省 = ffmpeg 转 audio-only HLS
+	// （LX05 这类紧内存设备必需——原始流会在解封装阶段把设备 OOM）；
+	// false = 设备直连原始 URL（性能充裕的设备/智能屏可关，服务端零转码负担，
+	// 设备性能由用户自己负责）。控制面（SSDP/SOAP/状态上报）不受影响。
+	Relay *bool `json:"relay,omitempty"`
+
+	// DeprecatedTranscode 是历史包袱：转码参数（mode/max_seconds/
+	// segment_seconds/window_size/ffmpeg/allow_private_upstream）2026-12-30 起
+	// 迁到顶层 relay 块。内嵌指针保留是为了 DisallowUnknownFields 不炸旧配置；
+	// Normalize 迁移后写回时该字段有 omitempty 且为 nil，不再输出。
+	*DeprecatedTranscode `json:",omitempty"`
+}
+
+// DeprecatedTranscode 是 dlna 块迁移走的旧转码参数（只读不写，见 DLNAConfig）。
+type DeprecatedTranscode struct {
+	Mode                 string `json:"mode,omitempty"`
+	MaxSeconds           int    `json:"max_seconds,omitempty"`
+	SegmentSeconds       int    `json:"segment_seconds,omitempty"`
+	WindowSize           int    `json:"window_size,omitempty"`
+	FFMpeg               string `json:"ffmpeg,omitempty"`
+	AllowPrivateUpstream *bool  `json:"allow_private_upstream,omitempty"`
+}
+
+// RelayConfig 是中继转码参数（全部中继共用：DLNA 投屏 /dm/、直播与网易云 /sr/）。
+type RelayConfig struct {
 	// Mode: auto（默认，m3u8/ts 视为 unbounded，其余 bounded）| bounded | unbounded。
 	Mode string `json:"mode,omitempty"`
 	// MaxSeconds 是有界流转码的 runaway 保险丝（ffmpeg -t），0 = 86400（24h）。
-	// 有界内容到文件 EOF 自然停，保险丝只防被误判成有界的无限流跑飞；无界流忽略。
 	MaxSeconds int `json:"max_seconds,omitempty"`
 	// SegmentSeconds / WindowSize 是 HLS 分片长度与滚动窗口大小。
 	SegmentSeconds int `json:"segment_seconds,omitempty"`
@@ -130,11 +154,6 @@ type DLNAConfig struct {
 	// AllowPrivateUpstream 允许拉私网/局域网地址（投本地 NAS 上的内容需要）。
 	// 回环、链路本地（含 169.254.169.254）、组播永远禁止。
 	AllowPrivateUpstream *bool `json:"allow_private_upstream,omitempty"`
-	// Relay 决定投屏内容是否经服务端转码：true/缺省 = ffmpeg 转 audio-only HLS
-	// （LX05 这类紧内存设备必需——原始流会在解封装阶段把设备 OOM）；
-	// false = 设备直连原始 URL（性能充裕的设备/智能屏可关，服务端零转码负担，
-	// 设备性能由用户自己负责）。控制面（SSDP/SOAP/状态上报）不受影响。
-	Relay *bool `json:"relay,omitempty"`
 }
 
 // DLNAEnabled 报告 DMR 是否启用（未配置 = 启用）。
@@ -145,7 +164,18 @@ func (c Config) DLNARelay() bool { return c.DLNA == nil || c.DLNA.Relay == nil |
 
 // DLNAAllowPrivate 是否允许拉私网源（未配置 = 允许）。
 func (c Config) DLNAAllowPrivate() bool {
-	return c.DLNA == nil || c.DLNA.AllowPrivateUpstream == nil || *c.DLNA.AllowPrivateUpstream
+	if c.Relay != nil && c.Relay.AllowPrivateUpstream != nil {
+		return *c.Relay.AllowPrivateUpstream
+	}
+	return true
+}
+
+// RelayCfg 返回中继转码参数块（Normalize 保证非 nil）。
+func (c Config) RelayCfg() RelayConfig {
+	if c.Relay != nil {
+		return *c.Relay
+	}
+	return RelayConfig{Mode: "auto", SegmentSeconds: 6, WindowSize: 20, MaxSeconds: 86400, FFMpeg: "/usr/bin/ffmpeg"}
 }
 
 // LiveSubscription 是一条电视直播订阅（m3u 播放列表地址）。
@@ -217,7 +247,11 @@ type Config struct {
 	// 这块支持热更新（管理页保存即刷新，不需要重启）——它只影响
 	// live.Service 的订阅列表，不碰任何 Session/播放器拓扑。
 	Live *LiveConfig `json:"live,omitempty"`
-	// DLNA 是投屏接收端（DMR + 音频转码管线）。整块可缺省，默认启用。
+	// Relay 是中继转码参数（/dm/ 投屏 + /sr/ 直播与网易云 relay 共用）。
+	// 旧配置把这些字段放在 dlna 块里，Normalize 迁移后 dlna 里的同名键作废。
+	// 转码参数支持热更新（在播流不受影响，新流按新参数起）。
+	Relay *RelayConfig `json:"relay,omitempty"`
+	// DLNA 是投屏接收端（DMR + SSDP/SOAP 控制面）。整块可缺省，默认启用。
 	DLNA *DLNAConfig `json:"dlna,omitempty"`
 	// Player 是旧版单设备配置，只在 speakers[] 为空时被升级成一台音箱。
 	// 用指针 + omitempty：升级完成后保存配置就不会再带上这个块。
@@ -562,22 +596,67 @@ func Normalize(cfg *Config, path string) error {
 		// 深拷贝：json.Decode 会原地复用非 nil 指针，浅拷贝会让 ChangedKeys 永远查不出
 		// DLNA 块的变动（与 LiveConfig 同样的坑，见 AGENTS.md）。
 		dl := *cfg.DLNA
-		if dl.Mode == "" {
-			dl.Mode = "auto"
-		}
-		if dl.SegmentSeconds <= 0 {
-			dl.SegmentSeconds = 6
-		}
-		if dl.WindowSize <= 0 {
-			dl.WindowSize = 20
-		}
-		if dl.MaxSeconds <= 0 {
-			dl.MaxSeconds = 86400
-		}
-		if dl.FFMpeg == "" {
-			dl.FFMpeg = "/usr/bin/ffmpeg"
-		}
 		cfg.DLNA = &dl
+	}
+
+	// 中继转码参数：顶层 relay 块。旧配置把参数放在 dlna 块（DeprecatedTranscode）
+	// ——迁移过来（relay 键优先，dlna 键兜底）。注意从磁盘现值取旧键时必须**读值
+	// 而不是复用指针**：嵌入结构体的 *bool 与调用方共享底层数据，直接引用会别名。
+	// 迁移完把 dlna.DeprecatedTranscode 置 nil：写回时旧键消失（新 schema 收敛）。
+	// Relay 为 nil 老配置也会建一份默认块：管理页保存时整块提交，避免 nil 丢键。
+	rl := cfg.Relay
+	if rl == nil {
+		rl = &RelayConfig{}
+	} else {
+		v := *rl
+		rl = &v
+	}
+	dl := cfg.DLNA
+	var old *DeprecatedTranscode
+	if dl != nil && dl.DeprecatedTranscode != nil {
+		v := *dl.DeprecatedTranscode
+		old = &v
+	}
+	if rl.Mode == "" && old != nil {
+		rl.Mode = old.Mode
+	}
+	if rl.MaxSeconds == 0 && old != nil {
+		rl.MaxSeconds = old.MaxSeconds
+	}
+	if rl.SegmentSeconds == 0 && old != nil {
+		rl.SegmentSeconds = old.SegmentSeconds
+	}
+	if rl.WindowSize == 0 && old != nil {
+		rl.WindowSize = old.WindowSize
+	}
+	if rl.FFMpeg == "" && old != nil {
+		rl.FFMpeg = old.FFMpeg
+	}
+	if rl.AllowPrivateUpstream == nil && old != nil {
+		if old.AllowPrivateUpstream != nil {
+			v := *old.AllowPrivateUpstream
+			rl.AllowPrivateUpstream = &v
+		}
+	}
+	if rl.Mode == "" {
+		rl.Mode = "auto"
+	}
+	if rl.SegmentSeconds <= 0 {
+		rl.SegmentSeconds = 6
+	}
+	if rl.WindowSize <= 0 {
+		rl.WindowSize = 20
+	}
+	if rl.MaxSeconds <= 0 {
+		rl.MaxSeconds = 86400
+	}
+	if rl.FFMpeg == "" {
+		rl.FFMpeg = "/usr/bin/ffmpeg"
+	}
+	cfg.Relay = rl
+	// 迁移完成：dlna 块不再持有旧转码键（写回时消失，新 schema 收敛）。
+	if dl != nil {
+		dl.DeprecatedTranscode = nil
 	}
 
 	// 认证文件的相对路径**相对配置文件**，而不是进程 cwd。

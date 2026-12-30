@@ -201,7 +201,8 @@ const streamModeOptions = [
   { title: '服务端中继转码 (relay - ffmpeg 转 audio-only，设备最省内存)', value: 'relay' },
 ]
 
-const dlnaModeOptions = [
+// 中继转码模式：DLNA 投屏 /dm/、直播与网易云 /sr/ 共用（顶层 relay 块）。
+const relayModeOptions = [
   { title: '自动（按 URL 判定，推荐）', value: 'auto' },
   { title: '有界（点播/单文件，播完即停）', value: 'bounded' },
   { title: '无界（直播流，滚动窗口）', value: 'unbounded' },
@@ -481,6 +482,82 @@ async function submitConfig() {
             />
           </v-col>
         </v-row>
+        <!-- 中继转码参数：DLNA 投屏 /dm/、直播与网易云 /sr/ 共用；保存即热生效 -->
+        <v-expansion-panels variant="accordion" class="mt-2">
+          <v-expansion-panel title="中继转码参数（高级）">
+            <v-expansion-panel-text>
+              <v-row dense>
+                <v-col cols="12" md="6">
+                  <v-select
+                    v-model="form.relay!.mode"
+                    label="转码模式"
+                    :items="relayModeOptions"
+                    item-title="title"
+                    item-value="value"
+                    density="compact"
+                    hint="自动：URL 含 .m3u8/.ts 按无界直播转，其余按有界点播转。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model.number="form.relay!.segment_seconds"
+                    type="number"
+                    label="分片长度（秒）"
+                    density="compact"
+                    min="2"
+                    max="30"
+                    hint="HLS 分片时长，默认 6 秒。调大可降低设备端内存占用（10 秒实测更稳），代价是起播/换线慢几秒。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model.number="form.relay!.window_size"
+                    type="number"
+                    label="滚动窗口（分片数）"
+                    density="compact"
+                    min="5"
+                    max="100"
+                    hint="无界流保留的分片数，默认 20。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model.number="form.relay!.max_seconds"
+                    type="number"
+                    label="转码时长上限（秒）"
+                    density="compact"
+                    min="0"
+                    max="86400"
+                    hint="有界流转码上限（ffmpeg -t），0 = 86400（24h）。不要调小——长视频会被截断。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-switch
+                    v-model="form.relay!.allow_private_upstream"
+                    label="允许私网上游"
+                    color="primary"
+                    density="compact"
+                    hint="投局域网 NAS 等内容需要开启；回环、链路本地、组播地址永远禁止。"
+                    persistent-hint
+                  />
+                </v-col>
+                <v-col cols="12" md="6">
+                  <v-text-field
+                    v-model="form.relay!.ffmpeg"
+                    label="ffmpeg 路径"
+                    density="compact"
+                    hint="需支持 aac 编码与 HLS muxer；留空 = /usr/bin/ffmpeg。"
+                    persistent-hint
+                  />
+                </v-col>
+              </v-row>
+            </v-expansion-panel-text>
+          </v-expansion-panel>
+        </v-expansion-panels>
       </v-card-text>
     </v-card>
 
@@ -689,7 +766,8 @@ async function submitConfig() {
     </v-card>
 
     <!-- DLNA 投屏：控制点（B站/电视系统等）把内容投给音箱时，本服务充当
-         DLNA 渲染器（DMR）：ffmpeg 转 audio-only HLS 再喂音箱。改动需重启。 -->
+         DLNA 渲染器（DMR）。转码参数在「基本」栏的中继转码参数里（共用管线）；
+         本栏只有 SSDP 绑定相关的两项需要重启。 -->
     <v-card v-if="section === 'dlna'" variant="flat" color="surface" rounded="lg">
       <v-card-title class="d-flex align-center ga-2">
         <v-icon icon="$cast" size="20" color="primary" /> DLNA 投屏（电视投屏）
@@ -697,7 +775,8 @@ async function submitConfig() {
       <v-card-text>
         <v-alert type="info" variant="tonal" density="compact" class="mb-3">
           手机/电视上的投屏入口（如 B站的「投屏」）会把本服务当作 DLNA 渲染器发现并投放内容；
-          服务端转成纯音频 HLS 后由音箱播放。本栏配置修改后需要<strong>重启服务</strong>才生效。
+          服务端转成纯音频 HLS 后由音箱播放。转码参数（分片长度等）在「基本」栏的
+          「中继转码参数」里，保存即生效；本栏的<strong>启用开关与广播地址</strong>修改后需要重启服务。
         </v-alert>
         <v-row dense>
           <v-col cols="12" md="6">
@@ -720,28 +799,6 @@ async function submitConfig() {
             />
           </v-col>
           <v-col cols="12" md="6">
-            <v-select
-              v-model="form.dlna!.mode"
-              label="转码模式"
-              :items="dlnaModeOptions"
-              item-title="title"
-              item-value="value"
-              density="compact"
-              hint="自动：URL 含 .m3u8/.ts 按无界直播转，其余按有界点播转。"
-              persistent-hint
-            />
-          </v-col>
-          <v-col cols="12" md="6">
-            <v-switch
-              v-model="form.dlna!.allow_private_upstream"
-              label="允许私网上游"
-              color="primary"
-              density="compact"
-              hint="投局域网 NAS 等内容需要开启；回环、链路本地、组播地址永远禁止。"
-              persistent-hint
-            />
-          </v-col>
-          <v-col cols="12" md="6">
             <v-switch
               v-model="form.dlna!.relay"
               label="服务端转码（推荐）"
@@ -752,59 +809,6 @@ async function submitConfig() {
             />
           </v-col>
         </v-row>
-        <v-expansion-panels variant="accordion" class="mt-2">
-          <v-expansion-panel title="转码参数（高级）">
-            <v-expansion-panel-text>
-              <v-row dense>
-                <v-col cols="12" md="6">
-                  <v-text-field
-                    v-model.number="form.dlna!.segment_seconds"
-                    type="number"
-                    label="分片长度（秒）"
-                    density="compact"
-                    min="2"
-                    max="30"
-                    hint="HLS 分片时长，默认 6 秒。"
-                    persistent-hint
-                  />
-                </v-col>
-                <v-col cols="12" md="6">
-                  <v-text-field
-                    v-model.number="form.dlna!.window_size"
-                    type="number"
-                    label="滚动窗口（分片数）"
-                    density="compact"
-                    min="5"
-                    max="100"
-                    hint="无界流保留的分片数，默认 20。"
-                    persistent-hint
-                  />
-                </v-col>
-                <v-col cols="12" md="6">
-                  <v-text-field
-                    v-model.number="form.dlna!.max_seconds"
-                    type="number"
-                    label="转码时长上限（秒）"
-                    density="compact"
-                    min="0"
-                    max="86400"
-                    hint="有界流转码上限（ffmpeg -t），0 = 86400（24h）。不要调小——长视频会被截断。"
-                    persistent-hint
-                  />
-                </v-col>
-                <v-col cols="12" md="6">
-                  <v-text-field
-                    v-model="form.dlna!.ffmpeg"
-                    label="ffmpeg 路径"
-                    density="compact"
-                    hint="需支持 aac 编码与 HLS muxer；留空 = /usr/bin/ffmpeg。"
-                    persistent-hint
-                  />
-                </v-col>
-              </v-row>
-            </v-expansion-panel-text>
-          </v-expansion-panel>
-        </v-expansion-panels>
       </v-card-text>
     </v-card>
 
@@ -814,7 +818,7 @@ async function submitConfig() {
       <span v-if="adminDraftDirty" class="text-caption" style="color: rgb(var(--v-theme-warning))">
         有未保存的改动
       </span>
-      <span class="text-caption mb-dim">保存会提交全部分栏的配置。修改监听地址或 DLNA 配置后需要重启服务。</span>
+      <span class="text-caption mb-dim">保存会提交全部分栏的配置并热生效；仅监听地址、DLNA 投屏开关/广播地址需要重启。</span>
       <v-btn color="primary" variant="flat" size="large" prepend-icon="$ok" :loading="saving" @click="submitConfig">
         保存配置
       </v-btn>

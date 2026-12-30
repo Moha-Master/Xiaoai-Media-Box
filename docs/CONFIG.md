@@ -100,30 +100,37 @@
 | `display` | string | `channel` | 播放器信息口径：`channel`（频道优先）/ `program`（节目优先）；WebUI 与 HA 共用 |
 | `relay` | bool | `true` | 服务端中继转码：ffmpeg 把电视流转成 audio-only HLS 再送音箱（高清流不会把设备压到 OOM；起播/换台多等 2~6s）。`false` = 设备直连源站。开启时下发给设备的 `live_sources` 全部是确定性 locator（`/sr/<频道Key#线路>/index.m3u8`，base = `public_base`），不含直连 URL；设备取流那一刻服务端才惰性起转码 |
 
+## relay（中继转码参数，2026-12-30 从 dlna 块迁出）
+
+DLNA 投屏（`/dm/`）与直播/网易云（`/sr/`）共用；**保存即热更新**——在播的流不受影响（参数在起流时烤进 ffmpeg 命令行），新起的流按新参数走。旧配置里 dlna 块的同名键由 Normalize 自动迁移，无需手工改。
+
+| 键 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `mode` | string | `auto` | `auto`（URL 含 `.m3u8`/`.ts` 走无界，其余有界）/ `bounded` / `unbounded` |
+| `max_seconds` | int | `86400` | 有界流转码的 runaway 保险丝（ffmpeg `-t`），0–86400；`0` = 86400。**不要调小**——会把长视频截断（B站 99 分钟被砍成 30 分钟的事故） |
+| `segment_seconds` | int | `6` | HLS 分片长度（秒），0–60。分片越大设备端内存越省（playlist 解析与分片缓冲按比例减），起播/换线越慢；紧内存设备建议 10 |
+| `window_size` | int | `20` | 无界流滚动窗口保留的分片数；直播（无界）实际生效值钳到 8——窗口太大时 `MEDIA-SEQUENCE` 长时间不滚动，设备播放器认为 playlist 无新分片，播完初始窗口即缓冲耗尽卡死（VLC "playback too late" → SIGSEGV，2026-12-28 实测） |
+| `ffmpeg` | string | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer |
+| `allow_private_upstream` | bool | `true` | 允许拉私网/局域网源（投本地 NAS 需要）；回环、链路本地（含 169.254.169.254）、组播**永远禁止** |
+
 ## dlna（电视投屏 / DLNA MediaRenderer，整块可缺省 = 启用）
 
-改动需重启。详见 `docs/DLNA.md`。
+只有 SSDP 绑定两项（`enabled` / `advertise_ip`）改动需重启；转码参数在 relay 块。详见 `docs/DLNA.md`。
 
 | 键 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `enabled` | bool | `true` | `false` = 不监听 SSDP/SOAP、不转码 |
 | `advertise_ip` | string | 自动探测 | SSDP LOCATION 与 DLNA 媒体 locator 用的 LAN IP；**不要填回环**。只影响 DLNA 投屏——开机早于 DHCP 就绪会探测失败退回 127.0.0.1（2026-12-26 事故），固定此值可消除该竞态；直播/网易云中继 locator 走 `public_base`，不受影响 |
-| `mode` | string | `auto` | `auto`（URL 含 `.m3u8`/`.ts` 走无界，其余有界）/ `bounded` / `unbounded` |
-| `max_seconds` | int | `86400` | 有界流转码的 runaway 保险丝（ffmpeg `-t`），0–86400；`0` = 86400。**不要调小**——会把长视频截断（B站 99 分钟被砍成 30 分钟的事故） |
-| `segment_seconds` | int | `6` | HLS 分片长度（秒），0–60 |
-| `window_size` | int | `20` | 无界流滚动窗口保留的分片数；直播（无界）实际生效值钳到 8——窗口太大时 `MEDIA-SEQUENCE` 长时间不滚动，设备播放器认为 playlist 无新分片，播完初始窗口即缓冲耗尽卡死（VLC "playback too late" → SIGSEGV，2026-12-28 实测） |
-| `ffmpeg` | string | `/usr/bin/ffmpeg` | 需支持 aac 编码与 HLS muxer |
-| `allow_private_upstream` | bool | `true` | 允许拉私网/局域网源（投本地 NAS 需要）；回环、链路本地（含 169.254.169.254）、组播**永远禁止** |
 | `relay` | bool | `true` | 投屏内容经服务端转码：ffmpeg 转 audio-only HLS 再送音箱（视频流不会把紧内存设备 OOM）。`false` = 设备直连原始 URL——只建议性能充裕的设备（智能屏等）关闭；直连下 instant seek 与截断续转自动失效，seek 走整条重发 |
 
 ## 校验速查（Validate 白名单与范围）
 
 - 枚举：`quality`（8 档）、`loop`、`stream_mode`（redirect / proxy / relay）、`netease_identity`、
   `control`（cloud/ssh/noop）、`runtime`（stock/enhanced）、`status_mode`
-  （cloud/ssh/push/none）、`dlna.mode`（auto/bounded/unbounded）。
+  （cloud/ssh/push/none）、`relay.mode`（auto/bounded/unbounded）。
 - 范围：`window` 1–200；`hotmode_extend_below` 0–1000（UI 路径）；
   `hotmode_extend_max_fail` 1–20；`scrobble_min_seconds` 1–3600；
-  `dlna.max_seconds` 0–86400；`dlna.segment_seconds` 0–60；
+  `relay.max_seconds` 0–86400；`relay.segment_seconds` 0–60；
   push 四项见上表。
 - 结构：`speakers[]` 非空、`id` 唯一且字符集受限；SSH 通道必有 `ssh_host`；
   跨源云端轮询必有 `device_id`；`listen` 为合法 `host:port`；

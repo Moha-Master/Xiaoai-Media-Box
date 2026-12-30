@@ -100,6 +100,19 @@ func newNoopSpeakers(cur, in []config.SpeakerConfig) []string {
 	return out
 }
 
+// ssdpView 提取 dlna 块里影响 SSDP 绑定的字段，用于「是否需要重启」的比较。
+// nil 与零值等价（缺省 = 启用）。
+func ssdpView(d *config.DLNAConfig) (enabled, advertiseIP string) {
+	if d == nil {
+		return "true", ""
+	}
+	enabled = "true"
+	if d.Enabled != nil && !*d.Enabled {
+		enabled = "false"
+	}
+	return enabled, d.AdvertiseIP
+}
+
 func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	cur, err := a.diskConfig()
 	if err != nil {
@@ -149,15 +162,20 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 			v := *cur.DLNA.Enabled
 			dl.Enabled = &v
 		}
-		if cur.DLNA.AllowPrivateUpstream != nil {
-			v := *cur.DLNA.AllowPrivateUpstream
-			dl.AllowPrivateUpstream = &v
-		}
 		if cur.DLNA.Relay != nil {
 			v := *cur.DLNA.Relay
 			dl.Relay = &v
 		}
 		in.DLNA = &dl
+	}
+	// relay 块同为指针：浅拷贝会让解码写穿磁盘现值（与 DLNA/Live 同源坑）。
+	if cur.Relay != nil {
+		rl := *cur.Relay
+		if cur.Relay.AllowPrivateUpstream != nil {
+			v := *cur.Relay.AllowPrivateUpstream
+			rl.AllowPrivateUpstream = &v
+		}
+		in.Relay = &rl
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	dec := json.NewDecoder(r.Body)
@@ -214,9 +232,16 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	// 只有监听地址（host:port）改变时才需要重启服务！其余配置一律在进程内就地热重载。
 	requiresRestart := false
 	liveHot := false
+	// dlna 块里只有 SSDP 绑定（enabled / advertise_ip）在 Service 构造时固定，
+	// 改它们才需要重启；转码参数已拆到顶层 relay 块，热更新（见 applyConfig）。
+	// 注意比较的是 SSDP 两个字段而不是整块——否则改转码参数会误报需重启。
+	curEnabled, curIP := ssdpView(cur.DLNA)
+	inEnabled, inIP := ssdpView(in.DLNA)
+	dlnaSSDPChanged := curEnabled != inEnabled || curIP != inIP
 	for _, k := range changed {
-		if k == "listen" || k == "dlna" {
-			// dlna 改动要重绑 SSDP 1900 / 重建转码管线，重启最干净。
+		if k == "listen" {
+			requiresRestart = true
+		} else if k == "dlna" && dlnaSSDPChanged {
 			requiresRestart = true
 		} else if k == "live" {
 			liveHot = true
@@ -229,7 +254,7 @@ func (a *App) hAdminConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	note := "配置已保存并即时热生效，无需重启服务"
 	if requiresRestart {
-		note = "监听地址或 DLNA 配置已修改，需要重启服务以重新绑定端口/SSDP"
+		note = "监听地址或 DLNA 投屏绑定（启用/广播地址）已修改，需要重启服务；其余参数已热生效"
 	}
 	writeJSON(w, 200, map[string]any{
 		"ok":      true,
